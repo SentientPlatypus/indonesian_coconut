@@ -1,0 +1,3 @@
+# Keep these LF on Windows checkouts: bash cannot run a CRLF script.
+*.sh text eol=lf
+*.toml text eol=lf

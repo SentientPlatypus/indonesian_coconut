@@ -1,0 +1,107 @@
+# Template for tools/bench_sps/bench_sps.sh (the script fills the @...@ fields
+# and writes the result to its work dir). Derived from the live TM14 trainer
+# config (indococo_ppo_bot/experiments/train_tm13.toml, the template TM14 uses):
+# same network, PPO settings, team mode mix, reward (tm14.toml) and state
+# setters. Differences from TM14, all because the files are not in the repo:
+#   - no [[opponents.external]] (Galactus / Nexto weights live in eval_bots/, not in git),
+#   - no [[opponents.fixed]] and no [pfsp] (they only mix those league entries),
+#   - the two replay setters are dropped (they read snapshot .f32 files);
+#     the remaining setter weights are normalised by the trainer.
+# So every opponent is the learner itself (self-play) plus saved past versions.
+# shortcut: self-play only (no Galactus/Nexto cost, so sps reads high vs TM14); upgrade
+# when eval_bots weights ship with the repo.
+
+reward_config = "@RUN@/tm_rewards.toml"
+checkpoints = "@RUN@/checkpoints"
+backend = "@BACKEND@"
+threads = @THREADS@
+pools = 2
+games = @GAMES@
+timesteps_per_iteration = 300_000
+mini_batch_size = @MB@
+epochs = 1
+policy_lr = 5e-5
+critic_lr = 5e-5
+entropy = 0.008
+gamma = 0.995
+lambda = 0.95
+policy_bf16 = false
+critic_bf16 = false
+save_every = 9_000_000_000_000
+keep_checkpoints = 2
+iterations = @ITERS@
+critic_warmup_steps = 0
+self_play_old_versions = true
+skill_tracker = false
+mask_upload = "auto"
+pinned_upload = true
+nf_intra_threads = 2
+
+[lr_schedule]
+kind = "cosine"
+hold_steps = 64386100000
+decay_steps = 1_000_000_000
+min_scale = 0.4
+
+[team]
+mode_mix = { "1" = 0.15, "2" = 0.35, "3" = 0.50 }
+obs_shuffle = true
+
+[opponents]
+chance = 0.50
+past_versions_weight = 1.0
+
+[[state_setters]]
+kind = "kickoff"
+weight = 0.15
+mode_weights = { "3" = 0.20 }
+[[state_setters]]
+kind = "random"
+weight = 0.05
+ball_speed = true
+car_speed = true
+[[state_setters]]
+kind = "random"
+weight = 0.05
+ball_speed = true
+cars_on_ground = true
+[[state_setters]]
+kind = "team_play"
+weight = 0.15
+[[state_setters]]
+kind = "aerial_defense"
+weight = 0.08
+[[state_setters]]
+kind = "demo_threat"
+weight = 0.04
+distance = [1800.0, 3000.0]
+[[state_setters]]
+kind = "aerial_pass"
+weight = 0.02
+[[state_setters]]
+kind = "backboard_double_tap"
+weight = 0.025
+[[state_setters]]
+kind = "reset_shot"
+weight = 0.04
+[[state_setters]]
+kind = "musty_setup"
+weight = 0.03
+[[state_setters]]
+kind = "air_near_ball"
+weight = 0.005
+[[state_setters]]
+kind = "air_reset"
+weight = 0.02
+[[state_setters]]
+kind = "breakaway"
+weight = 0.05
+[[state_setters]]
+kind = "goalie_shot"
+weight = 0.05
+[[state_setters]]
+kind = "defend_carry"
+weight = 0.09
+
+[critic]
+extra_inputs = []

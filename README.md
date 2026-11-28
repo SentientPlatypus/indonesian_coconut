@@ -46,6 +46,7 @@ ST25's side-view height profile vs Galactus and Ripple v1.1, with time spent in 
 | `rlbot_indococo_ppo/` | RLBot v5 package: `bot.toml`, Linux and Windows binaries, `weights/actor.bpk`. |
 | [`checkpoints_to_test/`](checkpoints_to_test/README.md) | Candidate policies as `<name>.bpk` (`adb_832M.bpk`, `430M.bpk`) with results. To test one, copy it over `rlbot_indococo_ppo/weights/actor.bpk` and restart the bot. |
 | [`docs/experiments/`](docs/experiments/REPORT.md) | Research report of every training experiment (R0–R3), with figures, data extracts and `make_figures.py`. |
+| [`tools/bench_sps/`](tools/bench_sps/README.md) | One-command trainer speed bench (steps/s) for any Linux/WSL2 machine: builds `indococo-train`, runs the TM14 team config in self-play, appends a row to `results.csv` so machines compare. |
 | `collision_meshes/` | RocketSim soccar meshes. The trainer loads them from the repo root; the RLBot binary embeds them. |
 | `assets/` | README images. |
 
