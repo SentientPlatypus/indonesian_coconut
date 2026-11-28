@@ -1,0 +1,11 @@
+{
+  "date_utc": "2026-11-28T22:28:45Z", "label": "laptop-t16", "hostname": "dinosaurs", "os": "WSL Debian GNU/Linux 12 (bookworm)",
+  "cpu": "13th Gen Intel(R) Core(TM) i9-13900H", "logical_cpus": 20, "ram_gb": 31.3,
+  "gpu": "NVIDIA GeForce RTX 4070 Laptop GPU", "vram_mib": 8188, "driver": "621.40", "cuda": "13.5",
+  "backend": "torch", "profile": "custom", "overlap": "on", "mb": 25000, "threads": 16, "games": 384,
+  "iters_total": 12, "iters_used": 11, "timesteps_per_iteration": 300000,
+  "collect_s": 7.5518, "consumption_s": 2.9073, "ppo_train_s": 1.7081,
+  "overall_sps": 42203, "logged_sps_median": 40203, "overlap_s": 2.9067, "overall_sps_min": 29248.8, "overall_sps_max": 49994.9,
+  "peak_vram_delta_mib": 6429, "git_sha": "a370160", "seed_checkpoint": "tm13_62386M.bpk",
+  "opponents": "self-play only (no Galactus/Nexto)", "run_dir": "/home/sentient/.cache/indococo-bench-sps/runs/20261128-222700-dinosaurs"
+}
