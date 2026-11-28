@@ -73,7 +73,14 @@ GPU_NAME="none"; VRAM_MB=0; DRIVER="-"; CUDA_VER=""
 if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
   IFS=',' read -r GPU_NAME VRAM_MB DRIVER < <(nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader,nounits | head -1)
   GPU_NAME="$(echo "$GPU_NAME" | sed 's/^ *//;s/ *$//')"; VRAM_MB="$(echo "$VRAM_MB" | tr -d ' ')"; DRIVER="$(echo "$DRIVER" | tr -d ' ')"
-  CUDA_VER="$(nvidia-smi | sed -n 's/.*CUDA Version: *\([0-9]*\.[0-9]*\).*/\1/p' | head -1)"
+  CUDA_VER="$(nvidia-smi 2>/dev/null | sed -n 's/.*CUDA[A-Za-z ]*Version: *\([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p' | head -1)"
+  # Some nvidia-smi builds (seen under WSL) omit the CUDA line; infer from the driver branch.
+  # shortcut: driver>=570 -> 12.8, >=560 -> 12.6 (NVIDIA minimums); upgrade if a new libtorch needs CUDA 13.
+  if [[ -z "$CUDA_VER" && "$DRIVER" =~ ^([0-9]+)\. ]]; then
+    dmaj="${BASH_REMATCH[1]}"
+    if (( dmaj >= 570 )); then CUDA_VER="12.8"; elif (( dmaj >= 560 )); then CUDA_VER="12.6"; fi
+    [[ -n "$CUDA_VER" ]] && echo "bench_sps: nvidia-smi showed no CUDA version; driver $DRIVER implies CUDA >= $CUDA_VER"
+  fi
 fi
 BACKEND="torch"; VARIANT=""
 if [[ "$FORCE_CPU" == 1 || "$GPU_NAME" == "none" ]]; then
@@ -83,7 +90,7 @@ else
   cmaj="${CUDA_VER%%.*}"; cmin="${CUDA_VER##*.}"
   if [[ -n "$CUDA_VER" ]] && { (( cmaj > 12 )) || { (( cmaj == 12 )) && (( cmin >= 8 )); }; }; then VARIANT="cu128"
   elif [[ -n "$CUDA_VER" ]] && (( cmaj == 12 )) && (( cmin >= 6 )); then VARIANT="cu126"
-  else die "NVIDIA driver supports CUDA '${CUDA_VER:-unknown}' (< 12.6). Update the Windows/NVIDIA driver, or pass --cpu."; fi
+  else die "NVIDIA driver $DRIVER supports CUDA '${CUDA_VER:-unknown}' (< 12.6). Update the Windows/NVIDIA driver, or pass --cpu."; fi
 fi
 
 # ---- config choice -------------------------------------------------------------
