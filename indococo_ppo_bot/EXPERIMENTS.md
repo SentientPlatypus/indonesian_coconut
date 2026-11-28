@@ -7,8 +7,8 @@ Full research write-up with figures and data: [docs/experiments/REPORT.md](../do
 Current references (do not change BEST or team_best without asking):
 
 - **1v1 BEST:** ST25 final, `exp_ST25/checkpoints/1794413355`, 20727.5M, user-approved 2026-11-11 12:16 PM ET (America/New_York). `checkpoints_to_test/st25_20728M.bpk`.
-- **team_best:** TM10 final, `exp_TM10/checkpoints/1795503212`, 57957.2M, user-approved 2026-11-24 9:18 AM ET (America/New_York). `checkpoints_to_test/tm10_57957M.bpk`. (Docs correction of the already-approved Nov 24 pointer; the on-disk `team_best/FINAL_CKPT` was not changed in the TM12 write-up.)
-- **TM12 / TM13 BT pin:** TM10 final, `exp_TM10/checkpoints/1795503212`. TM11 was pinned to TM9.
+- **team_best:** TM13 official-finals checkpoint, `exp_TM13/checkpoints/1795863914`, 62386.1M, user-approved 2026-11-28 12:28 PM ET (America/New_York). `checkpoints_to_test/tm13_62386M.bpk`. Previous pointer (TM10 final `exp_TM10/checkpoints/1795503212`) is kept in `team_best/HISTORY` and `team_best/FINAL_CKPT.bak_tm10_20261128`.
+- **TM12 / TM13 / TM14 BT pin:** TM10 final, `exp_TM10/checkpoints/1795503212`. TM11 was pinned to TM9. The running TM14 trainer keeps this TM10 pin for h2h; it was not changed by the TM13 promotion.
 
 Body sections below are in chronological-note order, not run order. This table is the "current" index. Steps are trainer cumulative timesteps.
 
@@ -69,10 +69,11 @@ Body sections below are in chronological-note order, not run order. This table i
 | TM7 | done | → 42957M | yes (then team_best); still TM10's BT pin | [TM7 results](#tm7-results-team-best--tm7-final-2026-11-20) |
 | TM8 | done | → 47957.0M final (`tm8_47957M.bpk`); mid export 45582M | yes (then team_best; user-approved 2026-11-21 2:22 PM ET) | [TM8 results](#tm8-results-team-best--tm8-final-2026-11-21) |
 | TM9 | done | → 52957.1M | yes (then team_best; user-approved 2026-11-22 7:45 PM ET); superseded by TM10 | [TM9 results](#tm9-results-team-best--tm9-final-2026-11-22) |
-| TM10 | done; **current team_best** | from TM9 → 57957.2M | yes (user-approved 2026-11-24 9:18 AM ET); `tm10_57957M.bpk` | [TM10 cross-exam](#tm10--cross-exam-note-support-car-playmaking-demo--bump-staged-2026-11-21-auto-starts-after-tm9) |
+| TM10 | done (was team_best) | from TM9 → 57957.2M | yes (user-approved 2026-11-24 9:18 AM ET); superseded by TM13 on 2026-11-28; `tm10_57957M.bpk`. Remains the BT pin for TM12, TM13, and the running TM14. | [TM10 cross-exam](#tm10--cross-exam-note-support-car-playmaking-demo--bump-staged-2026-11-21-auto-starts-after-tm9) |
 | TM11 | done | from TM10, BT=TM9 → 62957.3M (mid export 62386.1M) | no; exported `tm11_62957M.bpk`, `tm11_62386M.bpk` | [TM11 cross-exam](#tm11--cross-exam-note-defending-grounded-carries--3v3-kickoff-outcome-staged-2026-11-23-auto-starts-after-tm10) |
 | TM12 | done | from TM10, BT=TM10 → 62957.3M | no (gate failed; team_best stays TM10); `tm12_62957M.bpk` | [TM12 results](#tm12-results-not-promoted-team_best-stays-tm10-2026-11-26) |
-| TM13 | training; lever 4 on from 58,678.7M (as of 2026-11-27 5:15 AM ET) | from TM10, BT=TM10 | n/a; team_best is not written | [TM13 cross-exam](#tm13--cross-exam-note-gco-lite-galactus-share-entropy-pre-goal-starts-staged-2026-11-26) |
+| TM13 | done; **current team_best** | from TM10, BT=TM10 → last 62957.3M; official finals / promoted 62386.1M | yes (user-approved 2026-11-28 12:28 PM ET); `tm13_62386M.bpk` (promoted), also `tm13_62957M.bpk` (last ckpt, not promoted) | [TM13 results](#tm13-results-team-best--tm13-official-finals-623861m-2026-11-28) |
+| TM14 | training (as of 2026-11-28 12:28 PM ET) | from TM13 `1795863914` (62386.1M), **BT_PIN=TM10** (unchanged by the TM13 promotion; h2h stays vs TM10) | n/a | [TM14 cross-exam](#tm14--cross-exam-note-gco-goal--concede-only-after-a-500m-anneal-staged-2026-11-27) |
 | Eval fidelity (E1–E3) | report-only tooling + findings (2026-11-23) | — | n/a (no promotion rule changed) | [Eval fidelity](#eval-fidelity-galactus-headline-metric-diag-fix-rust-vs-c-engine-2026-11-23) |
 
 Three arms, all warm-started from the full 430.8M checkpoint (actor, critic
@@ -4831,9 +4832,9 @@ A post-finals Galactus fidelity sidecar (`gal_fidelity.sh`, parent PID 1012798, 
 
 TM13 was being smoke-tested / launched on the same box after TM12 training ended. This write-up does not touch TM13, `code_tm13`, or `team_best`.
 
-## TM13 results: last checkpoint exported, team_best stays TM10 (2026-11-28)
+## TM13 results: team BEST = TM13 official-finals 62386.1M (2026-11-28)
 
-Training ended 2026-11-28 at 9:51 AM ET (America/New_York) at 62,957.3M steps (`exp_TM13/checkpoints/1795877497`). Warm start was the TM10 final (`exp_TM10/checkpoints/1795503212`); BT was pinned to that same TM10 checkpoint for the whole run. The last checkpoint is `checkpoints_to_test/tm13_62957M.bpk` @ e2d8651 (sha256 `863668f9c301222e9a7bc3800be25ad37b668ec65edcb6be382e552b339cbb35`). **team_best was not changed** and stays the TM10 final (user-approved 2026-11-24 9:18 AM ET). Promotion was not requested in this write-up.
+Training ended 2026-11-28 at 9:51 AM ET (America/New_York) at 62,957.3M steps (`exp_TM13/checkpoints/1795877497`). Warm start was the TM10 final (`exp_TM10/checkpoints/1795503212`); BT was pinned to that same TM10 checkpoint for the whole run. The last checkpoint is `checkpoints_to_test/tm13_62957M.bpk` @ e2d8651 (sha256 `863668f9c301222e9a7bc3800be25ad37b668ec65edcb6be382e552b339cbb35`) and was **not** the promoted model. On 2026-11-28 at 12:28 PM ET the user approved promoting the official 504-game panel's checkpoint, `exp_TM13/checkpoints/1795863914` (62,386.1M). `team_best/FINAL_CKPT` was switched by hand at 12:30 PM ET (17:30:11 UTC) to that path. The previous value, the TM10 final `exp_TM10/checkpoints/1795503212`, is kept in `team_best/HISTORY` and `team_best/FINAL_CKPT.bak_tm10_20261128` and remains on disk. The promoted weights are `checkpoints_to_test/tm13_62386M.bpk` @ 31fc82b (sha256 `3af43ac01236b83f0eb2aeacea761c2ce3ac353779c551efad6fae764267f530`). `TEAM_PROMOTE.json` was left as the historical recommendation (`promote_team: true`, score 0.4655) and was not rewritten.
 
 **End-of-run mid panel** (same checkpoint as the export; last row of `exp_TM13/logs/mid.jsonl` and `exp_TM13/mid/62957300000/`; 200 games unless noted; score **0.4782**):
 
@@ -4858,7 +4859,7 @@ Team stats from that mid (TM13's own rates):
 
 **Kickoff 3v3 vs Nexto** (same mid, 200 games, `kickoff_audit.jsonl`): first-touch 2.004 s; taker is the expected closest car (left on tie) on 0.985 of kickoffs. Same-pad any two cars 0.035, same-big 0.030. At **1.5 s**: win **0.175**, loss **0.305**, neutral 0.520 — the TM13 criterion (win ≥ 0.20, loss ≤ 0.33) **failed on the win side** (loss passed). At 3 s: win 0.210, loss 0.185, neutral 0.605. Goals by 15 s: for 0.195, against 0.040.
 
-**Official 504-game panel** (`~/ippo_runs/tm13_final/`, finished 10:41 AM ET). The launcher evaluated `exp_TM13/checkpoints/1795863914` at **62,386.1M** (not the last checkpoint). `TEAM_PROMOTE.json` score 0.4655, `promote_team: true` (recommendation only; team_best was not touched). All official h2h games vs TM10 are decisive.
+**Official 504-game panel** (`~/ippo_runs/tm13_final/`, finished 10:41 AM ET). The launcher evaluated `exp_TM13/checkpoints/1795863914` at **62,386.1M** (not the last checkpoint). `TEAM_PROMOTE.json` score 0.4655, `promote_team: true` (recommendation only at the time; the user later approved this 62,386.1M checkpoint as team_best). All official h2h games vs TM10 are decisive.
 
 | Eval | TM13 62386.1M (504-g panel) | TM10 final (same panel) | Notes |
 |---|---|---|---|
@@ -4886,4 +4887,4 @@ External mean in `TEAM_PROMOTE.json` was 0.3734 vs TM10's 0.3604, so the "not be
 
 1v1 `py_exact` 0.295 vs rust 0.532 (gap +0.1975, **alarm**). 2v2 and 3v3 gaps are within the no-alarm band (rust slightly below `py_exact`). Official Galactus numbers above are the Rust-port eval, same as prior TM panels; quote `py_exact` if comparing to the Python/C++ harness.
 
-TM14 was launched after these finals from the 62,386.1M `FINAL_CKPT` (not from the 62,957.3M last checkpoint). This write-up does not touch TM14 training, `team_best`, or the RLBot pack.
+TM14 was launched from the 62,386.1M checkpoint and had already pinned `$BT` to the TM10 final (`BT_PIN`). The running TM14 trainer, its `BT_PIN`, and `tm_TM14.env` were not modified, restarted, or swapped; TM14 mid-evals, alarms, and finals therefore still compare h2h against TM10 (intentional). The new team_best pointer applies from the next launcher started without that pin. The TM13 official-finals checkpoint is 270-wide and is not in the RLBot pack.

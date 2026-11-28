@@ -568,9 +568,10 @@ ST20r did not do its job.
 | | checkpoint | steps | notes |
 |---|---|---|---|
 | **1v1 BEST** | `exp_ST25/checkpoints/1794413355` | 20727.5M | manual promote, user-approved 2026-11-11 12:16 PM ET (America/New_York). `checkpoints_to_test/st25_20728M.bpk`. |
-| **team_best** | `exp_TM10/checkpoints/1795503212` | 57957.2M | user-approved 2026-11-24 9:18 AM ET (America/New_York). `checkpoints_to_test/tm10_57957M.bpk`. |
-| **TM12 final (not promoted)** | `exp_TM12/checkpoints/1795745739` | 62957.3M | official finals 2026-11-26 9:57 PM ET; gate failed (h2h mean 0.5159 < 0.52). `checkpoints_to_test/tm12_62957M.bpk`. team_best stays TM10. |
-| **TM13 final (not promoted)** | `exp_TM13/checkpoints/1795877497` | 62957.3M | end-of-run mid 2026-11-28: Galactus 0.17/0.145, h2h vs TM10 0.54/0.553, Nexto 0.705/0.62, score 0.4782. Official 504-g panel was on 62386.1M (`1795863914`). `checkpoints_to_test/tm13_62957M.bpk`. team_best stays TM10. |
+| **team_best** | `exp_TM13/checkpoints/1795863914` | 62386.1M | TM13 official-finals checkpoint, user-approved 2026-11-28 12:28 PM ET (America/New_York). `checkpoints_to_test/tm13_62386M.bpk`. Previous team_best (TM10 final) remains on disk and is still TM14's BT pin. |
+| **TM10 final (previous team_best)** | `exp_TM10/checkpoints/1795503212` | 57957.2M | user-approved 2026-11-24 9:18 AM ET; superseded 2026-11-28. `checkpoints_to_test/tm10_57957M.bpk`. BT pin for TM12, TM13, and the running TM14 (h2h stays vs TM10). |
+| **TM12 final (not promoted)** | `exp_TM12/checkpoints/1795745739` | 62957.3M | official finals 2026-11-26 9:57 PM ET; gate failed (h2h mean 0.5159 < 0.52). `checkpoints_to_test/tm12_62957M.bpk`. |
+| **TM13 last ckpt (not promoted)** | `exp_TM13/checkpoints/1795877497` | 62957.3M | end-of-run mid 2026-11-28: Galactus 0.17/0.145, h2h vs TM10 0.54/0.553, Nexto 0.705/0.62, score 0.4782. `checkpoints_to_test/tm13_62957M.bpk`. Distinct from team_best above. |
 
 The RLBot pack still ships TM2 as the default 2v2/3v3 model (`weights/tm2`); changing that is a pack decision, not done here.
 
