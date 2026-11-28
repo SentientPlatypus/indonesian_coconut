@@ -8,6 +8,7 @@
 #   - the two replay setters are dropped (they read snapshot .f32 files);
 #     the remaining setter weights are normalised by the trainer.
 # So every opponent is the learner itself (self-play) plus saved past versions.
+# async_collect comes from bench_sps.sh --overlap (default on, like new training runs).
 # shortcut: self-play only (no Galactus/Nexto cost, so sps reads high vs TM14); upgrade
 # when eval_bots weights ship with the repo.
 
@@ -36,6 +37,7 @@ skill_tracker = false
 mask_upload = "auto"
 pinned_upload = true
 nf_intra_threads = 2
+async_collect = @ASYNC@
 
 [lr_schedule]
 kind = "cosine"

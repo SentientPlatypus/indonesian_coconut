@@ -2,7 +2,7 @@
 # bench_sps.sh: measure indococo-train steps/s (sps) on this machine, comparably.
 #
 #   bash tools/bench_sps/bench_sps.sh [--auto] [--mb N] [--threads N] [--games N]
-#                                     [--iters N] [--cpu] [--label NAME] [--keep-run]
+#                                     [--iters N] [--overlap on|off] [--cpu] [--label NAME] [--keep-run]
 #                                     [--rebuild] [--build-only] [--work DIR]
 #
 # Builds indococo-train (cargo, --features torch, no ripple) when needed, seeds a
@@ -16,7 +16,7 @@ set -euo pipefail
 # ---- fixed defaults: identical on every machine so rows compare ----------------
 MB=25000; THREADS=24; GAMES=384; ITERS=12; PROFILE=fixed
 MB_SET=0; TH_SET=0; GA_SET=0; IT_SET=0
-FORCE_CPU=0; LABEL=""; KEEP_RUN=0; REBUILD=0; BUILD_ONLY=0; AUTO=0
+OVERLAP=on; FORCE_CPU=0; LABEL=""; KEEP_RUN=0; REBUILD=0; BUILD_ONLY=0; AUTO=0
 SEED_CKPT_NAME="tm13_62386M.bpk"; SEED_STEPS=62386100000
 NET_LAYERS="2048,2048,1024,1024"
 # TM14 real-run reference (EC2 L4 + 32 logical / 16-core EPYC 7R13, mb 100k, Galactus + Nexto opponents)
@@ -37,6 +37,7 @@ while [[ $# -gt 0 ]]; do
     --games) need_val "$@"; GAMES="$2"; GA_SET=1; shift 2;;
     --iters) need_val "$@"; ITERS="$2"; IT_SET=1; shift 2;;
     --auto) AUTO=1; shift;;
+    --overlap) need_val "$@"; OVERLAP="$2"; shift 2;;
     --cpu) FORCE_CPU=1; shift;;
     --label) need_val "$@"; LABEL="$2"; shift 2;;
     --keep-run) KEEP_RUN=1; shift;;
@@ -47,6 +48,7 @@ while [[ $# -gt 0 ]]; do
     *) die "unknown flag: $1 (try --help)";;
   esac
 done
+[[ "$OVERLAP" == on || "$OVERLAP" == off ]] || die "--overlap takes on or off"
 for v in "$MB" "$THREADS" "$GAMES" "$ITERS"; do [[ "$v" =~ ^[0-9]+$ ]] || die "numeric flag expected, got: $v"; done
 
 # ---- OS ------------------------------------------------------------------------
@@ -106,7 +108,7 @@ GIT_DIRTY=""; git -C "$ROOT" diff --quiet -- indococo_ppo_bot checkpoints_to_tes
 echo "== bench_sps on $HOST ($OS_DESC)"
 echo "   CPU  : $CPU_MODEL ($NPROC logical, ${RAM_GB} GB RAM)"
 echo "   GPU  : $GPU_NAME ${VRAM_MB} MiB, driver $DRIVER, CUDA $CUDA_VER -> backend $BACKEND ${VARIANT:+(libtorch $VARIANT)}"
-echo "   cfg  : profile=$PROFILE mb=$MB threads=$THREADS games=$GAMES iters=$ITERS  (git $GIT_SHA$GIT_DIRTY)"
+echo "   cfg  : profile=$PROFILE mb=$MB threads=$THREADS games=$GAMES iters=$ITERS overlap=$OVERLAP  (git $GIT_SHA$GIT_DIRTY)"
 echo "   work : $WORK"
 if [[ "$OS_KIND" == "WSL" ]]; then
   WSL_MEM_OK=$(awk '/^MemTotal:/ {print ($2/1048576 >= 11) ? 1 : 0}' /proc/meminfo)
@@ -202,11 +204,11 @@ extends = "$TRAINER_DIR/experiments/tm14.toml"
 spirit_origin = $SEED_STEPS.0
 REW
 sed -e "s#@RUN@#$RUN#g" -e "s#@BACKEND@#$BACKEND#" -e "s#@THREADS@#$THREADS#" -e "s#@GAMES@#$GAMES#" \
-    -e "s#@MB@#$MB#" -e "s#@ITERS@#$ITERS#" "$BENCH_DIR/train_bench.toml" > "$RUN/train.toml"
+    -e "s#@MB@#$MB#" -e "s#@ITERS@#$ITERS#" -e "s#@ASYNC@#$([[ "$OVERLAP" == on ]] && echo true || echo false)#" "$BENCH_DIR/train_bench.toml" > "$RUN/train.toml"
 
 export INDOCOCO_OBS_PRED=1 INDOCOCO_OBS_EXT=1 INDOCOCO_OBS_TEAM=1 TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1
 export INDOCOCO_SPEED=1 INDOCOCO_METRICS="$RUN/metrics.jsonl"
-unset RIPPLE_WEIGHT
+unset RIPPLE_WEIGHT INDOCOCO_ASYNC_COLLECT   # the toml (async_collect) decides
 cd "$ROOT"   # the trainer finds collision_meshes/ relative to the working directory
 echo ">> seeding checkpoint $SEED_CKPT_NAME (actor) + fresh critic"
 "$BIN" reinit-critic "$RUN/seed_src" "$RUN/checkpoints/1000000000" "$NET_LAYERS" 1 > "$RUN/reinit.log" 2>&1 \
@@ -219,12 +221,15 @@ VRAM_BASE=0; [[ "$BACKEND" == torch ]] && VRAM_BASE="$(vram_now || echo 0)"
 t0=$(date +%s)
 ${BENCH_RUN_PREFIX:-} timeout "${BENCH_TIMEOUT:-3600}" "$BIN" train "$RUN/train.toml" > "$RUN/stdout" 2> "$RUN/stderr" < /dev/null &
 PID=$!
-PEAK=0
+PEAK=0; T_FIRST=""; T_LAST=""; SEEN=0; LOOP=0
 while kill -0 "$PID" 2>/dev/null; do
-  if [[ "$BACKEND" == torch ]]; then v="$(vram_now || echo 0)"; [[ "$v" =~ ^[0-9]+$ ]] && (( v > PEAK )) && PEAK=$v; fi
-  n=$(grep -c '^SPEED ' "$RUN/stdout" 2>/dev/null || true)
-  [[ -t 1 ]] && printf '\r   iteration %s/%s ' "${n:-0}" "$ITERS"
-  sleep 3
+  n=$(grep -c '^SPEED ' "$RUN/stdout" 2>/dev/null || true); n=${n:-0}
+  if (( n > SEEN )); then
+    now=$(date +%s.%N); [[ -n "$T_FIRST" ]] || T_FIRST=$now; T_LAST=$now; SEEN=$n   # wall-clock stamp of the newest iteration
+  fi
+  if [[ "$BACKEND" == torch ]] && (( LOOP % 6 == 0 )); then v="$(vram_now || echo 0)"; [[ "$v" =~ ^[0-9]+$ ]] && (( v > PEAK )) && PEAK=$v; fi
+  [[ -t 1 ]] && printf '\r   iteration %s/%s ' "$n" "$ITERS"
+  LOOP=$((LOOP + 1)); sleep 0.5
 done
 rc=0; wait "$PID" || rc=$?
 [[ -t 1 ]] && printf '\r'; echo ">> trainer exited rc=$rc after $(( $(date +%s) - t0 )) s"
@@ -244,7 +249,14 @@ N_USED=$(( N_ALL > 1 ? N_ALL - 1 : 0 ))
 COLLECT="$(spd collect_s | median)"; CONSUME="$(spd update_s | median)"; SPS="$(spd sps | median)"
 PPO="$(grep -E '^[[:space:]]*PPO/training time:' "$RUN/stdout" | tail -n +2 | sed 's/.*: *//' | median)"
 SPS_MIN="$(spd sps | sort -g | head -1)"; SPS_MAX="$(spd sps | sort -g | tail -1)"
-SPS_INT="$(printf '%.0f' "$SPS")"
+OVL="$(spd overlap_s | median)"; LOGGED="$(printf '%.0f' "$SPS")"
+# True overall sps = steps of iterations 2..n over the wall clock from iteration 1's line to iteration n's line.
+# With overlap on the per-iteration logged sps (steps / (collect + update - overlap)) reads high, so it is not the headline.
+SPS_INT="$LOGGED"
+if (( N_ALL >= 2 )) && [[ -n "$T_FIRST" ]]; then
+  SPS_INT="$(awk -v n="$N_USED" -v a="$T_FIRST" -v b="$T_LAST" 'BEGIN {d=b-a; if (d>0) printf "%.0f", n*300000/d; else print "0"}')"
+  [[ "$SPS_INT" != 0 ]] || SPS_INT="$LOGGED"
+fi
 
 echo
 echo "================ RESULT (median of $N_USED iterations, iteration 1 dropped) ================"
@@ -252,27 +264,28 @@ printf '  machine     : %s | %s | %s %s MiB\n' "$HOST" "$CPU_MODEL" "$GPU_NAME" 
 printf '  config      : %s backend=%s mb=%s threads=%s games=%s\n' "$PROFILE" "$BACKEND" "$MB" "$THREADS" "$GAMES"
 printf '  collection  : %s s   (CPU: RocketSim + obs + policy inference)\n' "$COLLECT"
 printf '  consumption : %s s   (whole PPO update; PPO/training time part: %s s)\n' "$CONSUME" "$PPO"
-printf '  overall     : %s sps (min %s, max %s)   peak VRAM above idle: %s MiB\n' "$SPS_INT" "$SPS_MIN" "$SPS_MAX" "$PEAK_DELTA"
+printf '  overlap     : %s (hidden collection/PPO seconds per iteration: %s)\n' "$OVERLAP" "$OVL"
+printf '  overall     : %s sps wall-clock (iteration-logged median %s, min %s, max %s)   peak VRAM above idle: %s MiB\n' "$SPS_INT" "$LOGGED" "$SPS_MIN" "$SPS_MAX" "$PEAK_DELTA"
 echo "  compare     : $EC2_REF"
 echo "                (this bench has no Galactus/Nexto opponents, so its like-for-like reference is the ec2-* row in results.csv)"
 CSV="$BENCH_DIR/results.csv"
 if [[ -s "$CSV" ]]; then
-  ref="$(awk -F, -v be="$BACKEND" -v mb="$MB" -v th="$THREADS" -v ga="$GAMES" \
-    'NR>1 && $2 ~ /^"?ec2/ && $(NF-11)==be && $(NF-9)==mb && $(NF-8)==th && $(NF-7)==ga {r=$(NF-5)" "$(NF-3)" "$(NF-2)} END {print r}' "$CSV")"
+  ref="$(awk -F, -v be="$BACKEND" -v mb="$MB" -v th="$THREADS" -v ga="$GAMES" -v ov="$OVERLAP" \
+    'NR>1 && $2 ~ /^"?ec2/ && $(NF-14)==be && $(NF-12)==mb && $(NF-11)==th && $(NF-10)==ga && $(NF-2)==ov {r=$(NF-8)" "$(NF-6)" "$(NF-5)} END {print r}' "$CSV")"
   if [[ -n "$ref" ]]; then
     read -r rc rp rs <<< "$ref"
     echo "  vs EC2 bench: EC2 same config = $rc s collection, $rp s PPO, $rs sps -> this machine is $(awk -v a="$SPS" -v b="$rs" 'BEGIN {printf "%.2f", a/b}')x EC2 overall (collection $(awk -v a="$COLLECT" -v b="$rc" 'BEGIN {printf "%.2f", b/a}')x, PPO $(awk -v a="$PPO" -v b="$rp" 'BEGIN {printf "%.2f", b/a}')x as fast)"
   else
-    echo "  vs EC2 bench: no ec2-* row with this exact config (backend/mb/threads/games) in results.csv yet"
+    echo "  vs EC2 bench: no ec2-* row with this exact config (backend/mb/threads/games/overlap) in results.csv yet"
   fi
 fi
 
 JSON_DIR="$BENCH_DIR/results"; mkdir -p "$JSON_DIR"
 csvq() { printf '"%s"' "$(printf '%s' "$1" | sed 's/"/""/g')"; }
 jstr() { printf '"%s"' "$(printf '%s' "$1" | sed 's/\\/\\\\/g;s/"/\\"/g')"; }
-HDR="date_utc,label,hostname,os,cpu,logical_cpus,ram_gb,gpu,vram_mib,driver,backend,profile,mb,threads,games,iters_used,collect_s,consumption_s,ppo_train_s,overall_sps,peak_vram_delta_mib,git_sha"
+HDR="date_utc,label,hostname,os,cpu,logical_cpus,ram_gb,gpu,vram_mib,driver,backend,profile,mb,threads,games,iters_used,collect_s,consumption_s,ppo_train_s,overall_sps,peak_vram_delta_mib,git_sha,overlap,overlap_s,logged_sps"
 [[ -s "$CSV" ]] || echo "$HDR" > "$CSV"
-ROW="$(date -u +%Y-%m-%dT%H:%M:%SZ),$(csvq "$LABEL"),$(csvq "$HOST"),$(csvq "$OS_DESC"),$(csvq "$CPU_MODEL"),$NPROC,$RAM_GB,$(csvq "$GPU_NAME"),$VRAM_MB,$(csvq "$DRIVER"),$BACKEND,$PROFILE,$MB,$THREADS,$GAMES,$N_USED,$COLLECT,$CONSUME,$PPO,$SPS_INT,$PEAK_DELTA,$GIT_SHA$GIT_DIRTY"
+ROW="$(date -u +%Y-%m-%dT%H:%M:%SZ),$(csvq "$LABEL"),$(csvq "$HOST"),$(csvq "$OS_DESC"),$(csvq "$CPU_MODEL"),$NPROC,$RAM_GB,$(csvq "$GPU_NAME"),$VRAM_MB,$(csvq "$DRIVER"),$BACKEND,$PROFILE,$MB,$THREADS,$GAMES,$N_USED,$COLLECT,$CONSUME,$PPO,$SPS_INT,$PEAK_DELTA,$GIT_SHA$GIT_DIRTY,$OVERLAP,$OVL,$LOGGED"
 echo "$ROW" >> "$CSV"
 JSON="$JSON_DIR/$STAMP-$HOST.json"
 cat > "$JSON" <<J
@@ -280,10 +293,10 @@ cat > "$JSON" <<J
   "date_utc": "$(date -u +%Y-%m-%dT%H:%M:%SZ)", "label": $(jstr "$LABEL"), "hostname": $(jstr "$HOST"), "os": $(jstr "$OS_DESC"),
   "cpu": $(jstr "$CPU_MODEL"), "logical_cpus": $NPROC, "ram_gb": $RAM_GB,
   "gpu": $(jstr "$GPU_NAME"), "vram_mib": $VRAM_MB, "driver": $(jstr "$DRIVER"), "cuda": $(jstr "$CUDA_VER"),
-  "backend": "$BACKEND", "profile": "$PROFILE", "mb": $MB, "threads": $THREADS, "games": $GAMES,
+  "backend": "$BACKEND", "profile": "$PROFILE", "overlap": "$OVERLAP", "mb": $MB, "threads": $THREADS, "games": $GAMES,
   "iters_total": $N_ALL, "iters_used": $N_USED, "timesteps_per_iteration": 300000,
   "collect_s": $COLLECT, "consumption_s": $CONSUME, "ppo_train_s": $PPO,
-  "overall_sps": $SPS_INT, "overall_sps_min": $SPS_MIN, "overall_sps_max": $SPS_MAX,
+  "overall_sps": $SPS_INT, "logged_sps_median": $LOGGED, "overlap_s": $OVL, "overall_sps_min": $SPS_MIN, "overall_sps_max": $SPS_MAX,
   "peak_vram_delta_mib": $PEAK_DELTA, "git_sha": $(jstr "$GIT_SHA$GIT_DIRTY"), "seed_checkpoint": "$SEED_CKPT_NAME",
   "opponents": "self-play only (no Galactus/Nexto)", "run_dir": $(jstr "$RUN")
 }

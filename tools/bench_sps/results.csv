@@ -1,0 +1,5 @@
+date_utc,label,hostname,os,cpu,logical_cpus,ram_gb,gpu,vram_mib,driver,backend,profile,mb,threads,games,iters_used,collect_s,consumption_s,ppo_train_s,overall_sps,peak_vram_delta_mib,git_sha,overlap,overlap_s,logged_sps
+2026-11-28T21:21:22Z,"ec2-l4","ip-172-31-26-73","Linux Ubuntu 24.04.4 LTS","AMD EPYC 7R13 Processor",32,121.2,"NVIDIA L4",23034,"595.71.05",torch,fixed,25000,24,384,11,1.3788,1.8828,1.1681,92706,5544,c462e8b+dirty,off,0.0000,91964
+2026-11-28T21:22:06Z,"ec2-l4","ip-172-31-26-73","Linux Ubuntu 24.04.4 LTS","AMD EPYC 7R13 Processor",32,121.2,"NVIDIA L4",23034,"595.71.05",torch,fixed,25000,24,384,11,3.2237,1.9563,1.2322,98264,6510,c462e8b+dirty,on,1.9564,92925
+2026-11-28T21:22:50Z,"ec2-l4","ip-172-31-26-73","Linux Ubuntu 24.04.4 LTS","AMD EPYC 7R13 Processor",32,121.2,"NVIDIA L4",23034,"595.71.05",torch,custom,50000,24,384,11,1.3368,1.8781,0.7615,92693,8278,c462e8b+dirty,off,0.0000,93200
+2026-11-28T21:23:35Z,"ec2-l4","ip-172-31-26-73","Linux Ubuntu 24.04.4 LTS","AMD EPYC 7R13 Processor",32,121.2,"NVIDIA L4",23034,"595.71.05",torch,custom,50000,24,384,11,3.2125,1.9237,0.7891,96760,9246,c462e8b+dirty,on,1.9253,93731

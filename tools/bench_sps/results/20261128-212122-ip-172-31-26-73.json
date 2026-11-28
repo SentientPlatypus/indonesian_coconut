@@ -1,0 +1,11 @@
+{
+  "date_utc": "2026-11-28T21:22:06Z", "label": "ec2-l4", "hostname": "ip-172-31-26-73", "os": "Linux Ubuntu 24.04.4 LTS",
+  "cpu": "AMD EPYC 7R13 Processor", "logical_cpus": 32, "ram_gb": 121.2,
+  "gpu": "NVIDIA L4", "vram_mib": 23034, "driver": "595.71.05", "cuda": "13.2",
+  "backend": "torch", "profile": "fixed", "overlap": "on", "mb": 25000, "threads": 24, "games": 384,
+  "iters_total": 12, "iters_used": 11, "timesteps_per_iteration": 300000,
+  "collect_s": 3.2237, "consumption_s": 1.9563, "ppo_train_s": 1.2322,
+  "overall_sps": 98264, "logged_sps_median": 92925, "overlap_s": 1.9564, "overall_sps_min": 82137.2, "overall_sps_max": 108493.5,
+  "peak_vram_delta_mib": 6510, "git_sha": "c462e8b+dirty", "seed_checkpoint": "tm13_62386M.bpk",
+  "opponents": "self-play only (no Galactus/Nexto)", "run_dir": "/opt/dlami/nvme/bench_sps_test/work/runs/20261128-212122-ip-172-31-26-73"
+}
