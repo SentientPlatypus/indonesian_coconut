@@ -14,7 +14,16 @@ Policy weights worth testing, one `<name>.bpk` per checkpoint. New candidates ge
 
 Headless evals use seed 424242, the air-time clamp on (as deployed), a fresh engine per game and mirrored seeds. Pool = 400 games per opponent, win %.
 
-**Current references:** 1v1 BEST is ST25 (`st25_20728M.bpk` below). **team_best** is the TM10 final (`tm10_57957M.bpk`, user-approved 2026-11-24 9:18 AM ET, America/New_York). TM11 and TM12 finals were exported and not promoted. The RLBot pack still ships the TM2 final (27275M) as the default 2v2/3v3 model (`weights/tm2`); changing that is a separate pack decision. Every `*.bpk` in this folder should have a heading in this file.
+**Current references:** 1v1 BEST is ST25 (`st25_20728M.bpk` below). **team_best** is the TM10 final (`tm10_57957M.bpk`, user-approved 2026-11-24 9:18 AM ET, America/New_York). TM11, TM12, and TM13 finals were exported and not promoted. The RLBot pack still ships the TM2 final (27275M) as the default 2v2/3v3 model (`weights/tm2`); changing that is a separate pack decision. Every `*.bpk` in this folder should have a heading in this file.
+
+### tm13_62957M.bpk
+
+| | |
+|---|---|
+| Lineage | TM13 last checkpoint at END (GCO-lite, Galactus PFSP, entropy 0.008, pre-goal banks / lever 4; 270-wide pred obs), `exp_TM13/checkpoints/1795877497` (62957.3M steps). Warm start was the TM10 final; BT pinned to TM10 all run. **Not promoted**; team_best stays TM10. Official 504-game `tm13_final/` panel used an earlier checkpoint, `1795863914` (62386.1M). |
+| H2H | End-of-run mid (200 g) vs TM10: 2v2 **54.0%** (108-92), 3v3 **55.3%** (110-89, 1 draw), mean 0.5464. Official 504-g panel at 62386.1M vs TM10: 2v2 **55.6%** (280-224), 3v3 **56.0%** (282-222), mean 0.5575. 1v1 vs ST25: mid **52.0%** (104-96 of 200); official **56.2%** (283-221 of 504). |
+| Nexto / Necto / Galactus | End-of-run mid (200 g, Necto/Mega 104 g): Nexto 2v2 **70.5%** (141-59), 3v3 **62.0%** (124-76); Necto 2v2 **97.1%**, 3v3 **96.2%**. Galactus 2v2 **17.0%** (34-166), 3v3 **14.5%** (29-171), 1v1 **53.0%** (106-94). Megabyte 2v2 **20.2%** (21-83). 3v3 kickoff vs Nexto at 1.5 s: win 0.175 / loss 0.305 (win side of the criterion failed). Official 504-g / 256-g Galactus panel at 62386.1M: Nexto 65.1% / 55.8%, Galactus 20.3% / 8.20% / 1v1 50.4%, kickoff 1.5 s win 0.232 / loss 0.318 (passed). |
+| sha256 | `863668f9c301222e9a7bc3800be25ad37b668ec65edcb6be382e552b339cbb35` |
 
 ### tm12_62957M.bpk
 

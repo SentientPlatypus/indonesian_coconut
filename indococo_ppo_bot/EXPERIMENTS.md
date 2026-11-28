@@ -4830,3 +4830,60 @@ Team stats from the official h2h finals (TM12 vs TM10, 504 games; TM12's own rat
 A post-finals Galactus fidelity sidecar (`gal_fidelity.sh`, parent PID 1012798, python PID 1012818, nice 19, timeout 3h) was still running after the official panel. After 1v1 and 2v2 (400 games each): 1v1 `py_exact` 0.400 vs rust 0.5225 (gap +0.1775, **alarm**); 2v2 `py_exact` 0.135 vs rust 0.1175 (gap −0.0125, no alarm). 3v3 had not landed yet. Results go to `tm12_final/gal_fidelity.jsonl`. Official Galactus finals numbers above are the Rust-port eval, same as prior TM panels; quote `py_exact` if comparing to the Python/C++ harness.
 
 TM13 was being smoke-tested / launched on the same box after TM12 training ended. This write-up does not touch TM13, `code_tm13`, or `team_best`.
+
+## TM13 results: last checkpoint exported, team_best stays TM10 (2026-11-28)
+
+Training ended 2026-11-28 at 9:51 AM ET (America/New_York) at 62,957.3M steps (`exp_TM13/checkpoints/1795877497`). Warm start was the TM10 final (`exp_TM10/checkpoints/1795503212`); BT was pinned to that same TM10 checkpoint for the whole run. The last checkpoint is `checkpoints_to_test/tm13_62957M.bpk` @ e2d8651 (sha256 `863668f9c301222e9a7bc3800be25ad37b668ec65edcb6be382e552b339cbb35`). **team_best was not changed** and stays the TM10 final (user-approved 2026-11-24 9:18 AM ET). Promotion was not requested in this write-up.
+
+**End-of-run mid panel** (same checkpoint as the export; last row of `exp_TM13/logs/mid.jsonl` and `exp_TM13/mid/62957300000/`; 200 games unless noted; score **0.4782**):
+
+| Eval | TM13 last (62957.3M) | Notes |
+|---|---|---|
+| h2h 2v2 vs TM10 (200) | **54.0%** (108-92) | each mode ≥ 0.48, mean **0.5464** ≥ 0.52 (pass on this mid panel) |
+| h2h 3v3 vs TM10 (200) | **55.3%** (110-89, 1 draw) | win_rate_decisive 0.5528 |
+| Nexto 2v2 (200) | **70.5%** (141-59) | ≥ 0.55 |
+| Nexto 3v3 (200) | **62.0%** (124-76) | ≥ 0.45 |
+| Necto 2v2 (104) | **97.1%** (101-3) | |
+| Necto 3v3 (104) | **96.2%** (100-4) | |
+| Galactus 2v2 (200) | **17.0%** (34-166) | Rust-Galactus; above TM12 official 16.0% |
+| Galactus 3v3 (200) | **14.5%** (29-171) | above TM12 official 8.98% |
+| Galactus 1v1 (200) | **53.0%** (106-94) | |
+| Megabyte 2v2 (104) | **20.2%** (21-83) | |
+| 1v1 vs ST25 (200) | **52.0%** (104-96) | |
+
+Team stats from that mid (TM13's own rates):
+
+- 2v2: passes/min **1.09**, double commit **0.012**, pair800 **0.099**, demos/min **0.28**
+- 3v3: passes/min **1.50**, double commit **0.016**, pair800 **0.183**, demos/min **0.29**
+
+**Kickoff 3v3 vs Nexto** (same mid, 200 games, `kickoff_audit.jsonl`): first-touch 2.004 s; taker is the expected closest car (left on tie) on 0.985 of kickoffs. Same-pad any two cars 0.035, same-big 0.030. At **1.5 s**: win **0.175**, loss **0.305**, neutral 0.520 — the TM13 criterion (win ≥ 0.20, loss ≤ 0.33) **failed on the win side** (loss passed). At 3 s: win 0.210, loss 0.185, neutral 0.605. Goals by 15 s: for 0.195, against 0.040.
+
+**Official 504-game panel** (`~/ippo_runs/tm13_final/`, finished 10:41 AM ET). The launcher evaluated `exp_TM13/checkpoints/1795863914` at **62,386.1M** (not the last checkpoint). `TEAM_PROMOTE.json` score 0.4655, `promote_team: true` (recommendation only; team_best was not touched). All official h2h games vs TM10 are decisive.
+
+| Eval | TM13 62386.1M (504-g panel) | TM10 final (same panel) | Notes |
+|---|---|---|---|
+| h2h 2v2 vs TM10 (504) | **55.6%** (280-224) | — | each mode ≥ 0.48 (pass), mean **0.5575** ≥ 0.52 (pass) |
+| h2h 3v3 vs TM10 (504) | **56.0%** (282-222) | — | |
+| Nexto 2v2 (504) | **65.1%** (328-176) | **67.3%** | `nexto_*_best` in TEAM_PROMOTE.json |
+| Nexto 3v3 (504) | **55.8%** (280-222, 2 draws) | **59.3%** | win_rate_decisive |
+| Necto 2v2 (504) | **96.4%** (486-18) | **93.3%** | |
+| Necto 3v3 (504) | **94.6%** (477-27) | **94.6%** | |
+| Galactus 2v2 (256) | **20.3%** (52-204) | **10.5%** (27-229) | Rust-Galactus |
+| Galactus 3v3 (256) | **8.20%** (21-235) | **7.03%** (18-238) | below TM12 official 8.98% |
+| Galactus 1v1 (504) | **50.4%** (254-250) | — | |
+| Megabyte 2v2 (256) | **17.6%** (45-211) | — | |
+| 1v1 vs ST25 (504) | **56.2%** (283-221) | — | |
+
+External mean in `TEAM_PROMOTE.json` was 0.3734 vs TM10's 0.3604, so the "not below TM10 by more than 0.04" part passed. 3v3 kickoff vs Nexto at 1.5 s on this 504-game audit: win **0.232**, loss **0.318** (criterion **passed**). First-touch 1.986 s; expected taker 0.968; same-pad 0.040, same-big 0.030. At 3 s: win 0.264, loss 0.175.
+
+**Galactus fidelity** (`tm13_final/gal_fidelity.jsonl`, 400 games, seed 424242, rust bin `exp_TM13/indococo-train`; the sidecar used the 62,386.1M official-finals policy, not the 62,957.3M export):
+
+| mode | py_exact | ±se | py_jit | rust | gap | alarm |
+|---|---|---|---|---|---|---|
+| 1v1 | 0.295 | 0.023 | 0.335 | 0.532 | +0.198 | ALARM |
+| 2v2 | 0.128 | 0.017 | 0.152 | 0.112 | −0.040 | |
+| 3v3 | 0.125 | 0.017 | 0.128 | 0.110 | −0.017 | |
+
+1v1 `py_exact` 0.295 vs rust 0.532 (gap +0.1975, **alarm**). 2v2 and 3v3 gaps are within the no-alarm band (rust slightly below `py_exact`). Official Galactus numbers above are the Rust-port eval, same as prior TM panels; quote `py_exact` if comparing to the Python/C++ harness.
+
+TM14 was launched after these finals from the 62,386.1M `FINAL_CKPT` (not from the 62,957.3M last checkpoint). This write-up does not touch TM14 training, `team_best`, or the RLBot pack.
