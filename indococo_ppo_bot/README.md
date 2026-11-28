@@ -124,18 +124,23 @@ process. A resumed run skips the finished part of the warm-up.
 
 ### Collection overlap and league device
 
-Both default off. A toml that does not set them, including ST22 and ST23,
-keeps the sequential loop and the historical Galactus/Megabyte placement.
-Do not set `policy_bf16` or `critic_bf16`. An earlier bf16 trial raised KL.
+`async_collect` is **on by default** (KWI-31 A/B passed, see EXPERIMENTS.md "KWI-31"). Turn it off
+with `async_collect = false` in the toml or `INDOCOCO_ASYNC_COLLECT=0` in the environment (the
+env var wins; `1` forces it on). The trainer prints `async_collect=<bool>` at start. TM14 and
+earlier runs launched with the key unset ran sequentially; a resumed or new run with the key unset
+now overlaps. `league_bots_device` still defaults to the historical path.
+Do not set `policy_bf16` or `critic_bf16`. bf16 raised KL and lowered strength in the KWI-30 learning A/B.
 
 ```toml
-async_collect = true
+async_collect = false         # opt out of the overlap
 league_bots_device = "cuda"   # or "cpu"; omit or "default" for the historical path
 ```
 
-`async_collect` trains rollout N on the GPU while the collectors gather
-rollout N+1 with the weights from before that update. That is a one-iteration
-lag. PPO's importance ratio keeps using the log-probs stored at collection
+**Data pipeline.** One iteration is collect then update. With the overlap, the collectors gather
+rollout N+1 while PPO trains on rollout N, so the sequence is: collect 1 (alone), then
+{collect N+1 || update N}, then update N+1 once collection N+1 is joined.
+The collectors use the weights from before that update, a one-iteration
+policy lag (rollout N+1 was acted by the policy that N was collected with). PPO's importance ratio keeps using the log-probs stored at collection
 time (the behaviour policy). It does not recompute them from the updated
 net. The opponent for N+1 is chosen from the league as it stands before this
 update's snapshot, and that choice is cloned before `on_iteration` runs.

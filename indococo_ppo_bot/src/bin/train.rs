@@ -95,8 +95,10 @@ struct TrainConfig {
     #[serde(default = "default_mix")]
     state_setters: Vec<WeightedSetter>,
     /// Gather rollout N+1 with the pre-update policy while rollout N is
-    /// trained. Off keeps the sequential loop.
-    #[serde(default)]
+    /// trained (one iteration of policy lag; KWI-31 A/B passed). Default on.
+    /// `async_collect = false` or `INDOCOCO_ASYNC_COLLECT=0` keeps the
+    /// sequential loop.
+    #[serde(default = "default_async_collect")]
     async_collect: bool,
     /// Where Galactus and Megabyte run. `default` is the historical
     /// placement (both on CUDA, the calling thread's stream). `cuda` is
@@ -141,6 +143,22 @@ struct TrainConfig {
 #[serde(default, deny_unknown_fields)]
 struct CriticTrainConfig {
     extra_inputs: Vec<String>,
+}
+
+fn default_async_collect() -> bool {
+    true
+}
+
+/// `INDOCOCO_ASYNC_COLLECT` wins over the toml: `0`/`false`/`off` forces the
+/// sequential loop, `1`/`true`/`on` forces the overlap, unset or anything else
+/// keeps the toml value.
+// shortcut: no warning on an unparsable value; upgrade if a launcher typo ever matters.
+fn async_collect_override(env: Option<&str>, cfg: bool) -> bool {
+    match env.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "false" | "off") => false,
+        Some("1" | "true" | "on") => true,
+        _ => cfg,
+    }
 }
 
 /// `[team]` of the train config.
@@ -618,7 +636,10 @@ fn print_tf32_status() {
     }
 }
 
-fn train_cfg(cfg: TrainConfig) {
+fn train_cfg(mut cfg: TrainConfig) {
+    cfg.async_collect =
+        async_collect_override(std::env::var("INDOCOCO_ASYNC_COLLECT").ok().as_deref(), cfg.async_collect);
+    println!("async_collect={} (collect N+1 overlaps PPO on N)", cfg.async_collect);
     print_tf32_status();
     if cfg.nf_intra_threads > 0 {
         tch::set_num_threads(cfg.nf_intra_threads as i32);
@@ -3207,7 +3228,7 @@ mod tests {
         assert_eq!(c.opponents.chance, 0.15);
         assert!(c.opponents.fixed.is_empty());
         assert_eq!(c.state_setters, default_mix());
-        assert!(!c.async_collect);
+        assert!(c.async_collect, "overlap is the default");
         assert!(!c.collect_stream_priority);
         assert_eq!(c.nf_intra_threads, 0);
         assert_eq!(c.mask_upload, MaskUpload::I64);
@@ -3216,18 +3237,29 @@ mod tests {
     }
 
     #[test]
-    fn speed_flags_parse_and_default_off() {
+    fn speed_flags_parse_and_async_default_on() {
         let c = parse("async_collect = true\nleague_bots_device = \"cuda\"\n");
         assert!(c.async_collect);
         assert_eq!(c.league_bots_device, LeagueBotsDevice::Cuda);
         let cpu = parse("league_bots_device = \"cpu\"\n");
         assert_eq!(cpu.league_bots_device, LeagueBotsDevice::Cpu);
-        assert!(!cpu.async_collect);
+        assert!(cpu.async_collect);
+        assert!(!parse("async_collect = false\n").async_collect);
         assert!(!cpu.collect_stream_priority);
         let prio = parse("async_collect = true\ncollect_stream_priority = true\nnf_intra_threads = 4\n");
         assert!(prio.async_collect);
         assert!(prio.collect_stream_priority);
         assert_eq!(prio.nf_intra_threads, 4);
+    }
+
+    #[test]
+    fn async_collect_env_override() {
+        assert!(!async_collect_override(Some("0"), true));
+        assert!(!async_collect_override(Some(" Off "), true));
+        assert!(async_collect_override(Some("1"), false));
+        assert!(async_collect_override(None, true));
+        assert!(!async_collect_override(None, false));
+        assert!(async_collect_override(Some("maybe"), true));
     }
 
     #[test]

@@ -4888,3 +4888,36 @@ External mean in `TEAM_PROMOTE.json` was 0.3734 vs TM10's 0.3604, so the "not be
 1v1 `py_exact` 0.295 vs rust 0.532 (gap +0.1975, **alarm**). 2v2 and 3v3 gaps are within the no-alarm band (rust slightly below `py_exact`). Official Galactus numbers above are the Rust-port eval, same as prior TM panels; quote `py_exact` if comparing to the Python/C++ harness.
 
 TM14 was launched from the 62,386.1M checkpoint and had already pinned `$BT` to the TM10 final (`BT_PIN`). The running TM14 trainer, its `BT_PIN`, and `tm_TM14.env` were not modified, restarted, or swapped; TM14 mid-evals, alarms, and finals therefore still compare h2h against TM10 (intentional). The new team_best pointer applies from the next launcher started without that pin. The TM13 official-finals checkpoint is 270-wide and is not in the RLBot pack.
+
+## KWI-31 — Collection overlap (`async_collect`) learning A/B: PASS, default on for new runs (2026-11-28)
+
+**Question.** Does collecting rollout N+1 while PPO trains on rollout N (one iteration of policy lag) change what the bot learns?
+
+**Setup.** Arm A sequential fp32 (`/opt/dlami/nvme/bf16_ab/armA`), arm B `async_collect = true` (`/opt/dlami/nvme/overlap_ab/armB`), same
+binary source (SHA d5e5ef4), same TM13-era start S (61,334.0M steps), 201.6M steps each in 8 chunks of 25.2M, alongside the live trainer at
+nice 19 (A beside TM13, B beside TM14, so arm wall times do not compare). Evals use the standard seed and jitter-on Galactus.
+
+| Result | A sequential | B overlap |
+|---|---|---|
+| Galactus 2v2 (1200 g pooled) | 161/1200 = 13.4% | 152/1200 = 12.7% |
+| Galactus 3v3 (1200 g pooled) | 127/1200 = 10.6% | 126/1200 = 10.5% |
+| h2h vs start S, 2v2 / 3v3 (400 g) | 50.2% / 49.9% | 52.2% / 48.7% |
+| h2h B vs A, 2v2 / 3v3 (400 g) | | 52.7% / 50.9% |
+| Explained variance | 0.854 | 0.854 |
+| Value loss / entropy / reward per step (B over A) | | 0.994x / 0.999x / 1.02x |
+| KL / clip fraction (B over A) | | 1.67x / 1.63x (both tiny: ~1e-4, ~7e-4) |
+| True sps, clean bench (TM14 paused) | 1.00x | **1.28x** (aggregate 1.24x) |
+
+**Verdict: PASS.** No strength or training-statistic difference beyond noise (every Galactus and h2h difference p > 0.1); the
+extra KL/clip is the expected off-policy lag and stays far below the clip range. Full report on the box:
+`/opt/dlami/nvme/overlap_ab/RESULTS.md`, per-chunk tables in `analyze_overlap.out`.
+
+**Decision (Gene, 2026-11-28).** `async_collect` is the default for runs started after TM14. `src/bin/train.rs`: `async_collect` defaults to
+true; `async_collect = false` in the toml or `INDOCOCO_ASYNC_COLLECT=0` turns it off (env wins). TM14 itself keeps its sequential
+loop (its binary and config were not touched). The iteration-report `Throughput/overall` is `steps / (collect + update - overlap)` and reads
+about 14% above the real rate with the overlap on; compare runs by steps over wall clock (`tools/bench_sps` does).
+
+**Skipped / risks.** Only one seed per arm and 1200-game Galactus cells (95% CI about ±2 points), so a drop under ~3 points would not show.
+The lag grows with the update time, so a slower GPU keeps the same one-iteration lag but a larger relative KL. VRAM is higher with
+the overlap (+1.0 GB at mb 25k and 50k in the `tools/bench_sps` rows: 5.5 -> 6.5 GB and 8.3 -> 9.2 GB), which matters on 6-8 GB cards; opt out there with
+`INDOCOCO_ASYNC_COLLECT=0`. In self-play without Galactus/Nexto the overlap gains only 1.06x on the L4 (collection slows from 1.4 s to 3.2 s while it overlaps), against 1.28x with the real opponent pool.
