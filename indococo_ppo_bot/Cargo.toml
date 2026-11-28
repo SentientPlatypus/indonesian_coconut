@@ -42,14 +42,14 @@ required-features = ["ripple"]
 [dependencies]
 glam = { version = "0.34", features = ["serde"] }
 rand = "0.10.1"
-rlgymppo-utils = { git = "https://github.com/SentientPlatypus/indococo-ppo", rev = "22c3575aac18517089044a68a0fb8787c49b57b6" }
+rlgymppo-utils = { git = "https://github.com/SentientPlatypus/indococo-ppo", rev = "6e5866a1de51111d82dea27f92165b5e15a076b8" }
 serde = { version = "1", features = ["derive"] }
 toml = "1.1"
 
 # training
 burn = { version = "0.22.0", optional = true, default-features = false, features = ["std"] }
 burn-store = { version = "0.22.1", optional = true, features = ["pytorch"] }
-rlgymppo = { git = "https://github.com/SentientPlatypus/indococo-ppo", rev = "22c3575aac18517089044a68a0fb8787c49b57b6", optional = true, default-features = false }
+rlgymppo = { git = "https://github.com/SentientPlatypus/indococo-ppo", rev = "6e5866a1de51111d82dea27f92165b5e15a076b8", optional = true, default-features = false }
 serde_json = { version = "1", optional = true }
 # Use the same tch version as burn-tch (0.22.0) to avoid links conflicts
 tch = { version = "0.22.0", optional = true, default-features = false }
@@ -60,8 +60,8 @@ ndarray = { version = "0.16", optional = true }
 rayon = { version = "1.12", optional = true }
 
 # deploy
-rlgymppo-model = { git = "https://github.com/SentientPlatypus/indococo-ppo", rev = "22c3575aac18517089044a68a0fb8787c49b57b6", optional = true }
-rlgymppo-rlbot = { git = "https://github.com/SentientPlatypus/indococo-ppo", rev = "22c3575aac18517089044a68a0fb8787c49b57b6", optional = true }
+rlgymppo-model = { git = "https://github.com/SentientPlatypus/indococo-ppo", rev = "6e5866a1de51111d82dea27f92165b5e15a076b8", optional = true }
+rlgymppo-rlbot = { git = "https://github.com/SentientPlatypus/indococo-ppo", rev = "6e5866a1de51111d82dea27f92165b5e15a076b8", optional = true }
 rlbot-rocketsim = { version = "0.2.0", optional = true }
 rustc-hash = { version = "2.1.1", optional = true }
 
@@ -85,10 +85,6 @@ cc = "1"
 # Same 0.3.3 sources. quantize_physics defaults on, so training arenas keep
 # the registry tick. Ripple's forecast arena is the one that turns it off.
 rocketsim = { path = "vendor/rocketsim" }
-
-[patch."https://github.com/SentientPlatypus/indococo-ppo"]
-# 22c3575 plus a halfway rebuild for external policies whose action_delay is 0.
-rlgymppo = { path = "vendor/rlgymppo" }
 
 [profile.release]
 debug = 1

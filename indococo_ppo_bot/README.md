@@ -2,8 +2,14 @@
 
 The indonesian_coconut 1v1 bot rebuilt on the
 [indococo-ppo](https://github.com/SentientPlatypus/indococo-ppo) framework
-(Rust; RocketSim + Burn PPO). The framework crates are a cargo git
-dependency pinned to rev `416a097`.
+(Rust; RocketSim + Burn PPO). The framework crates (`rlgymppo`,
+`rlgymppo-model`, `-utils`, `-nexto`, `-rlbot`) are cargo git dependencies on
+the fork, all pinned to the same rev (`6e5866a`) in `Cargo.toml`. Nothing is
+vendored: the trainer changes that used to live in `vendor/rlgymppo`
+(collect/learn overlap, PFSP and opponent-pick hooks, delay-0 external refresh,
+critic extras, torch pinned upload) are in the fork's `rlgymppo` crate. To change
+the trainer, commit to the fork, then bump every `rev` together (a mixed rev
+duplicates the crates) and run `cargo metadata` to refresh `Cargo.lock`.
 
 What carries over from the Python stack:
 

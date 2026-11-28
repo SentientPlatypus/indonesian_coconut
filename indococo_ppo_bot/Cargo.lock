@@ -6054,6 +6054,7 @@ dependencies = [
 [[package]]
 name = "rlgymppo"
 version = "0.1.0"
+source = "git+https://github.com/SentientPlatypus/indococo-ppo?rev=6e5866a1de51111d82dea27f92165b5e15a076b8#6e5866a1de51111d82dea27f92165b5e15a076b8"
 dependencies = [
  "arrayvec",
  "burn",
@@ -6076,7 +6077,7 @@ dependencies = [
 [[package]]
 name = "rlgymppo-model"
 version = "0.1.0"
-source = "git+https://github.com/SentientPlatypus/indococo-ppo?rev=22c3575aac18517089044a68a0fb8787c49b57b6#22c3575aac18517089044a68a0fb8787c49b57b6"
+source = "git+https://github.com/SentientPlatypus/indococo-ppo?rev=6e5866a1de51111d82dea27f92165b5e15a076b8#6e5866a1de51111d82dea27f92165b5e15a076b8"
 dependencies = [
  "burn",
  "thiserror 2.0.21",
@@ -6085,7 +6086,7 @@ dependencies = [
 [[package]]
 name = "rlgymppo-nexto"
 version = "0.1.0"
-source = "git+https://github.com/SentientPlatypus/indococo-ppo?rev=22c3575aac18517089044a68a0fb8787c49b57b6#22c3575aac18517089044a68a0fb8787c49b57b6"
+source = "git+https://github.com/SentientPlatypus/indococo-ppo?rev=6e5866a1de51111d82dea27f92165b5e15a076b8#6e5866a1de51111d82dea27f92165b5e15a076b8"
 dependencies = [
  "burn",
  "burn-store",
@@ -6096,7 +6097,7 @@ dependencies = [
 [[package]]
 name = "rlgymppo-rlbot"
 version = "0.1.0"
-source = "git+https://github.com/SentientPlatypus/indococo-ppo?rev=22c3575aac18517089044a68a0fb8787c49b57b6#22c3575aac18517089044a68a0fb8787c49b57b6"
+source = "git+https://github.com/SentientPlatypus/indococo-ppo?rev=6e5866a1de51111d82dea27f92165b5e15a076b8#6e5866a1de51111d82dea27f92165b5e15a076b8"
 dependencies = [
  "burn",
  "rand 0.10.3",
@@ -6110,7 +6111,7 @@ dependencies = [
 [[package]]
 name = "rlgymppo-utils"
 version = "0.1.0"
-source = "git+https://github.com/SentientPlatypus/indococo-ppo?rev=22c3575aac18517089044a68a0fb8787c49b57b6#22c3575aac18517089044a68a0fb8787c49b57b6"
+source = "git+https://github.com/SentientPlatypus/indococo-ppo?rev=6e5866a1de51111d82dea27f92165b5e15a076b8#6e5866a1de51111d82dea27f92165b5e15a076b8"
 dependencies = [
  "arrayvec",
  "rand 0.10.3",
