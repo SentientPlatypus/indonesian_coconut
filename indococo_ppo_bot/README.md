@@ -145,7 +145,10 @@ the critic's input, default empty = 270-wide critic, bit-identical rollouts:
 Rows come from `src/critic_extras.rs` through the fork's `CriticExtraProvider` and are stored,
 used for GAE values and the truncation bootstrap, and concatenated after the (empty) shared
 head. Warm start: `CRITIC_EXTRA_INPUTS=global_cars indococo-train widen-critic-extras <src> <dst>`
-zero-inits the new first-layer columns and checks V is identical at step 0.
+zero-inits the new first-layer columns and checks V is identical at step 0. Prefer `src` ≠ `dst`.
+In-place (`src` == `dst`) used to `fs::copy` actor.bpk onto itself and truncate it to 0 bytes
+(KWI-34 arm B, 2026-11-29); `copy_file_unless_same` now skips that copy. The running `e66c7fd`
+binary does not include the guard. `kwi34_ab.sh` restores and asserts actor.bpk after widen.
 
 ### Collection overlap and league device
 

@@ -767,12 +767,8 @@ fn reinit_critic(src: &Path, dst: &Path, layers_spec: &str, seed: u64) {
     std::fs::create_dir_all(dst).unwrap_or_else(|e| {
         panic!("reinit-critic cannot create {}: {e}", dst.display())
     });
-    std::fs::copy(src.join("actor.bpk"), dst.join("actor.bpk")).unwrap_or_else(|e| {
-        panic!("reinit-critic copy actor.bpk: {e}")
-    });
-    std::fs::copy(src.join("stats.toml"), dst.join("stats.toml")).unwrap_or_else(|e| {
-        panic!("reinit-critic copy stats.toml: {e}")
-    });
+    copy_file_unless_same(&src.join("actor.bpk"), &dst.join("actor.bpk"));
+    copy_file_unless_same(&src.join("stats.toml"), &dst.join("stats.toml"));
     let dev = Device::flex();
     // Seed immediately before critic init so the seed uniquely determines
     // the new critic (actor init would otherwise consume RNG from the device).
@@ -1994,6 +1990,28 @@ fn speed_bench(config: &Path, iters: u64) {
     }
 }
 
+/// Copy `src` to `dst`, but do nothing when they are the same file.
+/// `std::fs::copy` of a path onto itself opens the destination with O_TRUNC
+/// first, so an in-place `widen-critic-extras a a` used to leave actor.bpk
+/// at 0 bytes (KWI-34 arm B, 2026-11-29).
+fn copy_file_unless_same(src: &Path, dst: &Path) {
+    if src == dst {
+        return;
+    }
+    if let (Ok(a), Ok(b)) = (std::fs::metadata(src), std::fs::metadata(dst)) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if a.dev() == b.dev() && a.ino() == b.ino() {
+                return;
+            }
+        }
+    }
+    std::fs::copy(src, dst).unwrap_or_else(|e| {
+        panic!("copy {} -> {}: {e}", src.display(), dst.display())
+    });
+}
+
 /// `widen-critic-extras <src_ck> <dst_ck>`: copy actor and stats, widen the
 /// critic's first layer by the process-wide critic extra width (zero-init
 /// columns). If the critic is already wide, copy it. Prints WIDEN_CRITIC
@@ -2017,7 +2035,7 @@ fn widen_critic_extras(src: &Path, dst: &Path) {
     init_from_default(true).expect("load collision meshes");
     let dev = Device::flex();
     std::fs::create_dir_all(dst).expect("create dst");
-    std::fs::copy(src.join("actor.bpk"), dst.join("actor.bpk")).expect("copy actor");
+    copy_file_unless_same(&src.join("actor.bpk"), &dst.join("actor.bpk"));
     if src.join("stats.toml") != dst.join("stats.toml") {
         let _ = std::fs::copy(src.join("stats.toml"), dst.join("stats.toml"));
     }
@@ -3018,6 +3036,19 @@ mod tests {
     }
 
     #[test]
+    fn copy_file_unless_same_does_not_truncate() {
+        let dir = std::env::temp_dir().join(format!("copy_unless_same_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tmp");
+        let p = dir.join("actor.bpk");
+        std::fs::write(&p, b"not-empty").expect("write");
+        super::copy_file_unless_same(&p, &p);
+        assert_eq!(std::fs::read(&p).expect("read self"), b"not-empty");
+        let q = dir.join("other.bpk");
+        super::copy_file_unless_same(&p, &q);
+        assert_eq!(std::fs::read(&q).expect("read other"), b"not-empty");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn widen_safetensors_round_trip_and_rejects_non_safetensors() {
         let dev = Device::flex();
         let (from, to) = (8usize, 12usize);

@@ -60,7 +60,18 @@ write_rewards() { # $1 = arm dir; idempotent, also run on resume
 setup_arm() { # $1 = A|B
   local a=$1 X=$W/arm_$1
   [[ -s $GCO_TOML ]] || die "missing GCO reward $GCO_TOML"
-  [[ -e $X/checkpoints ]] && { write_rewards "$X"; log "arm $a exists, resuming (rewards -> $GCO_TOML)"; return; }
+  if [[ -e $X/checkpoints ]]; then
+    write_rewards "$X"
+    # widen-critic-extras src==dst used fs::copy onto itself and truncated actor.bpk to 0.
+    local name; name=$(basename "$START_CK")
+    if [[ ! -s $X/checkpoints/$name/actor.bpk ]]; then
+      cp -p "$START_CK/actor.bpk" "$X/checkpoints/$name/actor.bpk"
+      log "arm $a restored empty actor.bpk from START_CK"
+    fi
+    [[ -s $X/checkpoints/$name/actor.bpk ]] || die "arm $a actor.bpk still empty"
+    log "arm $a exists, resuming (rewards -> $GCO_TOML)"
+    return
+  fi
   mkdir -p "$X/checkpoints" "$X/logs"
   local name; name=$(basename "$START_CK")
   cp -r "$START_CK" "$X/checkpoints/$name"
@@ -68,6 +79,12 @@ setup_arm() { # $1 = A|B
     ( cd "$MESH_REPO" && CRITIC_EXTRA_INPUTS=global_cars nice -n 19 "$BIN" widen-critic-extras \
         "$X/checkpoints/$name" "$X/checkpoints/$name" ) > "$X/logs/widen_critic.log" 2>&1
     grep -q 'step0_max_abs_value_diff' "$X/logs/widen_critic.log" || die "widen-critic-extras failed"
+    # in-place widen (src==dst) can truncate actor.bpk via fs::copy onto itself
+    if [[ ! -s $X/checkpoints/$name/actor.bpk ]]; then
+      cp -p "$START_CK/actor.bpk" "$X/checkpoints/$name/actor.bpk"
+      log "arm $a restored actor.bpk after in-place widen"
+    fi
+    cmp -s "$START_CK/actor.bpk" "$X/checkpoints/$name/actor.bpk" || die "arm $a actor.bpk != START_CK"
   fi
   write_rewards "$X"
   local ex='[]'; [[ $a == B ]] && ex='["global_cars"]'
@@ -82,8 +99,22 @@ setup_arm() { # $1 = A|B
   ! grep -q exp_TM14/checkpoints "$X/train.toml" || die "arm $a still points at TM14 checkpoints"
 }
 
+arm_train_done() { # $1=A|B; true if last ckpt already ran WARM+PPO from START0
+  local X=$W/arm_$1 ck ts
+  ck="$X/checkpoints/$(ls "$X/checkpoints" 2>/dev/null | grep -E "^[0-9]+$" | sort -n | tail -1)"
+  [[ -s $ck/actor.bpk && -f $ck/stats.toml ]] || return 1
+  ts=$(awk -F" = " "/^cumulative_timesteps/{print \$2; exit}" "$ck/stats.toml")
+  [[ -n ${ts:-} && $ts -ge $((START0 + WARM + PPO)) ]]
+}
+
 run_arm() {
   local X=$W/arm_$1
+  if arm_train_done "$1"; then
+    log "arm $1 already at target timesteps, skipping train"
+    return
+  fi
+  local lastck; lastck=$(ls -d "$X"/checkpoints/[0-9]* | sort -n | tail -1)
+  [[ -s $lastck/actor.bpk ]] || die "arm $1 actor.bpk empty, not training"
   log "arm $1 train start"
   ( cd "$MESH_REPO" && INDOCOCO_METRICS=$X/logs/metrics.jsonl nice -n 19 "$BIN" train "$X/train.toml" ) >> "$X/logs/train.log" 2>&1
   log "arm $1 train done: $(ls "$X/checkpoints" | grep -E '^[0-9]+$' | sort -n | tail -1)"

@@ -4962,6 +4962,8 @@ show at 400 games.
 
 **Started 2026-11-29 10:21 AM ET** (driver PID 297118, arm A trainer 298051, BIN `indococo-train-kwi34-e66c7fd`): the A/B uses the **original pre-TM14b GCO reward** (`exp_TM14/cfg/experiments/tm14.toml`, spirit_origin 62,386.1M), **not** chain_dash; the staged script had copied the live `exp_TM14/tm_rewards.toml`, which extends tm14b.toml since the TM14b cut. Launch fixes (plumbing only): `grep -qF` for the `[]` extra_inputs check, libtorch `LD_LIBRARY_PATH` and TM14's obs env (`INDOCOCO_OBS_EXT/TEAM/PRED=1`) exported in the script, rewards rebuilt on resume with a chain_dash guard, and the /proc scan tolerates exiting PIDs. Arm A ~90k sps.
 
+**Arm A done / arm B crash and resume (2026-11-29).** Arm A finished 12:01 PM ET at 62,726.0M (`arm_A/checkpoints/1795971680` = START0+20M+300M). Arm B then panicked loading `actor.bpk` (`failed to fill whole buffer`): `widen-critic-extras` was called with src == dst, and `std::fs::copy` of actor.bpk onto itself truncated it to 0 bytes. The widened critic was fine (`step0_max_abs_value_diff=0`, 33,010,692 bytes vs TM13 31,601,668); optimizers still matched TM13. Restored actor.bpk from TM13 (md5 `32ad627d96880a365f65d548c2f73ec5`). Script now skips an arm whose last ckpt is already at START0+WARM+PPO, restores an empty start actor.bpk from START_CK, and refuses to train if the latest actor.bpk is empty. Relaunched 12:18 PM ET (driver 1875722, trainer 1876676, same BIN `e66c7fd`, GCO, no chain_dash); A skipped, B in 20M critic warm-up. Source guard `copy_file_unless_same` is in this commit and is **not** in the running binary.
+
 ## KWI-36 — Human pre-goal start-state curriculum (2026-11-28)
 
 Gene asked for Terminal's GCO trick: start episodes 1-10 s before goals, but
