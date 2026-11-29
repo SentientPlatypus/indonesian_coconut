@@ -73,7 +73,11 @@ if ! ls $X/checkpoints 2>/dev/null | grep -qE '^[0-9]+$'; then
   tb=$(cat "$R/team_best/FINAL_CKPT" 2>/dev/null || true)
   [[ "$tb" == "$BT_PIN" ]] || log "WARNING: team_best ($tb) != BT_PIN ($BT_PIN); TM13 gates vs BT_PIN. team_best is not changed."
 fi
-B=$X/indococo-train
+# TM14b: B_RUN=<binary> resumes an existing run on a new binary (a new path
+# next to the run's own copy, which is kept); unset = the run's copy.
+B=${B_RUN:-$X/indococo-train}
+[[ -x $B ]] || die "run binary $B missing"
+[[ -n ${B_RUN:-} ]] && log "$RUN ($VARIANT) resumes on B_RUN=$B"
 # Eval binary for Galactus / Megabyte / Nexto / Necto: the run's own copy by
 # default (B0 must then be tm4pre or later); EVAL_BIN=<binary> to override.
 EVAL_BIN=${EVAL_BIN:-$B}

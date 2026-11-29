@@ -7,6 +7,7 @@
 use crate::consts::TICKS_PER_SECOND;
 use crate::resets;
 use crate::rewards::air_dribble_bump::in_air_dribble;
+use crate::rewards::chain_dash::ChainDashTracker;
 use crate::state::{CarView, StateView};
 
 /// cos(45 deg): the ball must be within 45 deg of straight under the wheels
@@ -39,6 +40,11 @@ pub struct StepEvents {
     /// Scored within [`AERIAL_GOAL_S`] of its own airborne touch. Only set
     /// by [`EventTracker`].
     pub aerial_goal: bool,
+    /// TM14b: a wavedash landing (dodge then landing within 0.5 s; see
+    /// [`ChainDashTracker`]), with or without speed gain. Only set by [`EventTracker`].
+    pub wavedash: bool,
+    /// Earlier landings in the current chain at this landing (0 = first).
+    pub dash_chain: u32,
 }
 
 impl StepEvents {
@@ -67,6 +73,8 @@ impl StepEvents {
                     air_dribble_bump: false,
                     goal: false,
                     aerial_goal: false,
+                    wavedash: false,
+                    dash_chain: 0,
                 }
             })
             .collect()
@@ -85,6 +93,7 @@ pub struct EventTracker {
     prev: Option<StateView>,
     last_air_touch: Vec<Option<u64>>,
     last_toucher: Option<usize>,
+    dash: ChainDashTracker,
 }
 
 impl EventTracker {
@@ -92,6 +101,7 @@ impl EventTracker {
     pub fn reset(&mut self, initial: StateView) {
         self.last_air_touch = vec![None; initial.cars.len()];
         self.last_toucher = None;
+        self.dash.reset(&initial);
         self.prev = Some(initial);
     }
 
@@ -104,6 +114,12 @@ impl EventTracker {
             _ => Vec::new(),
         };
         self.last_air_touch.resize(cur.cars.len(), None);
+        for (e, l) in events.iter_mut().zip(self.dash.step(&cur)) {
+            if let Some(l) = l {
+                e.wavedash = true;
+                e.dash_chain = l.chain;
+            }
+        }
         for (i, e) in events.iter_mut().enumerate() {
             let in_dribble =
                 in_air_dribble(&cur.cars[i], self.last_air_touch[i], cur.tick_count, window);

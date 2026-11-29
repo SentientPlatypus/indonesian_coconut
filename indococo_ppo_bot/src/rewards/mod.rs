@@ -21,6 +21,7 @@ pub mod air_dribble_sequence;
 pub mod air_touch_height;
 pub mod ang_vel;
 pub mod ball_travel;
+pub mod chain_dash;
 pub mod boost_change;
 pub mod boost_keep;
 pub mod clear_path_finish;

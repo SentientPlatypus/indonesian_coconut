@@ -147,6 +147,13 @@ impl SharedInfo {
             self.metrics["Events/Air Dribble Bumps per min"] += per_min(e.air_dribble_bump);
             self.metrics["Events/Goals per min"] += per_min(e.goal);
             self.metrics["Events/Aerial Goals per min"] += per_min(e.aerial_goal);
+            // TM14b: wavedash landings, chained landings (within 0.5 s of the
+            // last) and the mean chain length (dashes in the chain) at a landing.
+            self.metrics["Events/Wavedashes per min"] += per_min(e.wavedash);
+            self.metrics["Events/Chain dashes per min"] += per_min(e.wavedash && e.dash_chain > 0);
+            if e.wavedash {
+                self.metrics["Events/Chain length"] += AvgTracker::from(f64::from(e.dash_chain + 1));
+            }
         }
         if let Some(v) = team_view {
             self.count_team(&v);

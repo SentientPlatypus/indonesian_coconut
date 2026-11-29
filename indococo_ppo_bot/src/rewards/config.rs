@@ -28,6 +28,7 @@ use super::flick::Flick;
 use super::flip_reset::{FlipReset, FlipResetParams};
 use super::flip_reset_gated::{FlipResetGated, FlipResetGatedParams};
 use super::flip_reset_use::{FlipResetUse, FlipResetUseParams};
+use super::chain_dash::{ChainDash, ChainDashParams};
 use super::musty::{Musty, MustyParams};
 use super::goal::Goal;
 use super::goal_dist::GoalDist;
@@ -170,6 +171,8 @@ pub struct RewardWeights {
     pub defend_carry: f64,
     pub carry_break: f64,
     pub kickoff_outcome: f64,
+    /// TM14b: wavedash landing x speed gain, chain bonus (`[chain_dash]`; individual).
+    pub chain_dash: f64,
 }
 
 /// `[team]`: TM1 team-mode settings. All empty / unused by default, so
@@ -410,6 +413,8 @@ pub struct RewardConfig {
     pub reset_align: ResetAlignParams,
     pub shadow_box: ShadowBoxParams,
     pub musty: MustyParams,
+    /// TM14b `chain_dash` parameters.
+    pub chain_dash: ChainDashParams,
     /// TM8 open-net gate on air-dribble shaping (`[open_net]`; empty = off).
     pub open_net: OpenNetParams,
     /// TM10 `playmaking_demo` / `playmaking_bump` parameters.
@@ -644,7 +649,7 @@ impl RewardConfig {
             ),
             ("ang_vel", w.ang_vel, Box::new(AngVel::default())),
         ];
-        let experiment: [(&'static str, f64, Box<dyn StepReward>); 27] = [
+        let experiment: [(&'static str, f64, Box<dyn StepReward>); 28] = [
             (
                 "flip_reset_gated",
                 w.flip_reset_gated,
@@ -709,6 +714,7 @@ impl RewardConfig {
                 Box::new(TeammateProximity::new(tm.proximity_radius)),
             ),
             ("musty", w.musty, Box::new(Musty::new(self.musty.clone()))),
+            ("chain_dash", w.chain_dash, Box::new(ChainDash::new(self.chain_dash.clone()))),
             ("teammate_spacing", w.teammate_spacing, Box::new(TeammateSpacing::new(spacing.clone()).with_roles(tracker()))),
             ("last_man_goalside", w.last_man_goalside, Box::new(LastManGoalside::new(last_p.clone()).with_roles(tracker()))),
             ("support_band", w.support_band, Box::new(SupportBand::new(roles.clone()))),
@@ -733,7 +739,7 @@ impl RewardConfig {
             assert!(tm.individual.iter().any(|k| k == "concede_role"), "concede_role must be individual (post-mix)");
             assert!(!self.zero_sum.contains_key("concede_role"), "concede_role is a penalty, not zero-sum");
         }
-        for (name, weight) in [("defend_carry", w.defend_carry), ("carry_break", w.carry_break), ("kickoff_outcome", w.kickoff_outcome)] {
+        for (name, weight) in [("defend_carry", w.defend_carry), ("carry_break", w.carry_break), ("kickoff_outcome", w.kickoff_outcome), ("chain_dash", w.chain_dash)] {
             if weight != 0.0 {
                 assert!(tm.individual.iter().any(|k| k == name), "{name} must be in team.individual");
                 assert!(!self.zero_sum.contains_key(name), "{name} must not be in any zero-sum list");
@@ -1406,6 +1412,30 @@ mod extends_tests {
         assert_eq!(c.team.kickoff_pad_grace_s, tm10.team.kickoff_pad_grace_s);
         assert_eq!(c.team.kickoff_scale, tm10.team.kickoff_scale);
         assert_eq!(c.team.kickoff_scale_grace_s, tm10.team.kickoff_scale_grace_s);
+    }
+
+    /// TM14b: tm14 (GCO after 500M) plus `chain_dash` at 40, individual, no
+    /// ramp; every other ramped term is 0 at 500M and the TM12 individual
+    /// list is kept.
+    #[test]
+    fn tm14b_is_gco_plus_chain_dash() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("experiments");
+        let c = RewardConfig::from_file(&dir.join("tm14b.toml")).unwrap();
+        let tm14 = RewardConfig::from_file(&dir.join("tm14.toml")).unwrap();
+        assert_eq!(c.weights.chain_dash, 40.0);
+        assert_eq!(c.chain_dash, super::ChainDashParams::default());
+        assert!(c.team.individual.iter().any(|k| k == "chain_dash"));
+        assert!(!c.team.term_ramp.contains_key("chain_dash") && !c.zero_sum.contains_key("chain_dash"));
+        for k in &tm14.team.individual {
+            assert!(c.team.individual.contains(k), "lost individual {k}");
+        }
+        assert_eq!(c.team.term_ramp, tm14.team.term_ramp);
+        for (k, pts) in &c.team.term_ramp {
+            assert!(ramp_at(pts, 500_000_000.0).abs() < 1e-9, "{k} not 0 at 500M");
+        }
+        let built = c.build();
+        assert!(built.terms.iter().any(|t| t.name == "chain_dash"));
+        assert!(!tm14.build().terms.iter().any(|t| t.name == "chain_dash"));
     }
 
     /// TM13: GCO-lite anneal of 27 non-goal terms 1.0 -> 0.3 over 1.5B steps,

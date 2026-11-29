@@ -404,6 +404,25 @@ has env-gated TM14 rules (dc2, pair800_3, nexto3_min, and training-window
 means of `Throughput/overall`, `Loss/entropy` and `Events/Goals per min`
 between two mids). See EXPERIMENTS.md "TM14".
 
+### TM14b: GCO + `chain_dash` (in-place TM14 resume)
+`experiments/tm14b.toml` = `tm14.toml` plus one live shaping term,
+`chain_dash` (`src/rewards/chain_dash.rs`, weight 40 vs goal 1200, individual, no ramp).
+`ChainDashTracker` sees a dodge (`has_flipped` turns on, or `flip_time`
+drops, which also catches a dodge that lands inside one 8-tick step), takes
+the step-before horizontal speed as the start, and on a world-surface landing
+within 0.5 s pays `min(1, max(0, |v_xy| - start) / 2300) x min(3, 1 + 0.5 x
+chain)` (chain = landings each within 0.5 s of the last), only if forward
+speed or speed toward the ball is positive. The same tracker runs in
+`EventTracker` for `Events/Wavedashes per min`, `Events/Chain dashes per min`
+and `Events/Chain length`, whatever the weight. Data flow is TM14's with
+`chain_dash` added inside `CombinedReward` (outside the team-spirit mix).
+`tm_TM14b.env` (`REWARD_TMPL=tm14b.toml`, `ASYNC=1`) runs through the same
+`team_launch_tm13.sh` with `RUN=TM14 VARIANT=TM14b` and
+`B_RUN=exp_TM14/indococo-train-tm14b/indococo-train` (new optional launcher
+knob: resume an existing run on a new binary path; unset = the run's own
+copy), so `exp_TM14`, END and `tm14_final/DONE` are unchanged.
+`experiments/tm14b_cutover.sh` did the cut-over. See EXPERIMENTS.md "TM14b".
+
 ### FR7c pipeline (reset ramp, farming alarm, 48% guard)
 `experiments/fr7c_launch.sh` (started by the FR7b auto-chain: fr7_launch.sh
 hands any RUN=FR7c.. over to it) seeds from the best 1000-game h2h vs FR4

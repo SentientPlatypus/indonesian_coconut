@@ -5092,3 +5092,47 @@ VRAM: TM14 needs 12.2 GB, plus ~1 GB for overlap and 1–5 GB for a GPU sim. Tha
 **Skipped / caveats.** RocketGPU CUDA was not timed (no Blackwell GPU here). The README's 5090 figure is 19.0M arena-ticks/s at 16,384 mixed arenas.
 No perf profile of the live trainer (rule: don't touch it), so the env-step split comes from logged timings plus KWI-26/Nov 24 notes.
 The proxy's obs, rewards and actions are approximations. All CPU numbers are contended. 5090/5080 numbers are spec-scaled, not measured.
+
+## TM14b — TM14 resumed in place as GCO + `chain_dash` (2026-11-28, Gene's OK)
+
+**Why.** Gene, 2026-11-28 ~9:50 PM ET (America/New_York): "since the big thing we need is chain dashes, should we have a chain
+dash reward? please make one and put it in TM14 tonight. Just GCO and chain dash reward lol lets see what happens". Titan's
+boostless speed and instant direction changes come from chained wavedashes (Titan research note, Nov 28). This is a quick test
+on the live run, not a cross-examined experiment: no Discord / outside / code legs, by Gene's call.
+
+**Reward (`experiments/tm14b.toml` = `tm14.toml` + one term).** TM14 was already pure GCO (every non-goal term ramped to 0 by
+TM14 start + 500M; TM14 was ~1.4B past that), so "just GCO" needed no other change: `goal` (1200) stays the only other live term.
+`chain_dash` (`src/rewards/chain_dash.rs`), weight **40**, in `team.individual` (pays the dasher only; no team-spirit mix),
+not zero-sum, no ramp:
+- dodge = `has_flipped` turns on, or `flip_time` drops (RocketSim zeroes `flip_time` on a dodge and clears `has_flipped` on
+  landing, so a dodge that lands inside one 8-tick step shows only as the drop); start speed = horizontal speed of the step before;
+- landing = not on the ground last step, 3+ wheels on a world surface now (not the ball), within 0.5 s of the dodge;
+- pay = `min(1, max(0, |v_xy| - start) / 2300) x min(3, 1 + 0.5 x chain)`, `chain` = earlier landings each within 0.5 s of the
+  last (reset on a longer gap or a demo); 0 unless forward speed or speed toward the ball is positive (no backward farming).
+- Scale: a typical 460 uu/s dash pays 8, the 3x full-gain cap 120 (10% of one goal). TM14's goal signal is ~2450 per car-min
+  (`RewardAbs/goal` 2.72 x 900 steps/min). Smoke (below): ~1% of that today; ~20% only if every car chained constantly.
+- Metrics (from `EventTracker`, whatever the weight): `Events/Wavedashes per min`, `Events/Chain dashes per min` (landing with
+  chain >= 1), `Events/Chain length` (mean dashes in the chain at a landing), plus the automatic `Reward*/chain_dash`.
+- Test: `rewards::chain_dash::tests` (gain pays, no gain 0, chain x1.5, long gap resets, plain landing 0, same-step dodge+land
+  pays, backward dash 0) and `config::extends_tests::tm14b_is_gco_plus_chain_dash`. EC2 lib suite 228/228 (torch,ripple).
+- shortcut: windows (0.5 s / 0.5 s) are reasoned from a ts8 jump-release-dodge cycle (~24 ticks + fall), not fit to replays.
+
+**Smoke** (`/opt/dlami/nvme/tm14b/smoke`, new binary, copy of TM14's 63,809.0M checkpoint, 64 games, 3 x 100k steps):
+loads model + optimizer + 6 policy versions, `async_collect=true`, no NaN; 5.5–6.0 wavedash landings per car-min, chains
+0.05–0.06/min, chain length 1.01, `Reward/chain_dash` 0.012–0.015 per car-step at weight 20 (RewardNonzero 0.0044).
+(`Reward/` vs `RewardAbs/` differ by a few % on a non-negative term in async rows: aggregation across overlapping
+collections, not negative values.)
+
+**Cut-over (`experiments/tm14b_cutover.sh`).** Same `RUN=TM14`, `exp_TM14`, START/END (62,386.1M + 3B = 65,386.1M), guard state,
+mids, finals and `tm14_final/DONE` (the KWI-34 A/B gate still works: its "TM14 trainer alive" check matches
+`exp_TM14/indococo-train*`). New pieces are new paths only: binary `exp_TM14/indococo-train-tm14b/indococo-train` (from
+`ippo_bins/indococo-train-tm14b-<sha>`, features torch,ripple), launcher copy `code_tm14b` (code_tm14 + `team_launch_tm13.sh` with
+the optional `B_RUN` knob, `tm_TM14b.env`, `tm14b.toml`), `exp_TM14/cfg/experiments/tm14b.toml`, tmux `tm14b`. The script waits for
+TM14's next checkpoint save, stops the TM14 launcher and trainer by exact PID (if the save was a chunk end, after the mids, as the
+next chunk starts and before its first save), checks the latest checkpoint is complete and relaunches; the launcher resumes from
+it. `ASYNC=1` (overlap is the default for new trainer processes after TM14; KWI-31 passed). The old binary
+`exp_TM14/indococo-train`, tmux `tm14`, `indococo`, `ippo_1v1` are untouched; `team_best` is not touched.
+
+**Risks.** Mid-run reward change: TM14 mids after the cut mix GCO and chain_dash effects (label rows after the cut TM14b). Async
+plus the reward change land together (one confound; KWI-31 says overlap alone is learning-neutral). Dash farming away from
+play is bounded by the gain and the forward/toward-ball gate, not removed. Ball-wheel landings never pay.

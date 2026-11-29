@@ -1,0 +1,36 @@
+# TM14b reward = GCO + chain_dash (Gene, 2026-11-28 ~9:50 PM ET: "Just GCO and
+# chain dash reward"), EXPERIMENTS.md "TM14b". tm14.toml (every non-goal term
+# already annealed to 0 at 500M; TM14 is past that) plus `chain_dash`:
+# wavedash landing x horizontal speed gain / 2300, x min(3, 1 + 0.5 * chain).
+# Weight 40 vs goal 1200: a typical 460 uu/s dash pays 8, a 3x chained
+# full-gain landing at most 120 (10% of one goal). TM14 goal signal is ~2450
+# per car-min (RewardAbs/goal 2.72 x 900 steps). TM14b smoke (3 x 100k steps
+# from TM14's 63,809M checkpoint at weight 20): 5.7 wavedash landings per
+# car-min, avg pay 0.15 unweighted, chains rare (0.06/min) -> ~1% of goal
+# signal at 40 today; ~20% only if every car paid 30 x 0.4 per minute.
+# Individual (pays the dasher only, not team-mixed); not zero-sum; no ramp.
+extends = "tm14.toml"
+
+[weights]
+chain_dash = 40.0
+
+[chain_dash]
+max_dodge_to_land_s = 0.5
+chain_window_s = 0.5
+chain_bonus = 0.5
+chain_cap = 3.0
+
+[team]
+# Arrays replace on extends: tm12.toml's list plus chain_dash.
+individual = [
+  "speed_to_ball", "face_ball", "energy", "boost_keep", "boost_change",
+  "aerial_boost", "in_air", "ang_vel", "safe_boost", "overextend",
+  "contact_quality", "recover", "double_commit",
+  "flip_reset", "flip_reset_use", "air_double_touch", "musty",
+  "teammate_spacing", "last_man_goalside", "shadow_box", "support_role",
+  "teammate_far", "concede_role",
+  "shadow_cover", "kickoff_same_pad", "kickoff_taker",
+  "playmaking_demo", "playmaking_bump",
+  "defend_carry", "carry_break", "kickoff_outcome",
+  "chain_dash",
+]
