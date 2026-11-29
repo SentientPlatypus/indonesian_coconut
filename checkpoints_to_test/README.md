@@ -14,7 +14,16 @@ Policy weights worth testing, one `<name>.bpk` per checkpoint. New candidates ge
 
 Headless evals use seed 424242, the air-time clamp on (as deployed), a fresh engine per game and mirrored seeds. Pool = 400 games per opponent, win %.
 
-**Current references:** 1v1 BEST is ST25 (`st25_20728M.bpk` below). **team_best** is the TM13 official-finals checkpoint (`tm13_62386M.bpk`, `exp_TM13/checkpoints/1795863914`, 62386.1M, user-approved 2026-11-28 12:28 PM ET, America/New_York). TM11, TM12, and the TM13 last checkpoint (`tm13_62957M.bpk`) were exported and not promoted. The RLBot pack still ships the TM2 final (27275M) as the default 2v2/3v3 model (`weights/tm2`); changing that is a separate pack decision. Every `*.bpk` in this folder should have a heading in this file.
+**Current references:** 1v1 BEST is ST25 (`st25_20728M.bpk` below). **team_best** is the TM13 official-finals checkpoint (`tm13_62386M.bpk`, `exp_TM13/checkpoints/1795863914`, 62386.1M, user-approved 2026-11-28 12:28 PM ET, America/New_York). TM11, TM12, the TM13 last checkpoint (`tm13_62957M.bpk`), and the TM14 final (`tm14_65386M.bpk`) were exported and not promoted. The RLBot pack still ships the TM2 final (27275M) as the default 2v2/3v3 model (`weights/tm2`); changing that is a separate pack decision. Every `*.bpk` in this folder should have a heading in this file.
+
+### tm14_65386M.bpk
+
+| | |
+|---|---|
+| Lineage | TM14 final (GCO: all non-goal terms annealed to 0 over the first 500M; TM14b from 63,909.2M = GCO + `chain_dash` weight 40, collection overlap on, commit c04a547; 270-wide pred obs), `exp_TM14/checkpoints/1795959693` (65386.1M steps). Warm start was the TM13 official-finals checkpoint (62386.1M); BT pinned to TM10 all run. **Not promoted**: team_best stays TM13 62386.1M. |
+| H2H | Official 504-g `tm14_final/` panel vs TM10: 2v2 **59.3%** (299-205), 3v3 **55.7%** (279-222). vs TM9 (400 g, report only): 60.3% / 56.3%. 1v1 vs ST25 **58.1%** (504 g). `TEAM_PROMOTE.json` promote true (vs TM10), score 0.4795, ext 0.384 vs 0.345. |
+| Nexto / Necto / Galactus | Nexto 2v2 **68.8%** (347-157), 3v3 **61.3%** (309-195). Necto 2v2 **94.8%**, 3v3 **96.6%**. Galactus 2v2 **13.7%** (35-221 of 256), 3v3 **9.8%** (25-231 of 256), 1v1 **61.3%** (309-195 of 504); TM10 on the same panel 9.8% / 7.8%. Megabyte 2v2 **16.0%** (41-215). C++ fidelity py_exact 1v1 / 2v2 / 3v3: 0.3225 / 0.145 / 0.1225. |
+| md5 / sha256 | `92ac08d422d4319de1a528b3217a52c2` / `411613f0c2fe1d319bbb66d91ee68ec2d9a528496dfac3f2c7fbda14bca07ad4` |
 
 ### tm13_62386M.bpk (current team_best)
 

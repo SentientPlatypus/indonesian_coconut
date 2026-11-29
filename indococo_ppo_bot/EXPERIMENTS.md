@@ -5136,3 +5136,45 @@ it. `ASYNC=1` (overlap is the default for new trainer processes after TM14; KWI-
 **Risks.** Mid-run reward change: TM14 mids after the cut mix GCO and chain_dash effects (label rows after the cut TM14b). Async
 plus the reward change land together (one confound; KWI-31 says overlap alone is learning-neutral). Dash farming away from
 play is bounded by the gain and the forward/toward-ball gate, not removed. Ball-wheel landings never pay.
+
+## TM14 results: finals pass the TM10 gate; team_best stays TM13 (2026-11-29)
+
+Training ended 2026-11-29 at 8:51 AM ET (America/New_York; `exp_TM14/TRAIN_DONE` 13:51 UTC) at **65,386.1M** steps
+(START 62,386.1M = the TM13 official-finals checkpoint, + 3B). Finals `tm14_final/DONE` at 9:23 AM ET (14:23 UTC).
+`FINAL_CKPT` = `exp_TM14/checkpoints/1795959693` (`cumulative_timesteps = 65386100000`, the last checkpoint). BT stayed pinned
+to the TM10 final (`exp_TM10/checkpoints/1795503212`) for the whole run, so `*_best` columns below are **TM10**, not the
+current team_best (TM13 62,386.1M). Exported as `checkpoints_to_test/tm14_65386M.bpk` (the checkpoint's `actor.bpk`, same
+export as earlier `tm*_*.bpk`; md5 `92ac08d422d4319de1a528b3217a52c2`, sha256 `411613f0c2fe1d319bbb66d91ee68ec2d9a528496dfac3f2c7fbda14bca07ad4`).
+**team_best is not changed** (Gene was told; no promotion requested).
+
+Run history: 62,386.1M–62,886.1M GCO anneal (all non-goal terms → 0), then pure GCO; **TM14b cut-over at 63,909.2M**
+(2026-11-28 10:39 PM ET, `exp_TM14/checkpoints/1795922944`): GCO + `chain_dash` weight 40, collection overlap
+(`async_collect`) on, code c04a547, binary `exp_TM14/indococo-train-tm14b/indococo-train`. Mid rows after 63,909.2M are TM14b.
+Passive alarms (2 mids in a row): `passes2` at 64,009.4M; `touch2` at 64,510.4M and 64,811.0M–65,011.4M (`PASSIVE_ALARM` log).
+
+**Official finals panel** (`tm14_final/TEAM_PROMOTE.json`: `promote_team` **true**, score **0.4795**, ext **0.384** vs
+best_ext (TM10) **0.345**; recommendation only).
+
+| Eval | TM14 65386.1M | TM10 (BT, same panel) | TM13 for reference |
+|---|---|---|---|
+| h2h 2v2 vs TM10 (504) | **59.3%** (299-205) | — | official 55.6% |
+| h2h 3v3 vs TM10 (504) | **55.7%** (279-222) | — | official 56.0% |
+| Galactus 2v2 (256) | **13.7%** (35-221) | 9.8% | last-ckpt mid 17.0%; official 20.3% |
+| Galactus 3v3 (256) | **9.8%** (25-231) | 7.8% | last-ckpt mid 14.5%; official 8.20% |
+| Galactus 1v1 (504) | **61.3%** (309-195) | — | official 50.4% |
+| Megabyte 2v2 (256) | **16.0%** (41-215) | — | official 17.6% |
+| 1v1 vs ST25 (504) | **58.1%** | — | official 56.2% |
+| Nexto 2v2 (504) | **68.8%** (347-157) | 66.7% | last-ckpt mid 70.5%; official 65.1% |
+| Nexto 3v3 (504) | **61.3%** (309-195) | 53.8% | last-ckpt mid 62.0%; official 55.8% |
+| Necto 2v2 / 3v3 (504) | **94.8% / 96.6%** | 94.2% / 95.0% | |
+| h2h vs TM9 2v2 / 3v3 (400, report only) | **60.3% / 56.3%** | — | |
+
+Galactus fidelity
+(`tm14_final/gal_fidelity.jsonl`, 400 g, seed 424242, TM14b binary): 1v1 py_exact **0.3225** ±0.023 vs rust 0.5625 (gap +0.23,
+**alarm**, as in every run); 2v2 **0.145** ±0.018 vs rust 0.1175; 3v3 **0.1225** ±0.016 vs rust 0.1025 (no alarm).
+vs TM13's fidelity (0.295 / 0.1275 / 0.125): 1v1 +2.8 pts, 2v2 +1.7, 3v3 −0.3 — all within about 1 se.
+
+**Read.** GCO (then GCO + chain_dash) beats TM10 on h2h and Nexto and passes the gate, but the primary metric did not move:
+Rust Galactus 2v2/3v3 13.7% / 9.8% is below TM13's last-ckpt mid (17.0% / 14.5%) and its official 2v2 (20.3%), and the C++
+fidelity numbers are flat vs TM13. With TM14b starting at 63,909.2M, the GCO-only and chain_dash effects are confounded.
+
