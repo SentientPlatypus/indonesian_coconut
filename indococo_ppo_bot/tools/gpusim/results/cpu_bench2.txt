@@ -1,0 +1,25 @@
+== 02:21:59 threads=1 load=9.52
+-- RocketGPU build_cpu_ispc 1v1 replay arenas=1024
+arenas 1024 (1v1 1024, 2v2 0, 3v3 0), replay, draw threads 1, ROCKETGPU_CPU_THREADS 1, 184 env steps x 8 ticks per repeat, warmup 16
+median 261077 arena-ticks/s, spread 10.0%, first 261077, goals 35, resets 671, state hash 453e56af3b95f76d
+-- RocketGPU build_cpu_pgo 1v1 replay arenas=1024
+arenas 1024 (1v1 1024, 2v2 0, 3v3 0), replay, draw threads 1, ROCKETGPU_CPU_THREADS 1, 184 env steps x 8 ticks per repeat, warmup 16
+median 278730 arena-ticks/s, spread 24.3%, first 302210, goals 35, resets 671, state hash 453e56af3b95f76d
+rocketsim0.3.3 replay arenas 1024 threads 1 arena_ticks/s 405987 1v1_agent_steps/s(ts8) 101497
+-- RocketGPU build_cpu_pgo training-actions team=3 arenas=1024
+median 124819 arena-ticks/s, spread 25.8%, first 152847, goals 21, resets 358, state hash 600664327ccf8340
+-- RocketGPU build_cpu_pgo training-actions team=tm arenas=1024
+median 182544 arena-ticks/s, spread 20.9%, first 190616, goals 22, resets 372, state hash a2b42ac1f4338e77
+== 02:23:18 threads=6 load=8.47
+-- RocketGPU build_cpu_ispc 1v1 replay arenas=1024
+arenas 1024 (1v1 1024, 2v2 0, 3v3 0), replay, draw threads 1, ROCKETGPU_CPU_THREADS 6, 1099 env steps x 8 ticks per repeat, warmup 16
+median 1353332 arena-ticks/s, spread 10.3%, first 1392346, goals 191, resets 3881, state hash f2778bbbb32e1982
+-- RocketGPU build_cpu_pgo 1v1 replay arenas=1024
+arenas 1024 (1v1 1024, 2v2 0, 3v3 0), replay, draw threads 1, ROCKETGPU_CPU_THREADS 6, 1099 env steps x 8 ticks per repeat, warmup 16
+median 1311849 arena-ticks/s, spread 8.9%, first 1311849, goals 191, resets 3881, state hash f2778bbbb32e1982
+rocketsim0.3.3 replay arenas 1024 threads 6 arena_ticks/s 2509542 1v1_agent_steps/s(ts8) 627385
+-- RocketGPU build_cpu_pgo training-actions team=3 arenas=1024
+median 630820 arena-ticks/s, spread 14.5%, first 696527, goals 149, resets 2086, state hash ab509dcb1a39ad13
+-- RocketGPU build_cpu_pgo training-actions team=tm arenas=1024
+median 769747 arena-ticks/s, spread 5.9%, first 814153, goals 127, resets 2079, state hash bc62832009998b19
+== done 02:24:47

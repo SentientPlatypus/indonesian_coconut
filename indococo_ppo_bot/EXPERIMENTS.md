@@ -4998,3 +4998,97 @@ players use another hitbox). 3v3 is 99.6% scrims, 2v2 is 97% ranked. Human
 positioning may look unfamiliar to the policy. The full 10k-replay banks are
 built on the box after this commit and copied to `/opt/dlami/nvme/kwi36/`;
 no training is launched here.
+
+## KWI-37 — GPU physics (CARL, RocketGPU): measured on the L4, projected to RTX 5090 / 5080 (2026-11-29)
+
+**Question.** Gene: "experiment with RocketGPU and CARL. I want most SPS, and most SPS when I get a good PC" (Ryzen 9 9950X + RTX 5090 or 5080).
+Scripts and raw outputs: `tools/gpusim/` (EC2 scratch `/opt/dlami/nvme/kwi37`). Hardware: g6.8xlarge, EPYC 7R13 16c/32t, L4 24 GB (72 W),
+driver 595.71.05. TM14 untouched; "clean" = TM14 between chunks (GPU idle), "contended" = beside live TM14.
+
+**Builds.**
+- CARL `57d9d7a` builds unmodified with a user-local CUDA 12.8.1 (NVIDIA redist tarballs; its CMake rejects 12.9+). Works on the L4.
+- RocketGPU `506bb8a` CUDA: fails for sm_89 (L4) on CUDA 12.8 too (NVVM "Stored value type does not match pointer operand type",
+  same as 12.9/13.0/13.2 on Nov 10/27). The same sources build completely for **sm_120 (RTX 50 series)** with CUDA 12.8
+  (`librocketgpu.a`, `bench_cpp`, Python module). So it can't be timed on the L4, but it should build on a 5090/5080. Running it on one is untested.
+- RocketGPU CPU: ISPC (avx2-i32x8) and GCC-PGO builds both work.
+
+**Raw sim, car-steps/s at tick_skip 8 (random actions).**
+
+| Sim (L4) | arenas | 1v1 | 2v2 | 3v3 |
+|---|---|---|---|---|
+| CARL clean | 1,024 | 0.63M | – | 1.47M |
+| CARL clean | 4,096 | 1.90M | – | 3.75M |
+| CARL clean | 16,384 | 5.23M | – | 7.04M |
+| CARL clean | 32,768 | 6.52M (26.1M arena-ticks/s) | – | 8.14M (10.9M arena-ticks/s, 4.8 GB) |
+| CARL contended | 4,096 | 1.28M | 3.07M | 3.88M |
+| CARL contended | 16,384 | 3.23M | 5.61M | 4.72M |
+
+| CPU sim (EPYC 7R13, contended, nice 19) | 1 thread | 6 threads |
+|---|---|---|
+| RocketSim 0.3.3, 1v1 replay controls, 1,024 arenas | 0.41M arena-ticks/s | 2.51M |
+| RocketGPU CPU ISPC, same controls | 0.26M | 1.35M |
+| RocketGPU CPU ISPC+GCC PGO, same controls | 0.28M | 1.31M |
+
+On this Zen 3 / AVX2 box, RocketGPU's CPU build is 0.55–0.7x our RocketSim. Its README's "faster than v3" figure is from a
+Zen 5 (AVX-512, clang PGO), so it may flip on a 9950X. Physics is only ~5–10% of our env step either way.
+
+**End-to-end PPO proxy (our nets, 300k steps/iter, 1 epoch, L4 clean; steady iterations).**
+
+| Config | collect infer | sim | value | update | total sps |
+|---|---|---|---|---|---|
+| network only (no sim), TF32 | 0.23 s | – | 0.23 s | 1.36 s | **165k** |
+| CARL 3v3 × 4,096, TF32 | 0.22 s | 0.04 s | 0.24 s | 1.27 s | **166k** |
+| CARL 3v3 × 1,024, TF32 | 0.24 s | 0.13 s | 0.22 s | 1.30 s | 158k |
+| CARL 1v1 × 4,096, TF32 | 0.24 s | 0.11 s | 0.22 s | 1.31 s | 159k |
+| network only, strict fp32 (TF32 off) | 0.59 s | – | 0.59 s | 2.90 s | 73k |
+| network only, bf16 autocast | 0.14 s | – | 0.11 s | 0.71 s | 310k |
+| CARL 3v3 × 4,096, bf16 autocast | 0.11 s | 0.04 s | 0.12 s | 0.65 s | 317k |
+| CARL 3v3 × 4,096, **3×256 nets** | 0.02 s | 0.04 s | 0.01 s | 0.09 s | **1.79M** |
+
+Beside live TM14, the same TF32 runs gave 74–167k (mostly 80–125k). While they ran, TM14's iteration rate fell 20–30%, so they were kept to short bursts.
+
+**Our trainer today (TM14, last 60 iterations, sequential).** Each 300k-step iteration takes: collect 2.51 s (env step 1.46 s, inference 0.58 s,
+submit 0.40 s) plus consume 1.87 s (value inference 0.28 s, PPO ~1.55 s). That is a 68–77k iteration rate, or ~40k true steps over wall
+time once Nexto iterations, mid-evals and chunk restarts are counted. Physics in an iteration (≈0.5M arena-ticks) costs ~0.07–0.1 s across 24 threads,
+2–4% of the iteration (KWI-26 said 3–6%). The learner math is ~21 TFLOPS achieved TF32 on the L4 (≈35% of its 60 TF dense peak).
+
+**Reading.** With 2048-wide nets, the network is ~97% of a GPU-resident iteration. CARL's physics is 0.04 s of 1.8 s, so the sim stops mattering.
+The "1M+ sps" GPU-sim results are from small nets: 3×256 runs at 1.79M on this same L4. A GPU sim alone, with obs, rewards and opponents left on the CPU, buys
+≤5%, and copying state back every tick would eat that.
+
+**Projections (ESTIMATES, steady-state iteration sps; Nexto iterations and mids excluded).** Network-time scale versus the L4's measured
+21 TF (TF32) and 44 TF (bf16): 5090 ×2.6–3.6, 5080 ×1.4–1.9. This assumes GeForce reaches 55–70% of dense peak (TF32 104.8 / 56.3 TF, bf16 209.5 / 112.6 TF,
+1,792 / 960 GB/s), against the power-capped L4's 35%. On the CPU side it assumes a 9950X runs our env step 1.7–2x faster than 24 contended EPYC threads.
+The trainer only uses ~8 of 32 cores, so per-core speed is what counts.
+
+| Path | L4 (EC2) | 5080 | 5090 |
+|---|---|---|---|
+| CPU RocketSim, sequential (TM14 as is) | 68–77k measured | ~100–130k | ~140–185k |
+| CPU RocketSim + `async_collect` (default after TM14) | ~85–100k | ~170–215k | ~200–250k (CPU-bound) |
+| Full GPU port, TF32 (sim + obs + rewards + setters + opponents on GPU) | ≤150–160k (165k ceiling measured) | ~220–300k | ~400–550k |
+| Full GPU port, bf16 (not allowed today: "no bf16") | ≤~300k (317k measured) | ~420–580k | ~0.75–1.05M |
+
+The 5090 is ~1.86x a 5080 on everything network-bound. On the CPU-sim path both cards wait on the CPU, so a 5090 buys only ~1.1–1.2x there.
+VRAM: TM14 needs 12.2 GB, plus ~1 GB for overlap and 1–5 GB for a GPU sim. That is tight on a 16 GB 5080 (mb 50k) and comfortable on the 5090's 32 GB.
+
+**Recommendation.**
+- **EC2 now:** keep CPU RocketSim. On the L4 a full GPU port tops out at ~1.5–1.9x the overlapped CPU path, and every GPU sim
+  fights the trainer for the one GPU. The cheap L4 levers are `async_collect` (already default for TM15+) and, if Gene ever
+  relaxes "no bf16", bf16 (1.9x on the learner here; needs an A/B).
+- **Future PC, most SPS:** RTX 5090 plus a GPU-resident port on RocketGPU CUDA. It's bit-exact against the real game on its own 144-recording suite,
+  has a Rust crate (`--features cuda`, zero-copy device views) and builds for sm_120 here. That's ~400–550k TF32, ~2x the 5090's CPU path.
+  If no port is planned, a 5080 gets ~85–90% of the 5090's sps (CPU-bound) for less money.
+- **CARL** is the quickest way to try GPU-resident training in Python today: it works on the L4, has its own obs, reward hooks and reset
+  provider. It has no published parity numbers against the real game, so check engine fidelity before training on it (see the Nov 23 Rust-vs-C++ engine note).
+
+**Integration effort (GPU port into the Rust trainer), rough: 6–8 weeks, on a Blackwell card.**
+1. RocketGPU CUDA via its Rust crate: batched step and resets (~1 week).
+2. 270-wide obs on the GPU, including the 35 ball-prediction columns as batched ball-only rollouts (~1–2 weeks).
+3. ~60 reward terms, RoleTracker and team metrics as tensor ops (~2 weeks).
+4. State setters, including the replay and human banks (~1 week).
+5. Nexto, Megabyte and Galactus team-port inference from GPU obs (~1 week).
+6. CPU-vs-GPU parity tests (~1 week).
+
+**Skipped / caveats.** RocketGPU CUDA was not timed (no Blackwell GPU here). The README's 5090 figure is 19.0M arena-ticks/s at 16,384 mixed arenas.
+No perf profile of the live trainer (rule: don't touch it), so the env-step split comes from logged timings plus KWI-26/Nov 24 notes.
+The proxy's obs, rewards and actions are approximations. All CPU numbers are contended. 5090/5080 numbers are spec-scaled, not measured.

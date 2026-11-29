@@ -1,0 +1,18 @@
+diff --git a/tools/bench_cpp.cpp b/tools/bench_cpp.cpp
+index a058f4d..90cebcd 100644
+--- a/tools/bench_cpp.cpp
++++ b/tools/bench_cpp.cpp
+@@ -316,7 +316,12 @@ int main(int argc, char** argv) {
+         v.rng.s = v.seed;
+         v.resets = 0;
+         const float u = v.rng.f32();
+-        const int k = u < kTeamSizeCum[0] ? 1 : u < kTeamSizeCum[1] ? 2 : 3;
++        // KWI-37 scratch: BENCH_TEAM=1|2|3 fixes the team size, BENCH_TEAM=tm uses TM14 mode_mix 15/35/50.
++        static const char* bt = std::getenv("BENCH_TEAM");
++        float c0 = kTeamSizeCum[0], c1 = kTeamSizeCum[1];
++        if (bt && bt[0] == '1') { c0 = 2.f; c1 = 2.f; } else if (bt && bt[0] == '2') { c0 = -1.f; c1 = 2.f; }
++        else if (bt && bt[0] == '3') { c0 = -1.f; c1 = -1.f; } else if (bt && bt[0] == 't') { c0 = 0.15f; c1 = 0.50f; }
++        const int k = u < c0 ? 1 : u < c1 ? 2 : 3;
+         ++mix[k];
+         v.cars = car_count[e] = 2 * k;
+         for (int s = 0; s < 6; ++s) teams[(size_t)e * 6 + s] = s < k ? Team::Blue : Team::Orange;

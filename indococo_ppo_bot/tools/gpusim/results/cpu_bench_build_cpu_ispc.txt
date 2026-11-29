@@ -1,0 +1,38 @@
+== 02:12:35 threads=6 load=27.49
+-- RocketGPU build_cpu_ispc arenas=384 team=1
+arenas 384 (1v1 384, 2v2 0, 3v3 0), training, draw threads 1, ROCKETGPU_CPU_THREADS 6, 2605 env steps x 8 ticks per repeat, warmup 16
+median 1135229 arena-ticks/s, spread 22.6%, first 1288089, goals 105, resets 3397, state hash 69ba94efc6207e30
+rocketsim0.3.3 team=1 arenas 384 threads 6 arena_ticks/s 4606972 agent_steps/s(ts8) 1151743
+-- RocketGPU build_cpu_ispc arenas=384 team=2
+arenas 384 (1v1 0, 2v2 384, 3v3 0), training, draw threads 1, ROCKETGPU_CPU_THREADS 6, 2605 env steps x 8 ticks per repeat, warmup 16
+median 554225 arena-ticks/s, spread 48.1%, first 813472, goals 182, resets 3431, state hash b62beeee9f1704ec
+rocketsim0.3.3 team=2 arenas 384 threads 6 arena_ticks/s 1457217 agent_steps/s(ts8) 728608
+-- RocketGPU build_cpu_ispc arenas=384 team=3
+arenas 384 (1v1 0, 2v2 0, 3v3 384), training, draw threads 1, ROCKETGPU_CPU_THREADS 6, 2605 env steps x 8 ticks per repeat, warmup 16
+median 579856 arena-ticks/s, spread 31.6%, first 736031, goals 237, resets 3442, state hash eda402efbcebd9ea
+rocketsim0.3.3 team=3 arenas 384 threads 6 arena_ticks/s 1533349 agent_steps/s(ts8) 1150012
+-- RocketGPU build_cpu_ispc arenas=384 team=tm
+arenas 384 (1v1 60, 2v2 128, 3v3 196), training, draw threads 1, ROCKETGPU_CPU_THREADS 6, 2605 env steps x 8 ticks per repeat, warmup 16
+median 743581 arena-ticks/s, spread 5.3%, first 781859, goals 206, resets 3419, state hash ce534b1f5e39c60e
+rocketsim0.3.3 team=mix arenas 384 threads 6 arena_ticks/s 1886236 agent_steps/s(ts8) 1099001
+-- RocketGPU build_cpu_ispc arenas=2048 team=1
+arenas 2048 (1v1 2048, 2v2 0, 3v3 0), training, draw threads 1, ROCKETGPU_CPU_THREADS 6, 489 env steps x 8 ticks per repeat, warmup 16
+median 1473437 arena-ticks/s, spread 17.7%, first 1707328, goals 95, resets 3445, state hash 4e1ff051daf39b62
+rocketsim0.3.3 team=1 arenas 2048 threads 6 arena_ticks/s 3338219 agent_steps/s(ts8) 834555
+-- RocketGPU build_cpu_ispc arenas=2048 team=2
+arenas 2048 (1v1 0, 2v2 2048, 3v3 0), training, draw threads 1, ROCKETGPU_CPU_THREADS 6, 489 env steps x 8 ticks per repeat, warmup 16
+median 898301 arena-ticks/s, spread 13.6%, first 937631, goals 183, resets 3477, state hash ec021f179577c58f
+rocketsim0.3.3 team=2 arenas 2048 threads 6 arena_ticks/s 1892269 agent_steps/s(ts8) 946135
+-- RocketGPU build_cpu_ispc arenas=2048 team=3
+arenas 2048 (1v1 0, 2v2 0, 3v3 2048), training, draw threads 1, ROCKETGPU_CPU_THREADS 6, 489 env steps x 8 ticks per repeat, warmup 16
+median 629199 arena-ticks/s, spread 9.6%, first 669468, goals 223, resets 3467, state hash 24524f5102a1f081
+rocketsim0.3.3 team=3 arenas 2048 threads 6 arena_ticks/s 1296441 agent_steps/s(ts8) 972331
+-- RocketGPU build_cpu_ispc arenas=2048 team=tm
+arenas 2048 (1v1 318, 2v2 734, 3v3 996), training, draw threads 1, ROCKETGPU_CPU_THREADS 6, 489 env steps x 8 ticks per repeat, warmup 16
+median 770357 arena-ticks/s, spread 7.8%, first 802290, goals 200, resets 3461, state hash 06ec7a75764be15a
+rocketsim0.3.3 team=mix arenas 2048 threads 6 arena_ticks/s 1540757 agent_steps/s(ts8) 906369
+-- 1v1 replay controls (replay.bin) arenas=2048
+arenas 2048 (1v1 1161, 2v2 517, 3v3 370), replay, draw threads 1, ROCKETGPU_CPU_THREADS 6, 489 env steps x 8 ticks per repeat, warmup 16
+median 873965 arena-ticks/s, spread 7.7%, first 935291, goals 239, resets 3525, state hash 946769af39d190f0
+rocketsim0.3.3 replay arenas 2048 threads 6 arena_ticks/s 2133772 1v1_agent_steps/s(ts8) 533443
+== done 02:17:59
