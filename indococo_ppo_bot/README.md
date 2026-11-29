@@ -128,6 +128,25 @@ to train only the critic first: the policy learning rate is 0 until the
 checkpoint reaches that step count, then normal PPO continues in the same
 process. A resumed run skips the finished part of the warm-up.
 
+### Training-only critic inputs (TM12 extras, KWI-34 centralized critic)
+
+The actor is always one shared decentralized policy on the 270-wide ego obs; the exported
+`.bpk` and the RLBot pack never see critic inputs. The critic is a separate MLP with a per-car
+value V_i (no team value). `[critic] extra_inputs` (train toml) appends training-only columns to
+the critic's input, default empty = 270-wide critic, bit-identical rollouts:
+
+| name | width | content (per car) |
+|---|---|---|
+| `role_onehot` | 3 | own hysteretic RoleTracker role (TM12) |
+| `eta_rank` | 1 | own ETA rank among living teammates / 2 (TM12) |
+| `mate_roles` | 6 | two teammates' role one-hots, car-index order (TM12) |
+| `global_cars` | 172 | KWI-34 MAPPO-style centralized block: 6 slots x 28 (self; teammates in role order First/Second/Last/demoed; opponents by ETA, living first; zero padding), each pos/vel/ang_vel/forward/up mirrored for orange, boost, present, demoed, ego-frame relative pos/vel, role one-hot, ETA/6 s; plus kickoff-pending, self-is-taker, teammates/2, opponents/3 |
+
+Rows come from `src/critic_extras.rs` through the fork's `CriticExtraProvider` and are stored,
+used for GAE values and the truncation bootstrap, and concatenated after the (empty) shared
+head. Warm start: `CRITIC_EXTRA_INPUTS=global_cars indococo-train widen-critic-extras <src> <dst>`
+zero-inits the new first-layer columns and checks V is identical at step 0.
+
 ### Collection overlap and league device
 
 `async_collect` is **on by default** (KWI-31 A/B passed, see EXPERIMENTS.md "KWI-31"). Turn it off

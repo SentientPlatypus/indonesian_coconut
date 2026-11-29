@@ -4921,3 +4921,41 @@ about 14% above the real rate with the overlap on; compare runs by steps over wa
 The lag grows with the update time, so a slower GPU keeps the same one-iteration lag but a larger relative KL. VRAM is higher with
 the overlap (+1.0 GB at mb 25k and 50k in the `tools/bench_sps` rows: 5.5 -> 6.5 GB and 8.3 -> 9.2 GB), which matters on 6-8 GB cards; opt out there with
 `INDOCOCO_ASYNC_COLLECT=0`. In self-play without Galactus/Nexto the overlap gains only 1.06x on the L4 (collection slows from 1.4 s to 3.2 s while it overlaps), against 1.28x with the real opponent pool.
+
+
+## KWI-34 — Centralized (MAPPO-style) critic: built, A/B staged, not launched (2026-11-28)
+
+Gene asked for a shared centralized critic after reporting weak team coordination. Cached Discord
+legs have **no** direct community evidence for centralized critics (TM7 leg: "no direct community
+evidence" for critic-only inputs); the motivation is outside research (MAPPO, Yu et al. 2021:
+agent-specific global state beat global-only and concatenated critics). TM12's 10-wide critic
+extras were bundled with the Nexto kickoff lever and not promoted, so they say nothing in isolation.
+
+**What the critic saw before.** TM13/TM14 (`CRITIC_EXTRAS=0`): exactly the actor's 270-wide ego
+obs (other cars in shuffled ally/opp slots, no hysteretic roles). TM12: +10 (role_onehot,
+eta_rank, mate_roles).
+
+**Built.** `extra_inputs = ["global_cars"]` (+172, critic 442 wide), see README "Training-only
+critic inputs". Actor, obs, `.bpk` and the RLBot pack unchanged; no fork change (the fork's
+critic-extra path already takes any width), so the five fork revs stay at 6e5866a. The CLI
+`widen-critic-extras` reads `CRITIC_EXTRA_INPUTS` for the width.
+
+**Tests.** lib 203 passed (new: width/default-off identity, 1v1 padding, orange mirror equality,
+role-ordered teammate slot), trainer 25 passed (new: `widen_global_cars_keeps_value_at_step0`,
+270 -> 442 critic, max |V diff| < 1e-4). Every row asserts its width.
+
+**A/B (staged, not launched; Gene: wait for TM14's 65,386.1M final and its push).**
+`experiments/kwi34_ab.sh`: both arms from TM13 62,386.1M (`exp_TM13/checkpoints/1795863914`),
+TM14's rewards/config minus nothing else, overlap on, nice 19, one arm at a time; arm A = 270
+critic, arm B = `global_cars` (widened critic); 20M critic-only warm-up then 300M each. SIGSTOP
+guard while any other trainer's sps50 < 55k. Evals: Galactus 2v2/3v3 400+ games per arm, h2h B vs A
+and vs start, pair800, double commit, passes, no-challenger; value loss / EV logged through warm-up.
+
+shortcut: teammates beyond 2 / opponents beyond 3 are dropped, fine for <=3v3; upgrade if larger
+modes are ever trained. shortcut: ETA is the crude distance / closing-speed proxy (`eta_to_ball`);
+upgrade to a reachability ETA if role/ETA order looks noisy in the critic.
+
+**Skipped / risks.** No GPU training smoke yet (A/B gated on TM14). SPS cost of +172 critic columns
+is not measured on the L4 yet (first critic layer 270x2048 -> 442x2048, ~0.35M more params of
+~8M; expected well under 2%). One seed per arm, so Galactus differences under ~3 points will not
+show at 400 games.

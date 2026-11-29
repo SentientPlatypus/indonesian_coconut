@@ -1999,6 +1999,12 @@ fn speed_bench(config: &Path, iters: u64) {
 /// columns). If the critic is already wide, copy it. Prints WIDEN_CRITIC
 /// and checks that V is identical at step 0 (zero extras vs the source).
 fn widen_critic_extras(src: &Path, dst: &Path) {
+    // KWI-34: `CRITIC_EXTRA_INPUTS=global_cars` (comma list) picks the extra
+    // set for the CLI (role params do not change the width).
+    if let Ok(names) = std::env::var("CRITIC_EXTRA_INPUTS") {
+        let names: Vec<String> = names.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
+        indococo_bot::critic_extras::install(&names, Default::default());
+    }
     let extra = indococo_bot::critic_extras::width();
     // The CLI is usually run before `train` installs extra_inputs. Default
     // to the TM12 set (width 10) when the process-wide config is still empty,
@@ -2982,6 +2988,35 @@ mod tests {
     /// `widen_safetensors` keeps existing first-layer rows, zero-pads new
     /// rows, and refuses a non-safetensors (e.g. raw .bpk) blob instead of
     /// slicing past the buffer.
+    /// KWI-34: a 270-wide critic widened by the `global_cars` block (172
+    /// zero-init columns) gives the same V on obs||zeros at step 0, and the
+    /// widened first layer leaves the original columns untouched.
+    #[test]
+    fn widen_global_cars_keeps_value_at_step0() {
+        let dev = Device::flex();
+        let from = indococo_bot::obs::PRED_OBS_SIZE;
+        let to = from + indococo_bot::critic_extras::GLOBAL_WIDTH;
+        let narrow = model_with_input(from, &dev).critic;
+        let mut st = SafetensorsStore::from_bytes(None);
+        narrow.clone().save_into(&mut st).expect("save");
+        let wide_bytes = widen_safetensors(&st.get_bytes().expect("bytes"), from, to);
+        let mut st = SafetensorsStore::from_bytes(Some(wide_bytes));
+        let mut wide = model_with_input(to, &dev).critic;
+        wide.load_from(&mut st).expect("load widened");
+        assert!(first_layer_extends(&narrow, &wide, from));
+        let rows = 4;
+        let x: Vec<f32> = (0..rows * from).map(|i| ((i as f32) * 0.37).sin() * 0.8).collect();
+        let mut xw = Vec::with_capacity(rows * to);
+        for r in 0..rows {
+            xw.extend_from_slice(&x[r * from..(r + 1) * from]);
+            xw.extend(std::iter::repeat(0.0).take(to - from));
+        }
+        let a = narrow.forward(Tensor::<2>::from_data(TensorData::new(x, [rows, from]), &dev));
+        let b = wide.forward(Tensor::<2>::from_data(TensorData::new(xw, [rows, to]), &dev));
+        let d = (a - b).abs().max().into_data().try_to_vec::<f32>().expect("diff")[0];
+        assert!(d < 1e-4, "max |V diff| {d}");
+    }
+
     #[test]
     fn widen_safetensors_round_trip_and_rejects_non_safetensors() {
         let dev = Device::flex();
