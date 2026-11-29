@@ -4959,6 +4959,9 @@ upgrade to a reachability ETA if role/ETA order looks noisy in the critic.
 is not measured on the L4 yet (first critic layer 270x2048 -> 442x2048, ~0.35M more params of
 ~8M; expected well under 2%). One seed per arm, so Galactus differences under ~3 points will not
 show at 400 games.
+
+**Started 2026-11-29 10:21 AM ET** (driver PID 297118, arm A trainer 298051, BIN `indococo-train-kwi34-e66c7fd`): the A/B uses the **original pre-TM14b GCO reward** (`exp_TM14/cfg/experiments/tm14.toml`, spirit_origin 62,386.1M), **not** chain_dash; the staged script had copied the live `exp_TM14/tm_rewards.toml`, which extends tm14b.toml since the TM14b cut. Launch fixes (plumbing only): `grep -qF` for the `[]` extra_inputs check, libtorch `LD_LIBRARY_PATH` and TM14's obs env (`INDOCOCO_OBS_EXT/TEAM/PRED=1`) exported in the script, rewards rebuilt on resume with a chain_dash guard, and the /proc scan tolerates exiting PIDs. Arm A ~90k sps.
+
 ## KWI-36 — Human pre-goal start-state curriculum (2026-11-28)
 
 Gene asked for Terminal's GCO trick: start episodes 1-10 s before goals, but
