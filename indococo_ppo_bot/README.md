@@ -394,7 +394,8 @@ EXPERIMENTS.md "TM1"). RLBot: a 235-wide policy turns team obs on by itself.
 `spirit_origin`), leaving `goal` (±1 to every car of the scoring / conceding
 team, weight 1200) as the only reward. Terms stay built at scale 0 so the
 `[team]` lists still validate. Data flow is unchanged: setters (kickoff,
-random, team_play, lever-4 pre-goal team replay banks, drills) → rollouts →
+random, team_play, lever-4 pre-goal team replay banks, optional
+`human_replay` banks, drills) → rollouts →
 `CombinedReward` → return standardization (cumulative Welford in
 `stats.toml`) → GAE → standardized advantages → PPO. `tm_TM14.env` runs
 through `team_launch_tm13.sh` (`RUN=TM14 VARIANT=TM14`), started by
@@ -724,6 +725,14 @@ The `replay` setter samples either bank (label `replay` in metrics, rates and
 (training setter), FR4-final self-play -> `fr7_snap/eval.f32` (rates_fr7.toml),
 so the eval states are not the training states. ~340 aerial snapshots per 50k
 steps. Pre-goal banks are recorded separately (~50k states/mode, later).
+
+**Human pre-goal banks (KWI-36).** `tools/replay_banks` builds the same ICSN
+v1 files from Rolv's high-level Kaggle dataset via `replicar` (states 1-10 s
+before every goal, top-N matches by metadata `score`). `kind = "human_replay"`
+is the same loader as `replay` with its own metric label, so a mix can keep
+self-play lever-4 banks and human banks apart. Do not point TM14 or the KWI-34
+critic A/B at these banks (that A/B stays on the self-play lever-4 files).
+See EXPERIMENTS.md "KWI-36".
 
 ### Behavior cloning data (FR5)
 

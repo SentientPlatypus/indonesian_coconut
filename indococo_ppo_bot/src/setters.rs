@@ -155,6 +155,11 @@ pub enum SetterKind {
     /// reset-able geometry (`tools/snap/filter_reset_spots.py`). Its own
     /// label so its resets/uses never count as normal play.
     ResetReplay(Replay),
+    /// KWI-36: the same replay setter over human pre-goal banks
+    /// (`tools/replay_banks`, states 1-10 s before goals in Rolv's
+    /// high-level Kaggle replays). Own label so its metrics stay apart
+    /// from self-play `replay` / lever-4 banks.
+    HumanReplay(Replay),
     /// Aerial defense drills: ball airborne moving toward our goal, opponent
     /// positioned to contest/shoot, our car at varied defensive positions.
     AerialDefense(AerialDefense),
@@ -200,6 +205,7 @@ impl SetterKind {
             Self::ResetCurriculum(_) => "reset_curriculum",
             Self::Replay(_) => "replay",
             Self::ResetReplay(_) => "reset_replay",
+            Self::HumanReplay(_) => "human_replay",
             Self::AerialDefense(_) => "aerial_defense",
             Self::DemoThreat(_) => "demo_threat",
             Self::AirDribbleWallChallenge(_) => "air_dribble_wall_challenge",
@@ -221,7 +227,7 @@ impl SetterKind {
         match self {
             // Versioned per-mode replay banks already place every car. Only
             // the legacy 2-car `path` (empty `paths`) still needs support fill.
-            Self::Replay(r) | Self::ResetReplay(r) => r.paths.is_empty(),
+            Self::Replay(r) | Self::ResetReplay(r) | Self::HumanReplay(r) => r.paths.is_empty(),
             Self::AerialDefense(_)
             | Self::DemoThreat(_)
             | Self::AirDribbleWallChallenge(_) => true,
@@ -470,7 +476,7 @@ impl SetterKind {
             Self::AirNearBall(ref s) => Box::new(s.clone()),
             Self::WallAirDribble(ref s) => Box::new(s.clone()),
             Self::AirReset(ref s) => Box::new(s.clone()),
-            Self::Replay(ref s) | Self::ResetReplay(ref s) => Box::new(s.clone()),
+            Self::Replay(ref s) | Self::ResetReplay(ref s) | Self::HumanReplay(ref s) => Box::new(s.clone()),
             Self::ResetCurriculum(ref s) => {
                 crate::curriculum::configure(s.adapt());
                 Box::new(s.clone())
@@ -3109,6 +3115,20 @@ mod snapshot_format_tests {
             ]),
             ..Replay::default()
         };
-        assert!(!SetterKind::Replay(team).two_car_only());
+        assert!(!SetterKind::Replay(team.clone()).two_car_only());
+        // shortcut: HumanReplay is Replay with a distinct metric label
+        let human = SetterKind::HumanReplay(team);
+        assert_eq!(human.label(), "human_replay");
+        assert!(!human.two_car_only());
+        let parsed: crate::setters::WeightedSetter = toml::from_str(
+            r#"
+            kind = "human_replay"
+            weight = 0.15
+            paths = { "2" = "/tmp/a.f32", "3" = "/tmp/b.f32" }
+            "#,
+        )
+        .expect("human_replay toml");
+        assert_eq!(parsed.kind.label(), "human_replay");
+        assert_ne!(parsed.kind.label(), "replay");
     }
 }

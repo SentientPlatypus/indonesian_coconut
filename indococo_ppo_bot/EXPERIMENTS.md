@@ -4959,3 +4959,42 @@ upgrade to a reachability ETA if role/ETA order looks noisy in the critic.
 is not measured on the L4 yet (first critic layer 270x2048 -> 442x2048, ~0.35M more params of
 ~8M; expected well under 2%). One seed per arm, so Galactus differences under ~3 points will not
 show at 400 games.
+## KWI-36 — Human pre-goal start-state curriculum (2026-11-28)
+
+Gene asked for Terminal's GCO trick: start episodes 1-10 s before goals, but
+from human replays (Rolv's Kaggle high-level dataset, ~140k 1v1/2v2/3v3
+matches) instead of our self-play lever-4 banks. Attention architecture is
+out of scope.
+
+**Access.** The anonymous Kaggle download link serves the 146.8 GB zip
+without a token (no `~/.kaggle` on the box or EC2). `tools/replay_banks/httpzip.py`
+reads individual `.replay` files with HTTP range requests. If that path is
+throttled (HTTP 429/503), stop and ask Gene for a Kaggle API token; do not
+scrape or create one.
+
+**Prototype (commit `8a8033d`, then this note).** `replicar` 2.3.0 converts
+a replay to RocketSim states (`--tick-step 8`, 15 Hz). 204/204 sample
+replays parsed. The extractor keeps rows 1-10 s before a `blue_goal` /
+`orange_goal` segment end, drops demos / inferred status / kickoffs / out-of-
+arena geometry, writes ICSN v1, and adds an offline x-mirror. The existing
+`Replay` setter (180° mirror + team swap, per-mode `paths`) loads the file;
+a RocketSim check on 16.8k 2v2 / 10k 3v3 records shoved 0 of 4,000 cars.
+replicar links RocketSim 0.3.7; our vendored copy stays 0.3.3 because the
+trainer only reads the float bank.
+
+**This commit.** `--select top` picks the top-N matches by `metadata.json`
+`score`. New setter kind `human_replay` (same loader, own metric label) so
+human-bank starts are not counted as self-play `replay`.
+
+**Sequencing.** Do not put human banks into the KWI-34 centralized-critic A/B
+or into the running TM14 job; that A/B stays on the TM13 self-play lever-4
+banks so the critic is the only difference. After KWI-34, a setter A/B
+(arm A = self-play pre-goal 0.15, arm B = `human_replay` 0.15, same rewards
+and start) measures the data source alone.
+
+**Skipped / risks.** Boost pads stay at the kickoff layout. Banks do not
+record which side scored next. All cars spawn as Octane (~3% of human
+players use another hitbox). 3v3 is 99.6% scrims, 2v2 is 97% ranked. Human
+positioning may look unfamiliar to the policy. The full 10k-replay banks are
+built on the box after this commit and copied to `/opt/dlami/nvme/kwi36/`;
+no training is launched here.
