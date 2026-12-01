@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# V2 phase 2: PPO from the phase-1 BC/DAgger actor (+ TM13 critic) on RocketGPU KWI-47 CUDA (EXPERIMENTS.md "V2").
+# V2 phase 2: PPO from TM13 (phase-1 BC/DAgger result is opt-in via START_CK) on RocketGPU KWI-47 CUDA (EXPERIMENTS.md "V2").
 #   tmux new -d -s v2 "bash $C/experiments/v2_launch.sh"        (resumes from the latest checkpoint if rerun)
 # Chunks of CHUNK (100M) steps: render train_v2.toml -> train -> brief h2h vs TM13 (2v2, 3v3) -> logs/mid.jsonl.
 # Sim: V2_SIM=rocketgpu_cuda (default, KWI-47 flags) | rocketgpu_cuda_fullgpu (KWI-48: obs/rewards on the GPU;
@@ -10,7 +10,9 @@ R=${R:-/home/ubuntu/ippo_runs}; X=${X:-$R/exp_V2}
 C=${C:-/home/ubuntu/v2/src/indococo_ppo_bot}
 B0=${B0:-/home/ubuntu/v2/target_cuda/release/indococo-train}     # build_v2.sh cuda (torch,kwi45_cpu_pred)
 BE0=${BE0:-/home/ubuntu/v2/target_cpu/release/indococo-train}    # build_v2.sh cpu (torch,ripple): evals
-START_CK=${START_CK:-/home/ubuntu/v2/p1/final}
+# Init = TM13 (actor + critic): the phase-1 BC/DAgger student lost 1v1 badly (EXPERIMENTS.md "V2", gate.jsonl);
+# START_CK=/home/ubuntu/v2/p1/final picks the phase-1 result instead. The KL anchor is always START_CK's actor.
+START_CK=${START_CK:-$R/exp_TM13/checkpoints/1795863914}
 TM13=${TM13:-$R/exp_TM13/checkpoints/1795863914}
 TM3=${TM3:-$R/exp_TM13/opponents/TM3_final}
 ENV_SH=${ENV_SH:-/opt/dlami/nvme/kwi45/src/env.sh}

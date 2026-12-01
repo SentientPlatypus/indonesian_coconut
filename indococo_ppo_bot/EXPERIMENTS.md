@@ -74,6 +74,7 @@ Body sections below are in chronological-note order, not run order. This table i
 | TM12 | done | from TM10, BT=TM10 → 62957.3M | no (gate failed; team_best stays TM10); `tm12_62957M.bpk` | [TM12 results](#tm12-results-not-promoted-team_best-stays-tm10-2026-11-26) |
 | TM13 | done; **current team_best** | from TM10, BT=TM10 → last 62957.3M; official finals / promoted 62386.1M | yes (user-approved 2026-11-28 12:28 PM ET); `tm13_62386M.bpk` (promoted), also `tm13_62957M.bpk` (last ckpt, not promoted) | [TM13 results](#tm13-results-team-best--tm13-official-finals-623861m-2026-11-28) |
 | TM14 | training (as of 2026-11-28 12:28 PM ET) | from TM13 `1795863914` (62386.1M), **BT_PIN=TM10** (unchanged by the TM13 promotion; h2h stays vs TM10) | n/a | [TM14 cross-exam](#tm14--cross-exam-note-gco-goal--concede-only-after-a-500m-anneal-staged-2026-11-27) |
+| V2 | training (launched 2026-12-01 3:06 AM ET) | from TM13 `1795863914` (62386.1M) on RocketGPU CUDA; phase-1 BC/DAgger from Ripple lost the gate, not used | n/a | [V2](#v2-rocketgpu-sim-bcdagger-from-ripple-short-reward-set--launched-2026-12-01) |
 | Eval fidelity (E1–E3) | report-only tooling + findings (2026-11-23) | — | n/a (no promotion rule changed) | [Eval fidelity](#eval-fidelity-galactus-headline-metric-diag-fix-rust-vs-c-engine-2026-11-23) |
 
 Three arms, all warm-started from the full 430.8M checkpoint (actor, critic
@@ -5183,3 +5184,63 @@ vs TM13's fidelity (0.295 / 0.1275 / 0.125): 1v1 +2.8 pts, 2v2 +1.7, 3v3 −0.3 
 Rust Galactus 2v2/3v3 13.7% / 9.8% is below TM13's last-ckpt mid (17.0% / 14.5%) and its official 2v2 (20.3%), and the C++
 fidelity numbers are flat vs TM13. With TM14b starting at 63,909.2M, the GCO-only and chain_dash effects are confounded.
 
+## V2 (RocketGPU sim, BC/DAgger from Ripple, short reward set) — launched 2026-12-01
+
+Branch `indococo-ppo-V2` (off `indococo-ppo` 7480da5). README "V2 architecture" has the pipeline and the simulator table.
+
+**Setup.** One policy for 1v1/2v2/3v3, obs270, 90 actions, tick skip 8, the TM13 MLP, plain critic, fp32 (f16 upload).
+Simulator: RocketGPU KWI-47 optimized CUDA batch (`RLGYMPPO_SIM_BACKEND=rocketgpu_cuda` + KWI-47 flags), obs and rewards on
+the CPU. KWI-48 full-GPU is behind `V2_SIM=rocketgpu_cuda_fullgpu`, off: its reward kernels are TM13's 53 terms, not
+`v2.toml`. Touch is retuned for RocketGPU's ~13% lower touch ratio (`touch` 6 → 7.0 = 6/0.87).
+
+**Rewards (`experiments/v2.toml`).** Always on: goal 1200, vel_ball_to_goal 12, touch 7.0, possession 68. Team spirit ramps
+0.3 → 1.0 over 1B steps from the run start. Faded to 0 over the first 1B steps (`term_ramp`, before GCO): first-man approach
+(speed_to_ball 1, face_ball 1), boost_keep 5, demo 50, last_man_goalside 0.3, concede_role 120, kickoff_outcome 120.
+`chain_dash` is **off** (deferred: TM14b's payout needs the ts8 dash macro, wheel obs and Opti setters, and obs270 is locked).
+Logged per term: `RewardWeight/` (weight × ramp), `RewardRawAbs/`, `RewardShare/` (share of summed |weighted|).
+
+**Phase 1: BC + DAgger from Ripple v1.1** (`experiments/v2_phase1.sh`, data in `/home/ubuntu/v2/p1`).
+Init TM13 (`exp_TM13/checkpoints/1795863914`). Labels = Ripple's two ts4 decisions quantized to the 90 table (kwi41
+quantizer). Rounds: beta 1.0 (2M steps, 4.0M rows), 0.5 (1M), 0.2 (1M); BC on all rounds so far, init = previous round,
+CE (smoothing 0.1) + 1.0 × KL(TM13 ‖ student) on TM13's own 2v2 (0.60M) / 3v3 (0.90M) states.
+
+| round | val top-1 vs Ripple label | TM13's top-1 on the same rows | team KL to TM13 | team argmax agree |
+|---|---|---|---|---|
+| r0 (beta 1.0) | 0.630 | 0.131 | 0.058 | 0.46 |
+| r1 (beta 0.5) | 0.615 (Ripple-driven 0.644, student states 0.586) | 0.126 | 0.048 | 0.48 |
+| r2 (beta 0.2) | 0.600 (0.654 / 0.546) | 0.121 | 0.045 | 0.49 |
+
+The v2-dagger "student_wins" counts are not student strength: at beta 1.0 every student car executes Ripple (Ripple vs Ripple,
+2740/5485); at 0.5 / 0.2 they are per-car-step mixtures vs Ripple (118/5114, 39/6594).
+
+Gate (216 games each, Rust harness, `p1/gate.jsonl`, `p1/rounds_eval.jsonl`):
+
+| eval | r2 (final) | r0 | TM13 |
+|---|---|---|---|
+| vs Ripple 1v1 | **2–214 (0.9%)** | 3–213 (1.4%) | **170–46 (78.7%)** |
+| vs TM13 1v1 | 0–216 | 0–216 | — |
+| vs TM13 2v2 | 98–118 (45.4%) | 100–116 (46.3%) | — |
+| vs TM13 3v3 | 88–128 (40.7%) | (not run) | — |
+
+**Read / decision.** BC itself (already r0) breaks 1v1 even at 63% top-1 on Ripple's labels; the team KL anchor kept 2v2 /
+3v3 near TM13 but below it. TM13 already beats Ripple 78.7% here, so distilling Ripple has little upside. **PPO V2 starts
+from TM13** (actor + critic), KL anchor = TM13's actor; the phase-1 result stays opt-in (`START_CK=/home/ubuntu/v2/p1/final`).
+No bounded BC retry tonight for that reason. Suspected causes, unverified: ts4 → ts8 quantization loses Ripple's timing
+(flip / jump release inside one tick-skip-8 step); the student plays from Ripple-driven states with Ripple's action queue;
+label/obs prev-action mismatch (labels use the held controls). A sanity check for next time: replay the quantized labels
+open-loop (execute the label, not Ripple's raw controls) and measure Ripple-label-bot vs Ripple.
+
+**Phase 2: PPO** (`experiments/v2_launch.sh`, `experiments/train_v2.toml`, run dir `/home/ubuntu/ippo_runs/exp_V2`, tmux `v2`).
+TM13 trainer settings (LR 5e-5, entropy 0.008, gamma 0.995, mode_mix 0.15/0.35/0.50, TM13 setter mix), 1 epoch, no bf16,
+async_collect, CHUNK 100M, keep 3, critic warm-up 20M. Opponents: 50% vs a frozen team = past V2 selves + TM13 (0.30) +
+TM3_final (0.20). **No Galactus / Nexto / Ripple** (the rgpu batch backend asserts no external opponents). KL anchor
+`RLGYMPPO_KL_ANCHOR` coef 0.1, halving every 200M steps. Per chunk: h2h vs TM13 2v2/3v3 (100 g) → `logs/mid.jsonl`; env +
+toml hashes → `logs/run_config.jsonl`.
+
+Launch (2026-12-01 3:06 AM ET; tmux `v2`, launcher copy `exp_V2/v2_launch.sh`, trainer binary `exp_V2/indococo-train` =
+`build_v2.sh cuda` md5 `a3c349bb`): START 62,386.1M, first chunk = 67 critic-only iterations (20M) + 334 PPO iterations.
+First 72 iterations: no non-finite metric, SPS median ~56.8k (40–67k; KWI-47's bench config had no opponents or setters),
+explained variance 0.81–0.87, `PPO/kl_anchor` 2–4e-4 at coef 0.093. Reward shares (iteration 72): vel_ball_to_goal 0.57,
+face_ball 0.22, boost_keep 0.07, speed_to_ball 0.07, touch 0.03, possession 0.02, last_man_goalside 0.01, demo 0.006,
+goal 0.002; kickoff_outcome / concede_role ~0 per step (sparse). Smoke run (3 PPO iterations, same code) is in
+`ippo_runs/v2_smoke`.

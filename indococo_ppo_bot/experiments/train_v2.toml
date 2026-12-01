@@ -1,6 +1,6 @@
 # V2 (EXPERIMENTS.md "V2"): TM13's trainer settings on the RocketGPU KWI-47 CUDA batch backend
-# (experiments/v2_launch.sh sets RLGYMPPO_SIM_BACKEND=rocketgpu_cuda + the KWI-47 flags). Start = the phase-1
-# BC/DAgger actor + TM13 critic. Rewards: experiments/v2.toml (short set). Changes vs TM13's train_tm.toml:
+# (experiments/v2_launch.sh sets RLGYMPPO_SIM_BACKEND=rocketgpu_cuda + the KWI-47 flags). Start = TM13 (the
+# phase-1 BC/DAgger actor lost the gate; see EXPERIMENTS.md "V2"). Rewards: experiments/v2.toml (short set). Changes vs TM13's train_tm.toml:
 #  - no [[opponents.external]] (Galactus / Nexto): the rgpu batch backend asserts no external opponents and no
 #    action delay (shortcut: league opponents come back when the backend supports them); no [pfsp] (its shares
 #    and clamps were built around the external bots); opponents = past selves + fixed TM13 + TM3_final.

@@ -154,7 +154,8 @@ phase 1 (experiments/v2_phase1.sh, CPU binary + one GPU BC step at a time)
     tools/v2/bc_dagger.py: CE(label, smoothing 0.1) on all rounds so far + KL(TM13 || student) on team{2,3}
         -> bc.pt -> indococo-train import -> r<r>/ck/1                               init = previous round
   final = last actor + TM13 critic/stats; gate.jsonl = ripple-h2h (final, TM13) + h2h final vs TM13 1v1/2v2/3v3
-phase 2 (experiments/v2_launch.sh, tmux `v2`)
+  (2026-12-01: the student lost the gate, 0.9% vs Ripple and 0% vs TM13 in 1v1, so the PPO run starts from TM13)
+phase 2 (experiments/v2_launch.sh, tmux `v2`; START_CK default TM13)
   train_v2.toml (TM13 trainer settings, async_collect, 1 epoch, keep 3) + v2_rewards.toml (v2.toml, spirit origin)
   collect: RocketGPU CUDA batch step -> CPU obs270 / rewards -> GPU policy (fp32, f16 upload)
   learn: PPO + KL(phase-1 actor || pi) (RLGYMPPO_KL_ANCHOR*, coef halves every KL_HALF steps)
