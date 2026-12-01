@@ -159,7 +159,7 @@ phase 2 (experiments/v2_launch.sh, tmux `v2`; START_CK default TM13)
   train_v2.toml (TM13 trainer settings, async_collect, 1 epoch, keep 3) + v2_rewards.toml (v2.toml, spirit origin)
   collect: RocketGPU CUDA batch step -> CPU obs270 / rewards -> GPU policy (fp32, f16 upload)
   learn: PPO + KL(phase-1 actor || pi) (RLGYMPPO_KL_ANCHOR*, coef halves every KL_HALF steps)
-  every 100M: checkpoint -> h2h vs TM13 2v2/3v3 -> logs/mid.jsonl; logs/run_config.jsonl = env + toml hashes per chunk
+  every 100M: checkpoint -> h2h vs TM13 1v1/2v2/3v3 -> logs/mid.jsonl; logs/run_config.jsonl = env + toml hashes per chunk
   metrics.jsonl: Reward/*, RewardWeight/* (weight x ramp), RewardRawAbs/*, RewardShare/*, PPO/kl_anchor, explained var
 ```
 

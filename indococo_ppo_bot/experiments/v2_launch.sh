@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # V2 phase 2: PPO from TM13 (phase-1 BC/DAgger result is opt-in via START_CK) on RocketGPU KWI-47 CUDA (EXPERIMENTS.md "V2").
 #   tmux new -d -s v2 "bash $C/experiments/v2_launch.sh"        (resumes from the latest checkpoint if rerun)
-# Chunks of CHUNK (100M) steps: render train_v2.toml -> train -> brief h2h vs TM13 (2v2, 3v3) -> logs/mid.jsonl.
+# Chunks of CHUNK (100M) steps: render train_v2.toml -> train -> brief h2h vs TM13 (1v1, 2v2, 3v3; 104 games at EV_THREADS=8) -> logs/mid.jsonl.
 # Sim: V2_SIM=rocketgpu_cuda (default, KWI-47 flags) | rocketgpu_cuda_fullgpu (KWI-48: obs/rewards on the GPU;
 # its reward kernels are TM13's 53 terms, NOT v2.toml, so it stays off for V2) | rocketsim (CPU, any binary).
 # Never writes BEST / team_best / rlbot_submission; never deletes. Stops if / or nvme free < MIN_FREE_GB.
@@ -96,8 +96,9 @@ PY
   rc=$?; (( rc == 0 )) || die "train exit $rc"
   prev=$now; ck=$X/checkpoints/$(latest); now=$(steps_in $ck)
   (( now > prev )) || die "steps did not advance ($prev -> $now)"
-  r2=$(h2h 2 "$ck" "$TM13" "$MID_GAMES"); r3=$(h2h 3 "$ck" "$TM13" "$MID_GAMES")
-  echo "{\"steps\":$now,\"ckpt\":\"$ck\",\"vs_tm13_2v2\":${r2:-null},\"vs_tm13_3v3\":${r3:-null}}" >> $X/logs/mid.jsonl
+  # 1v1 / 2v2 / 3v3 vs TM13, sequential, CPU (unset rgpu), while the trainer is down. New key vs_tm13_1v1; older rows stay valid without it.
+  r1=$(h2h 1 "$ck" "$TM13" "$MID_GAMES"); r2=$(h2h 2 "$ck" "$TM13" "$MID_GAMES"); r3=$(h2h 3 "$ck" "$TM13" "$MID_GAMES")
+  echo "{\"steps\":$now,\"ckpt\":\"$ck\",\"vs_tm13_1v1\":${r1:-null},\"vs_tm13_2v2\":${r2:-null},\"vs_tm13_3v3\":${r3:-null}}" >> $X/logs/mid.jsonl
   log "V2 chunk done at $now"
 done
 touch $X/TRAIN_DONE; log "V2 finished at $now. No automatic follow-up."

@@ -5296,3 +5296,8 @@ both macro on and off run clean (`dash_macro=true obs_wheels=true` logged); wave
 chain_dash RewardAbs ~0.02 at weight 40, chains ~0.04 / min. TM13 never learned to use the macro, so 3 iterations show no
 change; that the macro dodges is shown by the arena test. The RocketGPU CUDA batch path (1 + 7 ticks) is first run by
 `v2_cutover.sh`'s GPU smoke, because the GPU was busy with V2.
+
+Cut-over ran 2026-12-01 10:27 AM ET (Gene-approved): tmux `v2b`, binary `exp_V2/indococo-train-v2b`, resume 63,708.8M.
+
+**1v1 mid-evals** (Gene, 2026-12-01 4:31 PM ET: "Yeah lets add 1v1 evals"). `experiments/v2_launch.sh` now plays 1v1, 2v2 and 3v3 vs TM13 after each 100M chunk (same `MID_GAMES` / `EV_THREADS`, CPU, while the trainer is down). `logs/mid.jsonl` gains `vs_tm13_1v1`; older rows without the key stay valid. The running launcher is not edited in place: `exp_V2/v2b_launch_1v1.sh` is swapped in at a chunk boundary, so the first 1v1 mid-eval is the chunk that finishes after the swap. `/workspace/dash/render.py` (via `snap.sh`) plots the 1v1 line next to 2v2/3v3.
+
