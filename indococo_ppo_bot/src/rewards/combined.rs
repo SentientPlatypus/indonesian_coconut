@@ -90,6 +90,10 @@ pub struct CombinedReward {
     role_report: Option<(crate::team::RoleTracker, Vec<bool>)>,
     last_roles: Vec<crate::team::Role>,
     audit_roles: Option<crate::team::RoleTracker>,
+    /// KWI-48 scratch: unweighted per-term values of the last step (only filled while dumping).
+    /// KWI-48 dump: this reward's record key (kwi48_dump::next_id, 0 = not yet drawn).
+    kwi48_key: u64,
+    last_raw: Vec<Vec<f64>>,
 }
 
 impl CombinedReward {
@@ -104,6 +108,8 @@ impl CombinedReward {
             role_report: None,
             last_roles: Vec::new(),
             audit_roles: None,
+            last_raw: Vec::new(),
+            kwi48_key: 0,
         }
     }
 
@@ -181,6 +187,7 @@ impl CombinedReward {
     pub fn step_view_for(&mut self, state: &StateView, setter: &str) -> Vec<f64> {
         let mut total = vec![0.0; state.cars.len()];
         self.last.clear();
+        self.last_raw.clear();
         let scales = self
             .setter_scales
             .iter()
@@ -221,6 +228,9 @@ impl CombinedReward {
         let mut shift = 0.0;
         for (i, t) in self.terms.iter_mut().enumerate() {
             let r = t.reward.get_rewards(state);
+            if rlgymppo_utils::kwi48_dump::on() {
+                self.last_raw.push(r.clone());
+            }
             let weight = t.weight * scales.as_ref().map_or(1.0, |v| v[i]);
             let mut weighted: Vec<f64> = r.iter().map(|x| x * weight).collect();
             if let (Some(tau), Some(sp)) = (tau, &self.spirit) {
@@ -284,14 +294,57 @@ impl CombinedReward {
 /// so zero-sum terms average ~0), `RewardAbs/<term>` the mean of its absolute
 /// value and `RewardNonzero/<term>` the share of car-steps where it is non-zero.
 impl<SI: SharedInfoReport + TickResets> Reward<SI> for CombinedReward {
-    fn reset(&mut self, initial_state: &GameState, _shared_info: &mut SI) {
+    fn reset(&mut self, initial_state: &GameState, shared_info: &mut SI) {
         self.reset_view(&StateView::from_game_state(initial_state));
+        if rlgymppo_utils::kwi48_dump::on() {
+            self.kwi48_header();
+            let mut p = crate::kwi48::pack(initial_state, &[]);
+            kwi48_str(&mut p, shared_info.setter_kind());
+            if self.kwi48_key == 0 {
+                self.kwi48_key = rlgymppo_utils::kwi48_dump::next_id();
+            }
+            rlgymppo_utils::kwi48_dump::rec(2, self.kwi48_key, &p);
+        }
     }
 
     fn get_rewards(&mut self, state: &GameState, shared_info: &mut SI) -> Vec<f32> {
         let view = StateView::from_game_state(state).with_tick_resets(shared_info.tick_resets());
         let total = self.step_view_for(&view, shared_info.setter_kind());
+        if rlgymppo_utils::kwi48_dump::on() {
+            let mut p = crate::kwi48::pack(state, shared_info.tick_resets());
+            p.extend_from_slice(&crate::team::global_step().to_le_bytes());
+            kwi48_str(&mut p, shared_info.setter_kind());
+            for rows in [&self.last_raw, &self.last] {
+                for row in rows.iter() {
+                    for x in row {
+                        p.extend_from_slice(&(*x as f32).to_le_bytes());
+                    }
+                }
+            }
+            for x in &total {
+                p.extend_from_slice(&(*x as f32).to_le_bytes());
+            }
+            if self.kwi48_key == 0 {
+                self.kwi48_key = rlgymppo_utils::kwi48_dump::next_id();
+            }
+            rlgymppo_utils::kwi48_dump::rec(4, self.kwi48_key, &p);
+        }
         let report = shared_info.report();
+        // V2 logging (t410u): effective weight (weight x term_ramp now), raw |value| (weighted / effective weight;
+        // shortcut: after team-spirit mixing, and not reported while the weight is 0) and the term's share of the
+        // step's summed |weighted| reward.
+        let abs_total: f64 = self.last.iter().map(|w| w.iter().map(|x| x.abs()).sum::<f64>()).sum();
+        for (t, w) in self.terms.iter().zip(&self.last) {
+            let eff = t.weight * t.reward.ramp_scale();
+            let abs_sum: f64 = w.iter().map(|x| x.abs()).sum();
+            report[format!("RewardWeight/{}", t.name).as_str()] += AvgTracker::from(eff as f32);
+            if eff != 0.0 {
+                report[format!("RewardRawAbs/{}", t.name).as_str()] += AvgTracker::from((abs_sum / w.len().max(1) as f64 / eff.abs()) as f32);
+            }
+            if abs_total > 0.0 {
+                report[format!("RewardShare/{}", t.name).as_str()] += AvgTracker::from((abs_sum / abs_total) as f32);
+            }
+        }
         for (t, w) in self.terms.iter().zip(&self.last) {
             let n = w.len().max(1) as f64;
             let mean = w.iter().sum::<f64>() / n;
@@ -326,6 +379,27 @@ impl<SI: SharedInfoReport + TickResets> Reward<SI> for CombinedReward {
             report["RewardAbs/team_spirit_shift"] += AvgTracker::from(shift as f32);
         }
         total.into_iter().map(|x| x as f32).collect()
+    }
+}
+
+fn kwi48_str(p: &mut Vec<u8>, s: &str) {
+    p.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    p.extend_from_slice(s.as_bytes());
+}
+
+impl CombinedReward {
+    /// KWI-48: term names and weights, once per process.
+    fn kwi48_header(&self) {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&(self.terms.len() as u32).to_le_bytes());
+            for t in &self.terms {
+                kwi48_str(&mut p, t.name);
+                p.extend_from_slice(&t.weight.to_le_bytes());
+            }
+            rlgymppo_utils::kwi48_dump::rec(0, 0, &p);
+        });
     }
 }
 

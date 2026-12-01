@@ -27,6 +27,7 @@ pub mod nectofam;
 #[cfg(feature = "train")]
 pub mod ripple;
 pub mod math;
+pub mod kwi48;
 pub mod obs;
 pub mod pfsp;
 pub mod resets;

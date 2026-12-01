@@ -1,0 +1,94 @@
+#!/usr/bin/env bash
+# V2 phase 2: PPO from the phase-1 BC/DAgger actor (+ TM13 critic) on RocketGPU KWI-47 CUDA (EXPERIMENTS.md "V2").
+#   tmux new -d -s v2 "bash $C/experiments/v2_launch.sh"        (resumes from the latest checkpoint if rerun)
+# Chunks of CHUNK (100M) steps: render train_v2.toml -> train -> brief h2h vs TM13 (2v2, 3v3) -> logs/mid.jsonl.
+# Sim: V2_SIM=rocketgpu_cuda (default, KWI-47 flags) | rocketgpu_cuda_fullgpu (KWI-48: obs/rewards on the GPU;
+# its reward kernels are TM13's 53 terms, NOT v2.toml, so it stays off for V2) | rocketsim (CPU, any binary).
+# Never writes BEST / team_best / rlbot_submission; never deletes. Stops if / or nvme free < MIN_FREE_GB.
+set -u
+R=${R:-/home/ubuntu/ippo_runs}; X=${X:-$R/exp_V2}
+C=${C:-/home/ubuntu/v2/src/indococo_ppo_bot}
+B0=${B0:-/home/ubuntu/v2/target_cuda/release/indococo-train}     # build_v2.sh cuda (torch,kwi45_cpu_pred)
+BE0=${BE0:-/home/ubuntu/v2/target_cpu/release/indococo-train}    # build_v2.sh cpu (torch,ripple): evals
+START_CK=${START_CK:-/home/ubuntu/v2/p1/final}
+TM13=${TM13:-$R/exp_TM13/checkpoints/1795863914}
+TM3=${TM3:-$R/exp_TM13/opponents/TM3_final}
+ENV_SH=${ENV_SH:-/opt/dlami/nvme/kwi45/src/env.sh}
+CUDA=${CUDA:-/opt/dlami/nvme/kwi37/cuda128}
+MESH_REPO=${MESH_REPO:-/home/ubuntu/indonesian_coconut}
+PYT=${PYT:-/home/ubuntu/coco-venv/bin/python}
+V2_SIM=${V2_SIM:-rocketgpu_cuda}
+STEPS=${STEPS:-5000000000}; CHUNK=${CHUNK:-100_000_000}; TPI=${TPI:-300000}; KEEP=${KEEP:-3}
+WARM_REL=${WARM_REL:-20000000}; HOLDREL=${HOLDREL:-4000000000}
+KL_COEF=${KL_COEF:-0.1}; KL_HALF=${KL_HALF:-200000000}      # KL(phase-1 actor || pi), halves every KL_HALF steps
+MID_GAMES=${MID_GAMES:-100}; EV_THREADS=${EV_THREADS:-8}; MIN_FREE_GB=${MIN_FREE_GB:-20}
+mkdir -p $X/logs $X/checkpoints $X/opponents
+log() { echo "$(date '+%F %T %Z') $*" | tee -a $X/logs/train.log; }
+die() { log "FATAL: $*"; exit 1; }
+"$PYT" -c 'import numpy,sys; sys.exit(0 if numpy.__version__=="1.26.4" else 1)' || die "numpy in $PYT is not 1.26.4"
+[[ ${CHUNK//_/} == 100000000 ]] || die "CHUNK=$CHUNK (rule: 100M)"
+CHUNK=${CHUNK//_/}
+source "$ENV_SH"; export LD_LIBRARY_PATH=$CUDA/lib64:$LD_LIBRARY_PATH
+export INDOCOCO_OBS_EXT=1 INDOCOCO_OBS_TEAM=1 INDOCOCO_OBS_PRED=1 TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1 INDOCOCO_METRICS=$X/logs/metrics.jsonl
+unset RIPPLE_WEIGHT RLGYMPPO_CARL
+steps_in() { sed -nE 's/^cumulative_timesteps = ([0-9]+)/\1/p' $1/stats.toml; }
+latest() { ls $X/checkpoints | grep -E '^[0-9]+$' | sort -n | tail -1; }
+free_gb() { df -BG --output=avail "$1" | tail -1 | tr -dc 0-9; }
+if ! ls $X/checkpoints 2>/dev/null | grep -qE '^[0-9]+$'; then
+  for f in actor.bpk critic.bpk stats.toml; do [[ -s $START_CK/$f ]] || die "START_CK $START_CK has no $f"; done
+  [[ -x $B0 && -x $BE0 ]] || die "binaries missing ($B0 / $BE0)"
+  START=$(steps_in $START_CK); INIT=$(( $(date +%s) - 60 ))
+  mkdir -p $X/cfg $X/anchor $X/opponents/TM13 $X/opponents/TM3_final
+  cp -r $C/experiments $C/config $X/cfg/; cp $B0 $X/indococo-train; cp $BE0 $X/indococo-train-eval
+  mkdir -p $X/checkpoints/$INIT; cp $START_CK/actor.bpk $START_CK/critic.bpk $X/checkpoints/$INIT/
+  sed -E "s/^cumulative_timesteps = .*/cumulative_timesteps = $START/" $START_CK/stats.toml > $X/checkpoints/$INIT/stats.toml
+  cp $START_CK/actor.bpk $X/anchor/; cp $TM13/actor.bpk $X/opponents/TM13/; cp $TM3/actor.bpk $X/opponents/TM3_final/
+  echo "$START_CK $START" > $X/START
+  log "V2 start from $START_CK ($START); anchor = its actor; opponents TM13 + TM3_final"
+fi
+B=$X/indococo-train; BE=$X/indococo-train-eval
+read _ START0 < $X/START; END=$((START0 + STEPS))
+printf 'extends = "%s"\n[team]\nspirit_origin = %s.0\n' "$X/cfg/experiments/v2.toml" "$START0" > $X/v2_rewards.toml
+sim_env() {
+  unset RLGYMPPO_SIM_BACKEND RLGYMPPO_RGPU KWI45_SHARE_MESH KWI47_NOLOCK KWI47_PIN KWI47_ONE_GROUP KWI47_STREAM KWI47_NOEVENTS
+  case $V2_SIM in
+    rocketsim) ;;
+    rocketgpu_cuda|rocketgpu_cuda_fullgpu)
+      export RLGYMPPO_SIM_BACKEND=$V2_SIM RLGYMPPO_RGPU=1 KWI45_SHARE_MESH=1 KWI47_NOLOCK=1 KWI47_PIN=1 KWI47_ONE_GROUP=1 KWI47_STREAM=1 KWI47_NOEVENTS=1 ;;
+    *) die "V2_SIM=$V2_SIM" ;;
+  esac
+  export RLGYMPPO_KL_ANCHOR=$X/anchor/actor.bpk RLGYMPPO_KL_ANCHOR_COEF=$KL_COEF RLGYMPPO_KL_ANCHOR_T0=$START0 RLGYMPPO_KL_ANCHOR_HALF_LIFE=$KL_HALF
+}
+h2h() { # n a b games
+  ( cd "$MESH_REPO" && unset RLGYMPPO_SIM_BACKEND RLGYMPPO_RGPU && INDOCOCO_TEAM_SIZE=$1 H2H_REWARD_CONFIG=$X/v2_rewards.toml nice -n 19 "$BE" h2h "$2" "$3" "$4" "$EV_THREADS" 2>>$X/logs/eval_fail.log | tail -1 ); }
+while :; do
+  now=$(steps_in $X/checkpoints/$(latest)); (( now >= END )) && break
+  for d in / /opt/dlami/nvme; do f=$(free_gb $d); (( f >= MIN_FREE_GB )) || die "low disk: $d ${f}G < ${MIN_FREE_GB}G"; done
+  stop=$(( now + CHUNK )); (( stop > END )) && stop=$END
+  left=$(( (stop - now + TPI - 1) / TPI ))
+  sed -e "s|@RUN@|$X|g" -e "s|@ITERATIONS@|$left|" -e "s|@WARM@|$((START0 + WARM_REL))|" -e "s|@HOLD@|$((START0 + HOLDREL))|" -e "s|@KEEP@|$KEEP|" \
+      $X/cfg/experiments/train_v2.toml > $X/train_v2.toml
+  grep -qE '^epochs = 1$' $X/train_v2.toml || die "epochs != 1"
+  ! grep -qE '^[a-z_]*bf16 = true' $X/train_v2.toml || die "bf16 on"
+  ! grep -q '@' $X/train_v2.toml || die "unrendered placeholder in train_v2.toml"
+  sim_env
+  # shortcut: "config on rows" = this sidecar line per chunk (keyed by step range) + RewardWeight/* in metrics.jsonl
+  "$PYT" - "$X" "$now" "$stop" <<'PY' >> $X/logs/run_config.jsonl
+import json, os, sys, hashlib
+x, a, b = sys.argv[1:]
+keys = sorted(k for k in os.environ if k.startswith(("RLGYMPPO_", "KWI4", "INDOCOCO_")))
+h = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()[:12]
+print(json.dumps({"from": int(a), "to": int(b), "env": {k: os.environ[k] for k in keys},
+                  "train_toml": h(f"{x}/train_v2.toml"), "reward_toml": h(f"{x}/cfg/experiments/v2.toml"),
+                  "bin": h(f"{x}/indococo-train")}))
+PY
+  log "V2 train ($V2_SIM): $left iterations from $now"
+  ( cd "$MESH_REPO" && nice -n 19 "$B" train $X/train_v2.toml ) >> $X/logs/train.log 2>&1
+  rc=$?; (( rc == 0 )) || die "train exit $rc"
+  prev=$now; ck=$X/checkpoints/$(latest); now=$(steps_in $ck)
+  (( now > prev )) || die "steps did not advance ($prev -> $now)"
+  r2=$(h2h 2 "$ck" "$TM13" "$MID_GAMES"); r3=$(h2h 3 "$ck" "$TM13" "$MID_GAMES")
+  echo "{\"steps\":$now,\"ckpt\":\"$ck\",\"vs_tm13_2v2\":${r2:-null},\"vs_tm13_3v3\":${r3:-null}}" >> $X/logs/mid.jsonl
+  log "V2 chunk done at $now"
+done
+touch $X/TRAIN_DONE; log "V2 finished at $now. No automatic follow-up."

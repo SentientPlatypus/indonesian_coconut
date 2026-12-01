@@ -20,6 +20,10 @@ path = "src/bin/rlbot.rs"
 required-features = ["rlbot"]
 
 [[bin]]
+name = "kwi48-parity"
+path = "tools/kwi48_parity.rs"
+
+[[bin]]
 name = "ripple-parity"
 path = "tools/ripple_parity_rust.rs"
 required-features = ["ripple"]
@@ -40,6 +44,9 @@ path = "tools/ripple_bench.rs"
 required-features = ["ripple"]
 
 [dependencies]
+# KWI-45: RocketSim 0.3.3 renamed (generated from vendor/rocketsim by v2/setup_third_party.sh) for the per-game
+# CPU ball-prediction arena in the RocketGPU CUDA build (feature kwi45_cpu_pred)
+rocketsim_cpu = { path = "third_party/rocketsim_cpu", optional = true }
 glam = { version = "0.34", features = ["serde"] }
 rand = "0.10.1"
 rlgymppo-utils = { git = "https://github.com/SentientPlatypus/indococo-ppo", rev = "6e5866a1de51111d82dea27f92165b5e15a076b8" }
@@ -69,6 +76,7 @@ rustc-hash = { version = "2.1.1", optional = true }
 serde_json = "1"
 
 [features]
+kwi45_cpu_pred = ["dep:rocketsim_cpu"]
 default = []
 train = ["dep:rlgymppo", "dep:burn", "dep:burn-store", "dep:serde_json", "dep:rayon", "burn/autodiff", "burn/flex"]
 cuda = ["train", "rlgymppo/cuda"]
@@ -82,9 +90,9 @@ rlbot = ["dep:burn-store", "dep:rlgymppo-model", "dep:rlgymppo-rlbot", "dep:rlbo
 cc = "1"
 
 [patch.crates-io]
-# Same 0.3.3 sources. quantize_physics defaults on, so training arenas keep
-# the registry tick. Ripple's forecast arena is the one that turns it off.
-rocketsim = { path = "vendor/rocketsim" }
+# V2: RocketGPU (thecosmicskye/RocketGPU 1.4.1 + v2/patches/rocketgpu.patch) as the rocketsim crate. Run
+# v2/setup_third_party.sh once; RLGYMPPO_SIM_BACKEND picks the physics path at runtime (README "Simulator backends").
+rocketsim = { path = "third_party/RocketGPU/rust" }
 
 [profile.release]
 debug = 1
@@ -95,3 +103,10 @@ debug = false
 lto = "thin"
 codegen-units = 1
 
+# V2: the fork crates at 6e5866a + v2/patches/indococo-ppo.patch (RocketGPU batch backend KWI-45/47, full-GPU path
+# KWI-48, KL anchor, CARL stubbed out), checked out by v2/setup_third_party.sh.
+[patch."https://github.com/SentientPlatypus/indococo-ppo"]
+rlgymppo = { path = "third_party/indococo-ppo/rlgymppo" }
+rlgymppo-utils = { path = "third_party/indococo-ppo/rlgymppo-utils" }
+rlgymppo-model = { path = "third_party/indococo-ppo/rlgymppo-model" }
+rlgymppo-rlbot = { path = "third_party/indococo-ppo/rlgymppo-rlbot" }

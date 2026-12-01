@@ -440,15 +440,59 @@ fn pred_row_matches(pred: &PredRow, actual: &PredRow) -> bool {
     })
 }
 
-std::thread_local! {
-    /// Ball-only arena for uncached (stateless) predictions, one per thread.
-    static PRED_ARENA: std::cell::RefCell<Option<Arena>> = const { std::cell::RefCell::new(None) };
+// KWI-45 (scratch): with `kwi45_cpu_pred` the ball-only prediction arena is RocketSim 0.3.3 on the CPU (the
+// RocketGPU CUDA build would launch + sync one 1-env GPU step per tick for it). Otherwise it is the training
+// physics crate (`rocketsim` = RocketSim, or RocketGPU in the KWI-45 builds).
+#[cfg(not(feature = "kwi45_cpu_pred"))]
+type PredArena = Arena;
+#[cfg(feature = "kwi45_cpu_pred")]
+type PredArena = rocketsim_cpu::Arena;
+
+fn pred_arena_new() -> PredArena {
+    #[cfg(not(feature = "kwi45_cpu_pred"))]
+    return Arena::new(GameMode::Soccar);
+    #[cfg(feature = "kwi45_cpu_pred")]
+    {
+        static INIT: std::sync::Once = std::sync::Once::new();
+        INIT.call_once(|| rocketsim_cpu::init_from_default(true).expect("kwi45: RocketSim CPU meshes"));
+        return rocketsim_cpu::Arena::new(rocketsim_cpu::GameMode::Soccar);
+    }
 }
 
-fn with_pred_arena<R>(f: impl FnOnce(&mut Arena) -> R) -> R {
+#[cfg(not(feature = "kwi45_cpu_pred"))]
+fn pred_arena_seed(a: &mut PredArena, ball: &BallState) {
+    let mut seed = BallState::default();
+    seed.phys.pos = ball.phys.pos;
+    seed.phys.vel = ball.phys.vel;
+    seed.phys.ang_vel = ball.phys.ang_vel;
+    a.set_ball_state(seed);
+}
+
+#[cfg(feature = "kwi45_cpu_pred")]
+fn pred_arena_seed(a: &mut PredArena, ball: &BallState) {
+    let v = |x: Vec3A| rocketsim_cpu::Vec3A::new(x.x, x.y, x.z);
+    let mut seed = rocketsim_cpu::BallState::default();
+    seed.phys.pos = v(ball.phys.pos);
+    seed.phys.vel = v(ball.phys.vel);
+    seed.phys.ang_vel = v(ball.phys.ang_vel);
+    a.set_ball_state(seed);
+}
+
+fn pred_arena_row(a: &PredArena) -> PredRow {
+    let b = a.get_ball_state();
+    let (p, v, w) = (b.phys.pos, b.phys.vel, b.phys.ang_vel);
+    [p.x, p.y, p.z, v.x, v.y, v.z, w.x, w.y, w.z]
+}
+
+std::thread_local! {
+    /// Ball-only arena for uncached (stateless) predictions, one per thread.
+    static PRED_ARENA: std::cell::RefCell<Option<PredArena>> = const { std::cell::RefCell::new(None) };
+}
+
+fn with_pred_arena<R>(f: impl FnOnce(&mut PredArena) -> R) -> R {
     PRED_ARENA.with(|cell| {
         let mut slot = cell.borrow_mut();
-        f(slot.get_or_insert_with(|| Arena::new(GameMode::Soccar)))
+        f(slot.get_or_insert_with(|| pred_arena_new()))
     })
 }
 
@@ -472,7 +516,7 @@ pub type PredSamples = [[f32; 6]; 5];
 pub struct PredCache {
     rows: Vec<PredRow>,
     /// Own ball-only arena, left at the end of the horizon.
-    arena: Option<Box<Arena>>,
+    arena: Option<Box<PredArena>>,
     /// A rollout is in `rows` / `arena`.
     valid: bool,
     frozen: bool,
@@ -491,13 +535,9 @@ impl PredCache {
         self.last_kickoff = false;
     }
 
-    fn roll(rows: &mut Vec<PredRow>, a: &mut Arena, ball: &BallState) -> bool {
+    fn roll(rows: &mut Vec<PredRow>, a: &mut PredArena, ball: &BallState) -> bool {
         rows.resize(PRED_ROWS, [0.0; 9]);
-        let mut seed = BallState::default();
-        seed.phys.pos = ball.phys.pos;
-        seed.phys.vel = ball.phys.vel;
-        seed.phys.ang_vel = ball.phys.ang_vel;
-        a.set_ball_state(seed);
+        pred_arena_seed(a, ball);
         let mut frozen = false;
         for n in 1..PRED_ROWS {
             if frozen {
@@ -507,14 +547,14 @@ impl PredCache {
             for _ in 0..PRED_STRIDE {
                 a.step_tick();
             }
-            rows[n] = pred_row(a.get_ball_state());
+            rows[n] = pred_arena_row(a);
             frozen = rows[n][1].abs() >= PRED_GOAL_Y;
         }
         frozen
     }
 
     fn rebuild(&mut self, ball: &BallState) {
-        let a = self.arena.get_or_insert_with(|| Box::new(Arena::new(GameMode::Soccar)));
+        let a = self.arena.get_or_insert_with(|| Box::new(pred_arena_new()));
         self.frozen = Self::roll(&mut self.rows, a, ball);
         self.valid = true;
         self.rebuilds += 1;
@@ -529,7 +569,7 @@ impl PredCache {
             for _ in 0..PRED_STRIDE {
                 a.step_tick();
             }
-            let row = pred_row(a.get_ball_state());
+            let row = pred_arena_row(a);
             self.rows[last] = row;
             self.frozen = row[1].abs() >= PRED_GOAL_Y;
         }
@@ -745,6 +785,8 @@ pub struct V2DefaultObs {
     rng: rand::rngs::SmallRng,
     /// TM3: this arena's rolling ball prediction.
     pred: PredCache,
+    /// KWI-48 dump: this builder's record key (kwi48_dump::next_id, 0 = not yet drawn).
+    kwi48_key: u64,
 }
 
 impl Default for V2DefaultObs {
@@ -754,6 +796,7 @@ impl Default for V2DefaultObs {
             perm: Vec::new(),
             rng: rand::rngs::SmallRng::seed_from_u64(rand::rng().next_u64()),
             pred: PredCache::default(),
+            kwi48_key: 0,
         }
     }
 }
@@ -820,13 +863,24 @@ impl<SI> Obs<SI> for V2DefaultObs {
             self.perm = (0..s.cars.len()).collect();
             self.perm.shuffle(&mut self.rng);
         }
+        if rlgymppo_utils::kwi48_dump::on() {
+            let p: Vec<u8> = self.perm.iter().map(|&j| j as u8).collect();
+            if self.kwi48_key == 0 {
+                self.kwi48_key = rlgymppo_utils::kwi48_dump::next_id();
+            }
+            rlgymppo_utils::kwi48_dump::rec(1, self.kwi48_key, &p);
+        }
     }
     fn build_obs(&mut self, state: &GameState, _si: &mut SI) -> FullObs {
+        if rlgymppo_utils::kwi48_dump::fullgpu() && !rlgymppo_utils::kwi48_dump::fullgpu_check() {
+            // KWI-48 full-GPU: only episode starts get here and the GPU overwrites these rows; skips the CPU pred rebuild
+            return vec![vec![0.0; obs_size()]; state.cars.len()];
+        }
         let order = pad_order(state);
         if obs_team() {
             let perm = (self.perm.len() == state.cars.len()).then_some(self.perm.as_slice());
             let pred = obs_pred().then(|| self.pred.update(state));
-            return (0..state.cars.len())
+            let rows: FullObs = (0..state.cars.len())
                 .map(|i| {
                     let mut o = build_team(state, i, &order, perm);
                     if let Some(p) = &pred {
@@ -835,6 +889,14 @@ impl<SI> Obs<SI> for V2DefaultObs {
                     o
                 })
                 .collect();
+            if rlgymppo_utils::kwi48_dump::on() {
+                let p: Vec<u8> = rows.iter().flatten().flat_map(|x| x.to_le_bytes()).collect();
+                if self.kwi48_key == 0 {
+                    self.kwi48_key = rlgymppo_utils::kwi48_dump::next_id();
+                }
+                rlgymppo_utils::kwi48_dump::rec(3, self.kwi48_key, &p);
+            }
+            return rows;
         }
         (0..state.cars.len())
             .map(|i| build_full(state, i, &order))

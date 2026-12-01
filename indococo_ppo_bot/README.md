@@ -109,6 +109,59 @@ Run the trainer **from the repository root**: it loads
 `collision_meshes/soccar` relative to the working directory. The RLBot
 binary embeds the meshes.
 
+## V2 architecture (branch `indococo-ppo-V2`)
+
+V2 is one policy for 1v1 / 2v2 / 3v3 (obs270 = team-ext + prediction obs, the 90-action table, tick skip 8,
+the same 2048-2048-1024-1024 MLP and plain critic as TM13), trained on the RocketGPU simulator. EXPERIMENTS.md "V2" has
+the run notes and numbers.
+
+**Sources.** On this branch the fork crates and the simulator are patched local copies under `third_party/` (git-ignored),
+not cargo git deps. `v2/setup_third_party.sh` (idempotent, never deletes) builds them:
+
+| dir | what | from |
+|---|---|---|
+| `third_party/indococo-ppo` | `rlgymppo*` crates | fork @ `6e5866a` + `v2/patches/indococo-ppo.patch` (KWI-45..48 batch backend, CARL stub, V2 KL anchor) |
+| `third_party/RocketGPU` | the `rocketsim` crate (`[patch.crates-io]`) | thecosmicskye/RocketGPU 1.4.1 @ `506bb8a` (MIT) + `v2/patches/rocketgpu.patch` (KWI-47 shim, KWI-48 kernels, `gpu48.rs`) |
+| `third_party/rocketsim_cpu` | RocketSim 0.3.3 renamed, for the per-game ball-prediction arena (`kwi45_cpu_pred`) | `vendor/rocketsim` |
+
+`v2/build_v2.sh cuda` builds the trainer (`torch,kwi45_cpu_pred`, CUDA RocketGPU for `ARCH`); `v2/build_v2.sh cpu`
+builds the eval / data binary (`torch,ripple`, CPU RocketGPU: Ripple's forecast arena and `h2h` run per game on the CPU).
+
+**Simulator backends** (`RLGYMPPO_SIM_BACKEND`, read by `rlgymppo/src/environment/rgpu_backend.rs`):
+
+| value | physics | obs / rewards | notes |
+|---|---|---|---|
+| unset / `rocketsim` | one CPU `Arena` per game (whichever `rocketsim` crate the binary links) | CPU | every eval / data command |
+| `rocketgpu_cpu` | RocketGPU CPU batch | CPU | CPU build only |
+| `rocketgpu_cuda` | RocketGPU CUDA batch (+ `RLGYMPPO_RGPU=1`, KWI-47 flags `KWI45_SHARE_MESH KWI47_NOLOCK KWI47_PIN KWI47_ONE_GROUP KWI47_STREAM KWI47_NOEVENTS`) | CPU, from the compat arenas | **V2 default** |
+| `rocketgpu_cuda_fullgpu` | as above | GPU (KWI-48 kernels: obs270, TM13's 53 reward terms, terminals, prediction) | off for V2: its rewards are TM13's, not `v2.toml` |
+
+The batch backends assert no external opponents (Galactus / Nexto / Ripple) and no action delay; V2 PPO trains against
+past selves and fixed checkpoints only. RocketGPU's touch ratio is ~13% below RocketSim's; `experiments/v2.toml` scales
+`touch` by 1/0.87.
+
+**Data pipeline.**
+
+```
+phase 1 (experiments/v2_phase1.sh, CPU binary + one GPU BC step at a time)
+  indococo-train export TM13 -> tm13.safetensors
+  normal-obs TM13 (2v2, 3v3; experiments/v2_bc_setters.toml) -> team{2,3}.f32      TM13 states for the team KL anchor
+  for round r (beta 1.0, 0.5, 0.2):
+    v2-dagger <student> ripple 1v1 -> r<r>/data.{obs.f32,act.u8,meta.u8}            src/v2_dagger.rs
+        Ripple (ONNX, ts4, 276 actions) drives one team and shadows every car; a student car executes Ripple's
+        controls with prob beta, else its own sampled action; label = Ripple's two ts4 decisions -> 90 table
+        (kwi41 quantizer: block mean, weighted nearest row, ties -> previous label)
+    tools/v2/bc_dagger.py: CE(label, smoothing 0.1) on all rounds so far + KL(TM13 || student) on team{2,3}
+        -> bc.pt -> indococo-train import -> r<r>/ck/1                               init = previous round
+  final = last actor + TM13 critic/stats; gate.jsonl = ripple-h2h (final, TM13) + h2h final vs TM13 1v1/2v2/3v3
+phase 2 (experiments/v2_launch.sh, tmux `v2`)
+  train_v2.toml (TM13 trainer settings, async_collect, 1 epoch, keep 3) + v2_rewards.toml (v2.toml, spirit origin)
+  collect: RocketGPU CUDA batch step -> CPU obs270 / rewards -> GPU policy (fp32, f16 upload)
+  learn: PPO + KL(phase-1 actor || pi) (RLGYMPPO_KL_ANCHOR*, coef halves every KL_HALF steps)
+  every 100M: checkpoint -> h2h vs TM13 2v2/3v3 -> logs/mid.jsonl; logs/run_config.jsonl = env + toml hashes per chunk
+  metrics.jsonl: Reward/*, RewardWeight/* (weight x ramp), RewardRawAbs/*, RewardShare/*, PPO/kl_anchor, explained var
+```
+
 ## Train
 
 ```sh

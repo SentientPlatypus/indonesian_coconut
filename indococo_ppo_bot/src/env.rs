@@ -45,6 +45,9 @@ pub struct SharedInfo {
     prev_view: Option<StateView>,
     /// TM12 training-only critic extras (empty when extra_inputs is unset).
     critic_extra: crate::critic_extras::ExtraState,
+    /// KWI-48 full-GPU, `KWI48_PRED=cpu`: the obs builder's rolling ball prediction, kept here because the GPU
+    /// path never calls the obs builder per step (unused otherwise).
+    kwi48_pred: crate::obs::PredCache,
 }
 
 impl Default for SharedInfo {
@@ -66,6 +69,7 @@ impl From<u64> for SharedInfo {
             team: crate::team::TouchTracker::default(),
             prev_view: None,
             critic_extra: crate::critic_extras::ExtraState::default(),
+            kwi48_pred: crate::obs::PredCache::default(),
         }
     }
 }
@@ -75,6 +79,7 @@ impl SharedInfoProvider for SharedInfo {
         self.resets.reset(state);
         self.events.reset(StateView::from_game_state(state));
         self.prev_view = None;
+        self.kwi48_pred.clear();
         self.critic_extra.reset(&StateView::from_game_state(state));
         if state.cars.len() > 2 {
             self.team.reset(&StateView::from_game_state(state));
@@ -304,6 +309,13 @@ impl SharedInfoRng for SharedInfo {
 impl rlgymppo::CriticExtraProvider for SharedInfo {
     fn critic_extra_row(&self, car: usize) -> Vec<f32> {
         self.critic_extra.row(car)
+    }
+    fn kwi48_tick_resets(&self) -> &[bool] {
+        TickResets::tick_resets(self)
+    }
+    fn kwi48_pred(&mut self, state: &GameState) -> [f32; 30] {
+        let s = self.kwi48_pred.update(state);
+        std::array::from_fn(|j| s[j / 6][j % 6])
     }
 }
 

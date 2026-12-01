@@ -1,0 +1,1684 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 0f48e18..49551bf 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -17,7 +17,7 @@ arrayvec = "0.7.6"
+ crossterm = "0.29"
+ rand = "0.10.1"
+ rayon = "1.12.0"
+-rlgym = { git = "https://github.com/VirxEC/rlgym_rs.git" }
++rlgym = { git = "https://github.com/VirxEC/rlgym_rs.git", default-features = false }  # KWI-45: no rocketsim_vis (RocketGPU crate has no Vis)
+ rustc-hash = "2.1.1"
+ thiserror = "2.0.18"
+ 
+diff --git a/rlgymppo-utils/src/kwi48_dump.rs b/rlgymppo-utils/src/kwi48_dump.rs
+new file mode 100644
+index 0000000..3e49e31
+--- /dev/null
++++ b/rlgymppo-utils/src/kwi48_dump.rs
+@@ -0,0 +1,81 @@
++//! KWI-48 scratch (never committed): binary record stream for the GPU obs/reward parity test.
++//! On with `KWI48_DUMP=<file>`; run the trainer with threads = 1 and pools = 1 so one env's
++//! records stay contiguous (obs, reward, terminal of a step are written back to back).
++//! Record: u32 kind, u64 key, u32 len, payload. Kinds: 0 term names, 1 obs reset (perm),
++//! 2 reward reset (pack), 3 obs rows, 4 reward step, 5 terminal/truncated.
++//! Keys are per-object ids from [`next_id`] (stored in the object, so they survive moves).
++use std::io::Write;
++use std::sync::{Mutex, OnceLock};
++
++static OUT: Mutex<Option<std::io::BufWriter<std::fs::File>>> = Mutex::new(None);
++
++#[must_use]
++pub fn on() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let Ok(p) = std::env::var("KWI48_DUMP") else { return false };
++        let f = std::fs::File::create(&p).expect("KWI48_DUMP file");
++        *OUT.lock().unwrap() = Some(std::io::BufWriter::with_capacity(1 << 22, f));
++        true
++    })
++}
++
++/// Appends one record (no-op when off). shortcut: records past KWI48_DUMP_MAX_MB are dropped, keeps disk bounded.
++pub fn rec(kind: u32, key: u64, payload: &[u8]) {
++    if !on() {
++        return;
++    }
++    static BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++    let max: u64 = std::env::var("KWI48_DUMP_MAX_MB").ok().and_then(|v| v.parse().ok()).unwrap_or(1500) << 20;
++    if BYTES.fetch_add(16 + payload.len() as u64, std::sync::atomic::Ordering::Relaxed) > max {
++        return;
++    }
++    let mut g = OUT.lock().unwrap();
++    let w = g.as_mut().unwrap();
++    w.write_all(&kind.to_le_bytes()).unwrap();
++    w.write_all(&key.to_le_bytes()).unwrap();
++    w.write_all(&(payload.len() as u32).to_le_bytes()).unwrap();
++    w.write_all(payload).unwrap();
++}
++
++/// KWI-48 sim backend flag `RLGYMPPO_SIM_BACKEND`: rocketsim | rocketgpu_cpu | rocketgpu_cuda | rocketgpu_cuda_fullgpu.
++/// Unset or empty = today's behaviour (RocketSim, or RocketGPU when the old `RLGYMPPO_RGPU=1` is set).
++#[must_use]
++pub fn sim_backend() -> &'static str {
++    static B: OnceLock<String> = OnceLock::new();
++    B.get_or_init(|| {
++        let b = std::env::var("RLGYMPPO_SIM_BACKEND").unwrap_or_default();
++        assert!(
++            matches!(b.as_str(), "" | "rocketsim" | "rocketgpu_cpu" | "rocketgpu_cuda" | "rocketgpu_cuda_fullgpu"),
++            "RLGYMPPO_SIM_BACKEND={b:?}: expected rocketsim | rocketgpu_cpu | rocketgpu_cuda | rocketgpu_cuda_fullgpu"
++        );
++        b
++    })
++}
++
++/// `RLGYMPPO_SIM_BACKEND=rocketgpu_cuda_fullgpu`: TM13 obs / rewards / terminals on the GPU (KWI-48).
++#[must_use]
++pub fn fullgpu() -> bool {
++    sim_backend() == "rocketgpu_cuda_fullgpu"
++}
++
++/// `KWI48_CHECK=1` (with fullgpu): the trainer also runs the CPU obs / reward / terminal builders every step and
++/// counts differences to the GPU outputs (slow; a live parity check, the GPU outputs still drive training).
++#[must_use]
++pub fn fullgpu_check() -> bool {
++    static C: OnceLock<bool> = OnceLock::new();
++    *C.get_or_init(|| fullgpu() && std::env::var("KWI48_CHECK").is_ok_and(|v| v == "1"))
++}
++
++/// A fresh record key (1, 2, ...).
++pub fn next_id() -> u64 {
++    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
++    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
++}
++
++/// Flushes the stream (call at exit).
++pub fn flush() {
++    if let Some(w) = OUT.lock().unwrap().as_mut() {
++        w.flush().unwrap();
++    }
++}
+diff --git a/rlgymppo-utils/src/lib.rs b/rlgymppo-utils/src/lib.rs
+index 4eb5c15..0737f87 100644
+--- a/rlgymppo-utils/src/lib.rs
++++ b/rlgymppo-utils/src/lib.rs
+@@ -1,4 +1,5 @@
+ pub mod actions;
++pub mod kwi48_dump;
+ pub mod obs;
+ pub mod rewards;
+ pub mod shared_info;
+diff --git a/rlgymppo-utils/src/state_setters/random.rs b/rlgymppo-utils/src/state_setters/random.rs
+index dd5ed76..51fdf18 100644
+--- a/rlgymppo-utils/src/state_setters/random.rs
++++ b/rlgymppo-utils/src/state_setters/random.rs
+@@ -71,7 +71,7 @@ impl<
+         const CAR_MAX_SPEED: f32 = 2300.0;
+ 
+         let rng = shared_info.rng();
+-        let ball_radius = arena.get_config().mutators.ball_radius;
++        let ball_radius = arena.mutator_config().ball_radius; // KWI-45: RocketGPU crate (mutators is Option)
+ 
+         // Randomize ball ------------------------------------------------------
+         let mut ball_state = BallState::DEFAULT;
+diff --git a/rlgymppo/Cargo.toml b/rlgymppo/Cargo.toml
+index e66aac4..42bcc6d 100644
+--- a/rlgymppo/Cargo.toml
++++ b/rlgymppo/Cargo.toml
+@@ -4,6 +4,9 @@ version = "0.1.0"
+ edition = "2024"
+ 
+ [dependencies]
++# KWI-43 CARL backend (RLGYMPPO_CARL=1) is not built in V2 (RocketGPU instead): environment/carl_stub.rs stands in.
++# To bring it back: add carl = { package = "carl-rs", path = "<carl-rs checkout>", optional = true }, a
++# `carl = ["dep:carl"]` feature, and build with --features carl (a path dep must exist even when optional).
+ arrayvec = { workspace = true }
+ burn = { version = "0.22.0", features = ["autodiff"] }
+ crossterm = { workspace = true, optional = true }
+diff --git a/rlgymppo/src/agent/mod.rs b/rlgymppo/src/agent/mod.rs
+index 470ba74..a09919b 100644
+--- a/rlgymppo/src/agent/mod.rs
++++ b/rlgymppo/src/agent/mod.rs
+@@ -68,6 +68,26 @@ pub struct Ppo {
+     pinned_states: Option<PinnedF16Staging>,
+     #[cfg(feature = "torch")]
+     pinned_extras: Option<PinnedF16Staging>,
++    /// V2 KL anchor: frozen reference actor (`RLGYMPPO_KL_ANCHOR`), loaded on the first `learn` call.
++    kl_anchor: Option<Net>,
++    /// Anchor coefficient for the current `learn` call (0 = off).
++    kl_anchor_coef: f32,
++}
++
++/// V2 KL anchor (VPT-style BC prior): `loss += coef * KL(anchor || policy)` per minibatch, with
++/// `coef = RLGYMPPO_KL_ANCHOR_COEF * 0.5^((steps - RLGYMPPO_KL_ANCHOR_T0) / RLGYMPPO_KL_ANCHOR_HALF_LIFE)`
++/// (steps = cumulative timesteps). Unset `RLGYMPPO_KL_ANCHOR` = off (no extra forward, no metric).
++/// shortcut: env vars instead of PpoLearnerConfig fields, so no config/serde/checkpoint change; the anchor is
++/// not saved with checkpoints (the launcher passes the same path on every restart).
++fn kl_anchor_env() -> Option<(String, f32, f64, f64)> {
++    let path = std::env::var("RLGYMPPO_KL_ANCHOR").ok().filter(|p| !p.is_empty())?;
++    let num = |k: &str, d: f64| std::env::var(k).ok().and_then(|v| v.replace('_', "").parse::<f64>().ok()).unwrap_or(d);
++    Some((
++        path,
++        num("RLGYMPPO_KL_ANCHOR_COEF", 0.0) as f32,
++        num("RLGYMPPO_KL_ANCHOR_T0", 0.0),
++        num("RLGYMPPO_KL_ANCHOR_HALF_LIFE", 1e18).max(1.0),
++    ))
+ }
+ 
+ 
+@@ -155,6 +175,8 @@ impl Ppo {
+             pinned_states: None,
+             #[cfg(feature = "torch")]
+             pinned_extras: None,
++            kl_anchor: None,
++            kl_anchor_coef: 0.0,
+         }
+     }
+ 
+@@ -184,6 +206,8 @@ impl Ppo {
+             pinned_states: None,
+             #[cfg(feature = "torch")]
+             pinned_extras: None,
++            kl_anchor: None,
++            kl_anchor_coef: 0.0,
+         }
+     }
+ 
+@@ -448,6 +472,23 @@ impl Ppo {
+ 
+         let memory_indices = (0..rollout_size).collect::<Vec<_>>();
+ 
++        if let Some((path, coef0, t0, half_life)) = kl_anchor_env() {
++            if self.kl_anchor.is_none() {
++                assert!(net.shared_head.is_none(), "RLGYMPPO_KL_ANCHOR: shared-head models are not supported");
++                let anchor = net
++                    .actor
++                    .clone()
++                    .try_load_file(std::path::PathBuf::from(&path))
++                    .unwrap_or_else(|e| panic!("RLGYMPPO_KL_ANCHOR={path}: {e}"))
++                    .no_grad();
++                println!("KL anchor: {path} coef0={coef0} t0={t0} half_life={half_life}");
++                self.kl_anchor = Some(anchor);
++            }
++            let age = (stats.cumulative_timesteps as f64 - t0).max(0.0);
++            self.kl_anchor_coef = (coef0 as f64 * 0.5f64.powf(age / half_life)) as f32;
++            metrics["PPO/kl_anchor coef"] = f64::from(self.kl_anchor_coef).into();
++        }
++
+         // Fail loudly with row counts when collection returns a short
+         // rollout. Without this, the first batching helper below panics with
+         // a bare index-out-of-bounds that names no buffer.
+@@ -1019,12 +1060,13 @@ impl Ppo {
+ 
+         // Synchronize the accumulated scalar metrics only once after all epochs.
+         let readback_start = Instant::now();
+-        let [entropy_data, kl_data, clip_data, policy_data, critic_data] = Transaction::default()
++        let [entropy_data, kl_data, clip_data, policy_data, critic_data, anchor_data] = Transaction::default()
+             .register(metric_totals.entropy)
+             .register(metric_totals.divergence)
+             .register(metric_totals.clip_fraction)
+             .register(metric_totals.policy_loss)
+             .register(metric_totals.value_loss)
++            .register(metric_totals.anchor_kl)
+             .execute()
+             .try_into()
+             .expect("Correct amount of tensor data");
+@@ -1054,6 +1096,9 @@ impl Ppo {
+ 
+         metrics["Loss/entropy"] = mean_entropy.into();
+         metrics["Loss/KL divergence"] = mean_divergence.into();
++        if self.kl_anchor.is_some() {
++            metrics["PPO/kl_anchor"] = (anchor_data.try_to_vec::<f32>().unwrap()[0] / batch_iters).into();
++        }
+ 
+         // Loss/magnitude metrics produce bad graph scales on the first iteration
+         // because the model is freshly initialised, so we skip them.
+@@ -1155,6 +1200,11 @@ impl Ppo {
+         shared_head_gradients: &mut GradientsAccumulator<Net>,
+         metric_totals: &mut MetricTotals,
+     ) {
++        let anchor_in = self
++            .kl_anchor
++            .as_ref()
++            .filter(|_| self.kl_anchor_coef > 0.0)
++            .map(|a| (a, state_batch.clone(), mask_batch.clone()));
+         let PPOOutput {
+             log_probs: log_prob,
+             values: value_batch,
+@@ -1176,7 +1226,7 @@ impl Ppo {
+             kl: kl_mean,
+             clip_fraction,
+         } = clipped_policy_loss(
+-            log_prob,
++            log_prob.clone(), // refcounted handle; the KL anchor below reads it too
+             action_batch,
+             old_log_probs_batch,
+             advantage_batch,
+@@ -1184,7 +1234,14 @@ impl Ppo {
+             self.config.normalize_entropy,
+         );
+ 
+-        let ppo_loss = actor_loss.clone() - entropy.clone() * self.config.entropy_scale;
++        let mut ppo_loss = actor_loss.clone() - entropy.clone() * self.config.entropy_scale;
++        let mut metric_anchor = Tensor::<1>::zeros([1], &self.device);
++        if let Some((anchor, s, m)) = anchor_in {
++            let alp = anchor.log_probs_with(s, m, self.config.precision.policy).detach();
++            let kl = (alp.clone().exp() * (alp - log_prob.clone())).sum_dim(1).mean();
++            metric_anchor = kl.clone().detach();
++            ppo_loss = ppo_loss + kl * self.kl_anchor_coef;
++        }
+         let critic_loss = MseLoss.forward(value_batch, target_vals_batch, Reduction::Mean);
+ 
+         let metric_entropy = entropy.detach();
+@@ -1214,6 +1271,7 @@ impl Ppo {
+             metric_critic_loss,
+             mini_batch_weight,
+         );
++        metric_totals.anchor_kl = metric_totals.anchor_kl.clone() + metric_anchor * mini_batch_weight;
+     }
+ 
+     fn step_optimizers(
+@@ -1527,6 +1585,7 @@ struct MetricTotals {
+     clip_fraction: Tensor<1>,
+     policy_loss: Tensor<1>,
+     divergence: Tensor<1>,
++    anchor_kl: Tensor<1>,
+ }
+ 
+ impl MetricTotals {
+@@ -1537,6 +1596,7 @@ impl MetricTotals {
+             clip_fraction: Tensor::zeros([1], device),
+             policy_loss: Tensor::zeros([1], device),
+             divergence: Tensor::zeros([1], device),
++            anchor_kl: Tensor::zeros([1], device),
+         }
+     }
+ 
+diff --git a/rlgymppo/src/environment/batch_sim.rs b/rlgymppo/src/environment/batch_sim.rs
+index 410fabd..610cd06 100644
+--- a/rlgymppo/src/environment/batch_sim.rs
++++ b/rlgymppo/src/environment/batch_sim.rs
+@@ -10,6 +10,8 @@ use rlgym::{
+ use rlgymppo_utils::shared_info::SharedInfoReport;
+ use rlgymppo_utils::{AvgTracker, Report};
+ 
++use super::carl_backend::{self, CarlBackend};
++use super::rgpu_backend::{self, FullGpu, RgpuBackend};
+ use super::sim::{GameInstance, RewardSamplingConfig};
+ use crate::agent::external::{ExternalPolicy, OpponentRef};
+ use crate::agent::model::Actic;
+@@ -389,6 +391,78 @@ where
+     action_delay_primed: &'a mut bool,
+     player_teams: &'a mut [usize],
+     outcome: &'a mut Option<GameOutcome>,
++    /// KWI-43: this game's CARL rows (None = RocketSim physics).
++    carl: Option<CarlJob<'a>>,
++    /// KWI-43: set when the game reset (its new state must go to CARL).
++    carl_reset: &'a mut bool,
++    /// KWI-45: this game's RocketGPU batch env (None = arena physics).
++    rgpu: Option<(&'a rlgym::rocketsim::GpuBatch, usize)>,
++    /// KWI-48 full-GPU: this game's GPU obs / rewards / terminals (None = the env's own builders).
++    fullgpu: Option<FullGpuJob<'a>>,
++}
++
++/// KWI-48: one game's slice of the full-GPU outputs (`obs` is `[6][OBS_W]`, `rew` is `[6]`).
++struct FullGpuJob<'a> {
++    obs: &'a [f32],
++    rew: &'a [f32],
++    term: bool,
++    trunc: bool,
++}
++
++/// KWI-48 full-GPU episode start for every game with `which[g]` (reward trackers, prediction cache, slot shuffle on
++/// the GPU); its obs rows replace the CPU builder's reset rows in `next_obs`.
++#[allow(clippy::too_many_arguments)]
++fn fullgpu_start<SS, OBS, ACT, REW, TERM, TRUNC, SI>(
++    full: &mut FullGpu,
++    games: &mut [GameInstance<SS, OBS, ACT, REW, TERM, TRUNC, SI>],
++    which: &[bool],
++    player_offsets: &[usize],
++    np: &[usize],
++    next_obs: &mut [f32],
++    width: usize,
++) where
++    SS: StateSetter<SI>,
++    SI: SharedInfoProvider + SharedInfoReport + crate::CriticExtraProvider,
++    OBS: Obs<SI>,
++    ACT: Action<SI, Input = usize>,
++    REW: Reward<SI>,
++    TERM: Terminal<SI>,
++    TRUNC: Truncate<SI>,
++{
++    use rlgym::rocketsim::gpu48::{MAXC, OBS_W};
++    assert_eq!(width, OBS_W, "rocketgpu_cuda_fullgpu: the GPU writes TM13 obs270 (INDOCOCO_OBS_EXT/TEAM/PRED=1)");
++    let t0 = Instant::now();
++    let pack = rgpu_backend::FULLGPU_HOOKS.get().unwrap().pack;
++    let pb = rlgym::rocketsim::Gpu48::pack_bytes();
++    let n_games = games.len();
++    for (g, game) in games.iter_mut().enumerate() {
++        full.modes[g] = u8::from(which[g]) * 2;
++        if which[g] {
++            let pred = (!full.pred.is_empty()).then(|| &mut full.pred[g * 30..(g + 1) * 30]);
++            game.fullgpu_pack_last(pack, &mut full.packs[g * pb..(g + 1) * pb], pred);
++        }
++    }
++    full.pack_s += t0.elapsed().as_secs_f64();
++    // shortcut: uploads every game's pack for a few resets; upgrade to a compacted reset list if H2D shows up
++    let pred = (!full.pred.is_empty()).then_some(full.pred.as_slice());
++    full.gpu.step(&full.packs, &full.modes, None, pred, crate::cumulative_steps());
++    for g in (0..n_games).filter(|&g| which[g]) {
++        for p in 0..np[g] {
++            let row = player_offsets[g] + p;
++            let src = (g * MAXC + p) * OBS_W;
++            next_obs[row * width..(row + 1) * width].copy_from_slice(&full.gpu.obs[src..src + OBS_W]);
++        }
++    }
++}
++
++/// KWI-43: one game's CARL step output.
++struct CarlJob<'a> {
++    controls: Vec<(usize, CarControls)>,
++    row: &'a [f32],
++    extra: &'a [f32],
++    done: bool,
++    per_team: usize,
++    pad_map: &'a [usize],
+ }
+ 
+ /// The read-only parameters that all step jobs share.
+@@ -456,6 +530,10 @@ fn step_game<SS, OBS, ACT, REW, TERM, TRUNC, SI>(
+         action_delay_primed,
+         player_teams,
+         outcome,
++        carl,
++        carl_reset,
++        rgpu,
++        fullgpu,
+     } = job;
+     let n = config.actions.len();
+ 
+@@ -485,7 +563,21 @@ fn step_game<SS, OBS, ACT, REW, TERM, TRUNC, SI>(
+         .enumerate()
+         .filter_map(|(p, o)| o.map(|(h, nw)| (p, h, nw)))
+         .collect();
+-    let result = if config.resume_external_half
++    let result = if let Some(f) = fullgpu {
++        game.fullgpu_finish(f.obs, rlgym::rocketsim::gpu48::OBS_W, f.rew, f.term, f.trunc)
++    } else if let Some((batch, env_idx)) = rgpu {
++        game.rgpu_finish(batch, env_idx)
++    } else if let Some(cj) = carl {
++        let state = carl_backend::build_state(
++            game.last_game_state(),
++            cj.row,
++            cj.extra,
++            cj.per_team,
++            &cj.controls,
++            cj.pad_map,
++        );
++        game.carl_finish(state, cj.done)
++    } else if config.resume_external_half
+         && splits_external_interval(config.override_delay, ACT::get_tick_skip(), config.overrides)
+     {
+         let second = override_new_controls(config.overrides);
+@@ -564,6 +656,7 @@ fn step_game<SS, OBS, ACT, REW, TERM, TRUNC, SI>(
+ 
+     if result.is_terminal || result.truncated {
+         let (obs, old_obs, masks) = game.reset();
++        *carl_reset = true;
+         *action_delay_primed = false;
+         for p in 0..n {
+             next_obs[p * config.state_width..(p + 1) * config.state_width].copy_from_slice(&obs[p]);
+@@ -613,6 +706,12 @@ where
+     /// Per-game flush outputs for the current decision, consumed in game
+     /// order. Reused across decisions.
+     outcomes: Vec<Option<GameOutcome>>,
++    /// KWI-43 CARL physics backend (`RLGYMPPO_CARL=1`).
++    carl: Option<CarlBackend>,
++    carl_resets: Vec<bool>,
++    /// KWI-45 RocketGPU batch backend (`RLGYMPPO_RGPU=1`).
++    rgpu: Option<RgpuBackend>,
++    carl_controls: Vec<Vec<(usize, CarControls)>>,
+     /// Pre-step observations in global player order, stored flat.
+     next_obs: Vec<f32>,
+     /// Pre-step observations from the old obs builders, parallel to `next_obs`.
+@@ -752,7 +851,23 @@ where
+             })
+             .collect();
+ 
++        let carl = carl_backend::enabled().then(|| {
++            let states: Vec<&rlgym::GameState> = games.iter().map(|g| g.last_game_state()).collect();
++            CarlBackend::new(&states)
++        });
++        let mut rgpu = rgpu_backend::enabled().then(|| {
++            let mut arenas: Vec<&mut rlgym::rocketsim::Arena> =
++                games.iter_mut().map(|g| g.rgpu_arena_mut()).collect();
++            RgpuBackend::new(&mut arenas)
++        });
++        if let Some(full) = rgpu.as_mut().and_then(|rb| rb.full.as_mut()) {
++            fullgpu_start(full, &mut games, &vec![true; num_games], &player_offsets, &np, &mut next_obs, state_width);
++        }
+         Self {
++            carl,
++            rgpu,
++            carl_resets: vec![false; num_games],
++            carl_controls: Vec::new(),
+             metrics: Report::default(),
+             games,
+             np,
+@@ -1174,6 +1289,53 @@ where
+         report[COLLECT_DELAYED_TIME_KEY] = total_delayed_time.into();
+         report[COLLECT_WAIT_TIME_KEY] = total_wait_time.into();
+         report[COLLECT_BOOKKEEPING_TIME_KEY] = total_bookkeeping_time.into();
++        // KWI-43 phase split: CPU-seconds summed over games (physics and
++        // post_step = obs + rewards + terminals), and the CARL wall times.
++        let (mut phys, mut post) = (0.0, 0.0);
++        for g in &mut self.games {
++            phys += mem::take(&mut g.phys_s);
++            post += mem::take(&mut g.post_s);
++        }
++        report["Collect/game physics cpu-s"] = phys.into();
++        report["Collect/game post cpu-s"] = post.into();
++        if let Some(cb) = self.carl.as_mut() {
++            report["Collect/carl step+download time"] = mem::take(&mut cb.step_s).into();
++            report["Collect/carl reset push time"] = mem::take(&mut cb.push_s).into();
++            report["Collect/carl action prep time"] = mem::take(&mut cb.prep_s).into();
++            report["Collect/carl steps"] = (mem::take(&mut cb.steps) as f64).into();
++        }
++        if let Some(rb) = self.rgpu.as_mut() {
++            let (mut f, mut s, mut d) = (0.0, 0.0, 0.0);
++            for g in &mut rb.groups {
++                f += mem::take(&mut g.flush_s);
++                s += mem::take(&mut g.step_s);
++                d += mem::take(&mut g.down_s);
++            }
++            report["Collect/rgpu flush time"] = f.into();
++            report["Collect/rgpu step time"] = s.into();
++            report["Collect/rgpu download time"] = d.into();
++            report["Collect/rgpu action prep time"] = mem::take(&mut rb.prep_s).into();
++            report["Collect/rgpu reset push time"] = mem::take(&mut rb.push_s).into();
++            report["Collect/rgpu steps"] = (mem::take(&mut rb.steps) as f64).into();
++            report["Collect/rgpu resets"] = (mem::take(&mut rb.resets) as f64).into();
++            report["Collect/rgpu lock wait"] = rlgym::rocketsim::GpuBatch::take_lock_wait_s().into();
++            if let Some(f) = rb.full.as_mut() {
++                report["Collect/k48 pack time"] = mem::take(&mut f.pack_s).into();
++                report["Collect/k48 upload time"] = mem::take(&mut f.gpu.up_s).into();
++                report["Collect/k48 gpu time"] = mem::take(&mut f.gpu.gpu_s).into();
++                report["Collect/k48 download time"] = mem::take(&mut f.gpu.down_s).into();
++                report["Collect/k48 steps"] = (mem::take(&mut f.calls) as f64).into();
++                if rlgymppo_utils::kwi48_dump::fullgpu_check() {
++                    let c: Vec<u64> = rgpu_backend::CHECK.iter().map(|a| a.load(std::sync::atomic::Ordering::Relaxed)).collect();
++                    for (k, v) in ["steps", "reward values", "reward bad", "terminal mismatches", "obs values", "obs bad"].iter().zip(&c) {
++                        report[format!("Check/k48 {k} (process total)")] = (*v as f64).into();
++                    }
++                    report["Check/k48 reward max abs diff"] = f64::from(f32::from_bits(c[6] as u32)).into();
++                    report["Check/k48 obs bad in pred cols (process total)"] = (c[7] as f64).into();
++                    report["Check/k48 obs max abs diff"] = f64::from(f32::from_bits(c[8] as u32)).into();
++                }
++            }
++        }
+ 
+         report
+     }
+@@ -1531,6 +1693,108 @@ where
+         self.outcomes.clear();
+         self.outcomes.resize_with(self.games.len(), || None);
+ 
++        if let Some(cb) = self.carl.as_mut() {
++            assert!(
++                self.ext_overrides.is_empty() && action_delay == 0 && !resume_external_half,
++                "KWI-43 CARL backend: no external opponents and no action delay"
++            );
++            let t0 = Instant::now();
++            self.carl_controls.clear();
++            for g in 0..self.games.len() {
++                let ps = self.player_offsets[g];
++                let n = self.np[g];
++                let c = self.games[g].carl_controls(&actions[ps..ps + n]);
++                cb.set_controls(g, self.games[g].last_game_state(), &c);
++                self.carl_controls.push(c);
++            }
++            cb.prep_s += t0.elapsed().as_secs_f64();
++            cb.step();
++        }
++        if let Some(rb) = self.rgpu.as_mut() {
++            assert!(
++                self.ext_overrides.is_empty() && action_delay == 0 && !resume_external_half,
++                "KWI-45 RocketGPU batch backend: no external opponents and no action delay"
++            );
++            let t0 = Instant::now();
++            for g in 0..self.games.len() {
++                let ps = self.player_offsets[g];
++                let n = self.np[g];
++                self.games[g].rgpu_pre_step(&actions[ps..ps + n]);
++                let (gi, e) = rb.loc[g];
++                rb.groups[gi].set_controls(e, self.games[g].rgpu_arena());
++            }
++            rb.prep_s += t0.elapsed().as_secs_f64();
++            rb.step();
++            if let Some(full) = rb.full.as_mut() {
++                // KWI-48 full-GPU: write back + shared info + pack per game (pool), then obs/rewards/terminals on the GPU
++                let t1 = Instant::now();
++                let pack = rgpu_backend::FULLGPU_HOOKS.get().unwrap().pack;
++                let pb = rlgym::rocketsim::Gpu48::pack_bytes();
++                let (loc, groups) = (&rb.loc, &rb.groups);
++                let host_pred = !full.pred.is_empty();
++                let mut preds: Vec<Option<&mut [f32]>> = if host_pred {
++                    full.pred.chunks_mut(30).map(Some).collect()
++                } else {
++                    (0..self.games.len()).map(|_| None).collect()
++                };
++                let jobs = self.games.iter_mut().zip(full.packs.chunks_mut(pb)).zip(preds.drain(..)).enumerate();
++                match pool {
++                    Some(pool) => pool.scope(|scope| {
++                        for (g, ((game, out), pred)) in jobs {
++                            let (gi, e) = loc[g];
++                            let b = &groups[gi];
++                            scope.spawn(move |_| game.fullgpu_prepare(b, e, pack, out, pred));
++                        }
++                    }),
++                    None => {
++                        for (g, ((game, out), pred)) in jobs {
++                            let (gi, e) = loc[g];
++                            game.fullgpu_prepare(&groups[gi], e, pack, out, pred);
++                        }
++                    }
++                }
++                drop(preds);
++                full.pack_s += t1.elapsed().as_secs_f64();
++                full.modes.fill(1);
++                let pred = host_pred.then_some(full.pred.as_slice());
++                full.gpu.step(&full.packs, &full.modes, None, pred, crate::cumulative_steps());
++                full.calls += 1;
++            }
++        }
++        let mut rgpu_jobs: Vec<Option<(&rlgym::rocketsim::GpuBatch, usize)>> = match self.rgpu.as_ref() {
++            Some(rb) if rb.full.is_none() => rb.loc.iter().map(|&(gi, e)| Some((&rb.groups[gi], e))).collect(),
++            _ => (0..self.games.len()).map(|_| None).collect(),
++        };
++        let mut fullgpu_jobs: Vec<Option<FullGpuJob<'_>>> = match self.rgpu.as_ref().and_then(|rb| rb.full.as_ref()) {
++            Some(f) => {
++                use rlgym::rocketsim::gpu48::{MAXC, OBS_W};
++                (0..self.games.len())
++                    .map(|g| {
++                        Some(FullGpuJob {
++                            obs: &f.gpu.obs[g * MAXC * OBS_W..(g + 1) * MAXC * OBS_W],
++                            rew: &f.gpu.rew[g * MAXC..(g + 1) * MAXC],
++                            term: f.gpu.term[2 * g] != 0,
++                            trunc: f.gpu.term[2 * g + 1] != 0,
++                        })
++                    })
++                    .collect()
++            }
++            None => (0..self.games.len()).map(|_| None).collect(),
++        };
++        // KWI-43: per-game CARL rows (plain slices, so the jobs stay Send).
++        let mut carl_jobs: Vec<Option<CarlJob<'_>>> = match self.carl.as_ref() {
++            Some(cb) => mem::take(&mut self.carl_controls)
++                .into_iter()
++                .enumerate()
++                .map(|(g, controls)| {
++                    let (row, extra, done, per_team) = cb.rows(g);
++                    Some(CarlJob { controls, row, extra, done, per_team, pad_map: &cb.pad_map })
++                })
++                .collect(),
++            None => (0..self.games.len()).map(|_| None).collect(),
++        };
++        let carl_resets = &mut self.carl_resets;
++
+         if let Some(pool) = pool {
+             let games = &mut self.games;
+             let np = &self.np;
+@@ -1557,11 +1821,15 @@ where
+                 let mut trajs = &mut player_trajs[..];
+                 let mut teams = &mut player_teams[..];
+ 
+-                for (game_idx, (((game, held), primed), outcome)) in games
++                for (game_idx, (((((((game, held), primed), outcome), carl_reset), carl_job), rgpu_job), fullgpu_job)) in games
+                     .iter_mut()
+                     .zip(held_actions.iter_mut())
+                     .zip(action_delay_primed.iter_mut())
+                     .zip(outcomes.iter_mut())
++                    .zip(carl_resets.iter_mut())
++                    .zip(carl_jobs.drain(..))
++                    .zip(rgpu_jobs.drain(..))
++                    .zip(fullgpu_jobs.drain(..))
+                     .enumerate()
+                 {
+                     let player_start = player_offsets[game_idx];
+@@ -1609,6 +1877,10 @@ where
+                                 action_delay_primed: primed,
+                                 player_teams: game_teams,
+                                 outcome,
++                                carl: carl_job,
++                                carl_reset,
++                                rgpu: rgpu_job,
++                                fullgpu: fullgpu_job,
+                             },
+                             &config,
+                         );
+@@ -1635,6 +1907,10 @@ where
+                         action_delay_primed: &mut self.action_delay_primed[game_idx],
+                         player_teams: &mut self.player_teams[player_start..player_start + n],
+                         outcome: &mut self.outcomes[game_idx],
++                        carl: carl_jobs[game_idx].take(),
++                        carl_reset: &mut carl_resets[game_idx],
++                        rgpu: rgpu_jobs[game_idx].take(),
++                        fullgpu: fullgpu_jobs[game_idx].take(),
+                     },
+                     &StepConfig {
+                         state_width: self.state_width,
+@@ -1657,6 +1933,39 @@ where
+                 );
+             }
+         }
++
++        // KWI-43 sanity: dump the next decision's obs (both backends) so
++        // CARL and RocketSim obs ranges can be compared offline.
++        if let Ok(dir) = std::env::var("RLGYMPPO_OBS_DUMP") {
++            static DUMPS: AtomicUsize = AtomicUsize::new(0);
++            let n = DUMPS.fetch_add(1, Ordering::Relaxed);
++            if n % 100 == 50 && n < 4000 {
++                let bytes: Vec<u8> = self.next_obs.iter().flat_map(|x| x.to_le_bytes()).collect();
++                let _ = std::fs::write(format!("{dir}/obs_{n:05}_w{}.f32", self.state_width), bytes);
++            }
++        }
++
++        // KWI-43: games that reset ran their setter on the RocketSim arena;
++        // push those start states into CARL before the next decision.
++        if let Some(rb) = self.rgpu.as_mut() {
++            if self.carl_resets.iter().any(|&r| r) {
++                if let Some(full) = rb.full.as_mut() {
++                    fullgpu_start(full, &mut self.games, &self.carl_resets, &self.player_offsets, &self.np, &mut self.next_obs, self.state_width);
++                }
++                let mut arenas: Vec<&mut rlgym::rocketsim::Arena> =
++                    self.games.iter_mut().map(|g| g.rgpu_arena_mut()).collect();
++                rb.push(&self.carl_resets, &mut arenas);
++                self.carl_resets.fill(false);
++            }
++        }
++        if let Some(cb) = self.carl.as_mut() {
++            if self.carl_resets.iter().any(|&r| r) {
++                let states: Vec<&rlgym::GameState> =
++                    self.games.iter().map(|g| g.last_game_state()).collect();
++                cb.push(&self.carl_resets, &states);
++                self.carl_resets.fill(false);
++            }
++        }
+     }
+ 
+     /// Consume the flush outputs in game order and claim the budget for
+diff --git a/rlgymppo/src/environment/carl_backend.rs b/rlgymppo/src/environment/carl_backend.rs
+new file mode 100644
+index 0000000..1c9aa26
+--- /dev/null
++++ b/rlgymppo/src/environment/carl_backend.rs
+@@ -0,0 +1,463 @@
++//! KWI-43 SPS bench: CARL (GPU) physics behind `BatchSim`, enabled with
++//! `RLGYMPPO_CARL=1`. Scratch only, never committed.
++//!
++//! Per decision: parse actions with the env's own `Action` (90 LUT) ->
++//! CARL continuous actions (steer == yaw in every LUT row, so nothing is
++//! lost) -> one CARL step per team size -> download transition state +
++//! car_extra + dones -> rebuild an rlgym `GameState` per game -> the
++//! trainer's own obs/rewards/terminals (`GameInstance::carl_finish`).
++//! Resets run the trainer's setter on the game's (never stepped) RocketSim
++//! arena and push that state into CARL (`reset_selected` + `set_car` +
++//! `set_ball`), so the TM13 setter mix is kept.
++//!
++//! Approximations (CARL does not export them):
++//! - wheel contacts = is_on_ground on all 4 wheels; wheels-on-ball = 0
++//! - no per-tick `SharedInfo::on_tick` (TickResetTracker sees no ticks)
++//! - events: only `CarHitBall` (from CARL's touch window = last 8 ticks,
++//!   contact point = ball pos, extra_hit_vel = 0); no bump/demo/pickup/land
++//! - boost pad cooldown: CARL exports active flags only; cooldown is
++//!   rebuilt (4 s / 10 s at the step a pad goes inactive, then -8 ticks)
++//! - is_supersonic from speed (2200 / 2100 hysteresis), time_since_boosted
++//!   counted per step, flip_rel_torque / auto-flip / bump cooldown kept
++//!   from the previous step
++//! - on a CARL goal step car_extra (air_time, jump/flip timers) is the
++//!   post-reset kickoff snapshot; pos/vel/rot/boost/flags come from the
++//!   pre-reset transition state
++//! - setters: pad cooldowns are not settable (all pads active after a reset)
++use std::time::Instant;
++
++use carl::{Env as CEnv, EnvConfig, Tensor};
++use rlgym::rocketsim::{ArenaEvent, CarControls, CarHitBallEvent, Mat3A, Team, Vec3A};
++use rlgym::GameState;
++
++const TICKS: u64 = 8;
++const DT_STEP: f32 = TICKS as f32 / 120.0;
++const CAR_W: usize = 22;
++const EXTRA_W: usize = 16;
++const INT_W: usize = 19;
++
++/// CARL `BOOST_PADS` xy order (include/Physics/BoostPads.cuh).
++const CARL_PADS: [(f32, f32); 34] = [
++    (-3584., 0.), (3584., 0.), (-3072., 4096.), (3072., 4096.), (-3072., -4096.), (3072., -4096.),
++    (0., -4240.), (-1792., -4184.), (1792., -4184.), (-940., -3308.), (940., -3308.), (0., -2816.),
++    (-3584., -2484.), (3584., -2484.), (-1788., -2300.), (1788., -2300.), (-2048., -1036.), (0., -1024.),
++    (2048., -1036.), (-1024., 0.), (1024., 0.), (-2048., 1036.), (0., 1024.), (2048., 1036.),
++    (-1788., 2300.), (1788., 2300.), (-3584., 2484.), (3584., 2484.), (0., 2816.), (-940., 3308.),
++    (940., 3308.), (-1792., 4184.), (1792., 4184.), (0., 4240.),
++];
++
++pub fn enabled() -> bool {
++    std::env::var("RLGYMPPO_CARL").is_ok_and(|v| v == "1")
++}
++
++pub struct CarlGroup {
++    pub env: CEnv,
++    pub per_team: usize,
++    /// Batch game index of each CARL sim.
++    pub games: Vec<usize>,
++    pub actions: Vec<f32>,
++    pub state: Vec<f32>,
++    pub extra: Vec<f32>,
++    pub dones: Vec<u8>,
++    pub state_dim: usize,
++}
++
++pub struct CarlBackend {
++    pub groups: Vec<CarlGroup>,
++    /// game -> (group, sim)
++    pub loc: Vec<(usize, usize)>,
++    /// RocketSim pad i -> CARL pad index
++    pub pad_map: Vec<usize>,
++    pub step_s: f64,
++    pub push_s: f64,
++    pub prep_s: f64,
++    pub steps: u64,
++}
++
++/// CARL car index of env car `i` (env order Blue, Orange, Blue, ...; CARL
++/// order all blue, then all orange).
++fn carl_car(gs: &GameState, i: usize, per_team: usize) -> usize {
++    let team = gs.cars[i].0.team;
++    let slot = gs.cars[..i].iter().filter(|(c, _)| c.team == team).count();
++    if team == Team::Blue { slot } else { per_team + slot }
++}
++
++fn v3(s: &[f32]) -> Vec3A {
++    Vec3A::new(s[0], s[1], s[2])
++}
++
++/// CARL `Quat::fromAxes` (xyzw) on the host.
++fn quat_xyzw(m: &Mat3A) -> [f32; 4] {
++    let (f, r, u) = (m.x_axis, m.y_axis, m.z_axis);
++    let trace = f.x + r.y + u.z;
++    let t = [f.x * 2. + (1. - trace), r.y * 2. + (1. - trace), u.z * 2. + (1. - trace)];
++    let sum = [r.z + u.y, u.x + f.z, f.y + r.x];
++    let diff = [r.z - u.y, u.x - f.z, f.y - r.x];
++    let sc = |q: [f32; 4], k: f32| q.map(|x| x * k);
++    if trace > 0. {
++        let tw = 1. + trace;
++        return sc([diff[0], diff[1], diff[2], tw], 0.5 / tw.sqrt());
++    }
++    let am = if t[0] >= t[1] && t[0] >= t[2] { 0 } else if t[1] >= t[2] { 1 } else { 2 };
++    match am {
++        0 => sc([t[0], sum[2], sum[1], diff[0]], 0.5 / t[0].sqrt()),
++        1 => sc([sum[2], t[1], sum[0], diff[1]], 0.5 / t[1].sqrt()),
++        _ => sc([sum[1], sum[0], t[2], diff[2]], 0.5 / t[2].sqrt()),
++    }
++}
++
++impl CarlBackend {
++    /// `states[g]` = game g's state after its first reset (setter output).
++    pub fn new(states: &[&GameState]) -> Self {
++        let mut by_size: Vec<(usize, Vec<usize>)> = Vec::new();
++        for (g, gs) in states.iter().enumerate() {
++            let pt = gs.cars.len() / 2;
++            match by_size.iter_mut().find(|(k, _)| *k == pt) {
++                Some((_, v)) => v.push(g),
++                None => by_size.push((pt, vec![g])),
++            }
++        }
++        by_size.sort_by_key(|(k, _)| *k);
++        let mut loc = vec![(0, 0); states.len()];
++        let mut groups = Vec::new();
++        for (gi, (pt, games)) in by_size.into_iter().enumerate() {
++            let seed = std::env::var("RLGYMPPO_CARL_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
++            let mut env = CEnv::new(EnvConfig {
++                n_sim: games.len() as i32,
++                n_blue: pt as i32,
++                n_orange: pt as i32,
++                seed: seed + gi as i32,
++                frameskip: TICKS as i32,
++                invert_orange: true,
++                normalize: false,
++                previous_controls: false,
++            })
++            .expect("carl env");
++            // Only goals end a CARL episode; the trainer's own terminals
++            // (GameEnded 300 s, NoTouch 30 s) reset through the setter.
++            env.set_max_ticks(i32::MAX / 4).unwrap();
++            env.set_no_touch_timeout_ticks(0).unwrap();
++            let n = games.len();
++            let nc = pt * 2;
++            let state_dim = env.state_dim();
++            for (s, &g) in games.iter().enumerate() {
++                loc[g] = (gi, s);
++            }
++            println!(" > KWI-43 CARL group: {pt}v{pt}, {n} sims, state_dim {state_dim}");
++            groups.push(CarlGroup {
++                env,
++                per_team: pt,
++                games,
++                actions: vec![0.0; n * nc * 7],
++                state: vec![0.0; n * state_dim],
++                extra: vec![0.0; n * nc * EXTRA_W],
++                dones: vec![0; n],
++                state_dim,
++            });
++        }
++        // Pad map by xy (self-check: every RocketSim pad matches a CARL pad).
++        let pads = &states[0].boost_pads;
++        let pad_map: Vec<usize> = pads
++            .iter()
++            .map(|(cfg, _)| {
++                let (j, d) = CARL_PADS
++                    .iter()
++                    .enumerate()
++                    .map(|(j, &(x, y))| (j, (cfg.pos.x - x).abs() + (cfg.pos.y - y).abs()))
++                    .min_by(|a, b| a.1.total_cmp(&b.1))
++                    .unwrap();
++                assert!(d < 2.0, "pad {:?} has no CARL match (best {j}, {d})", cfg.pos);
++                j
++            })
++            .collect();
++        let mut uniq = pad_map.clone();
++        uniq.sort();
++        uniq.dedup();
++        assert_eq!(uniq.len(), 34, "pad map not a permutation");
++        let mut me = Self { groups, loc, pad_map, step_s: 0.0, push_s: 0.0, prep_s: 0.0, steps: 0 };
++        if std::env::var("RLGYMPPO_CARL_TORCH_TEST").is_ok_and(|v| v == "1") {
++            me.torch_test();
++        }
++        // Push every game's setter state, then check the round trip.
++        let all: Vec<bool> = vec![true; states.len()];
++        me.push(&all, states);
++        me.self_check(states);
++        me
++    }
++
++    fn self_check(&mut self, states: &[&GameState]) {
++        let mut max_pos = 0f32;
++        let mut max_rot = 0f32;
++        let mut max_right = 0f32;
++        for grp in &mut self.groups {
++            let st: Vec<f32> = grp.env.download(Tensor::State).unwrap();
++            for (s, &g) in grp.games.iter().enumerate() {
++                let gs = states[g];
++                let row = &st[s * grp.state_dim..];
++                for i in 0..gs.cars.len() {
++                    let c = carl_car(gs, i, grp.per_team);
++                    let o = 9 + c * CAR_W;
++                    let car = &gs.cars[i].1;
++                    if car.is_demoed {
++                        continue;
++                    }
++                    max_pos = max_pos.max((v3(&row[o..]) - car.phys.pos).abs().max_element());
++                    max_rot = max_rot
++                        .max((v3(&row[o + 9..]) - car.phys.rot_mat.x_axis).abs().max_element())
++                        .max((v3(&row[o + 12..]) - car.phys.rot_mat.z_axis).abs().max_element());
++                    let m = car.phys.rot_mat;
++                    max_right = max_right.max((m.z_axis.cross(m.x_axis) - m.y_axis).abs().max_element());
++                }
++            }
++        }
++        println!(
++            " > KWI-43 CARL self-check after set_car: max |pos| err {max_pos:.4} uu, max |fwd/up| err {max_rot:.5}, max |up x fwd - right| {max_right:.6}"
++        );
++        assert!(max_right < 1e-3, "RocketSim right != up x fwd; quaternion mapping is wrong");
++        assert!(max_rot < 1e-2, "CARL rotation round trip failed");
++        assert!(max_pos < 1.0, "CARL position round trip failed");
++    }
++
++    /// Zero-copy torch hand-off of CARL's state buffer (tch::from_blob on
++    /// the device pointer) vs a host download: equality + timing.
++    #[cfg(feature = "torch")]
++    fn torch_test(&mut self) {
++        let grp = &mut self.groups[0];
++        let n = grp.games.len();
++        let nc = grp.per_team * 2;
++        let zero = vec![0.0f32; n * nc * 7];
++        let dim = grp.state_dim as i64;
++        let dev = tch::Device::Cuda(0);
++        let mut max_diff = 0f32;
++        let iters = 200;
++        let t0 = Instant::now();
++        let mut acc = 0f64;
++        for _ in 0..iters {
++            grp.env.step_continuous(&zero).unwrap();
++            let v = grp.env.view(Tensor::TransitionState).unwrap();
++            let t = unsafe {
++                tch::Tensor::from_blob(v.as_ptr() as *const u8, &[n as i64, dim], &[dim, 1], tch::Kind::Float, dev)
++            };
++            acc += t.sum(tch::Kind::Float).double_value(&[]);
++        }
++        let torch_s = t0.elapsed().as_secs_f64() / iters as f64;
++        let t1 = Instant::now();
++        let mut host = vec![0f32; n * grp.state_dim];
++        for _ in 0..iters {
++            grp.env.step_continuous(&zero).unwrap();
++            grp.env.download_into(Tensor::TransitionState, &mut host).unwrap();
++        }
++        let host_s = t1.elapsed().as_secs_f64() / iters as f64;
++        // equality on the current buffer
++        let v = grp.env.view(Tensor::TransitionState).unwrap();
++        let t = unsafe {
++            tch::Tensor::from_blob(v.as_ptr() as *const u8, &[n as i64, dim], &[dim, 1], tch::Kind::Float, dev)
++        };
++        let flat = t.to_device(tch::Device::Cpu).view([-1]);
++        let back: Vec<f32> = Vec::<f32>::try_from(&flat).unwrap();
++        for (a, b) in back.iter().zip(&host) {
++            max_diff = max_diff.max((a - b).abs());
++        }
++        println!(
++            " > KWI-43 torch hand-off: {n} sims {nc} cars, from_blob(cuda view) == host download: max diff {max_diff} (len {}), step+torch-sum {:.3} ms, step+D2H {:.3} ms (acc {acc:.1})",
++            back.len(),
++            torch_s * 1e3,
++            host_s * 1e3
++        );
++    }
++
++    #[cfg(not(feature = "torch"))]
++    fn torch_test(&mut self) {
++        println!(" > KWI-43 torch hand-off: built without the torch feature");
++    }
++
++    /// Write game `g`'s parsed controls (env car order) into its CARL slot.
++    pub fn set_controls(&mut self, g: usize, gs: &GameState, controls: &[(usize, CarControls)]) {
++        let (gi, s) = self.loc[g];
++        let grp = &mut self.groups[gi];
++        let nc = grp.per_team * 2;
++        for &(car_idx, c) in controls {
++            let i = gs.cars.iter().position(|(info, _)| info.idx == car_idx).unwrap_or(car_idx);
++            let cc = carl_car(gs, i, grp.per_team);
++            let a = &mut grp.actions[(s * nc + cc) * 7..(s * nc + cc + 1) * 7];
++            // [horizontal(steer=yaw), vertical(pitch), throttle, powerslide, boost, air_roll, jump]
++            a[0] = c.steer;
++            a[1] = c.pitch;
++            a[2] = c.throttle;
++            a[3] = f32::from(u8::from(c.handbrake));
++            a[4] = f32::from(u8::from(c.boost));
++            a[5] = c.roll;
++            a[6] = f32::from(u8::from(c.jump));
++        }
++    }
++
++    /// One CARL step for every group + host download.
++    pub fn step(&mut self) {
++        let t0 = Instant::now();
++        for grp in &mut self.groups {
++            grp.env.step_continuous(&grp.actions).unwrap();
++        }
++        for grp in &mut self.groups {
++            grp.env.download_into(Tensor::TransitionState, &mut grp.state).unwrap();
++            grp.env.download_into(Tensor::CarExtra, &mut grp.extra).unwrap();
++            grp.env.download_into(Tensor::Dones, &mut grp.dones).unwrap();
++        }
++        self.step_s += t0.elapsed().as_secs_f64();
++        self.steps += 1;
++    }
++
++    /// Host slices for game `g`: (state row, extra rows, done, per_team).
++    pub fn rows(&self, g: usize) -> (&[f32], &[f32], bool, usize) {
++        let (gi, s) = self.loc[g];
++        let grp = &self.groups[gi];
++        let nc = grp.per_team * 2;
++        (
++            &grp.state[s * grp.state_dim..(s + 1) * grp.state_dim],
++            &grp.extra[s * nc * EXTRA_W..(s + 1) * nc * EXTRA_W],
++            grp.dones[s] != 0,
++            grp.per_team,
++        )
++    }
++
++    /// Push the setter states of the games with `mask[g]` into CARL.
++    pub fn push(&mut self, mask: &[bool], states: &[&GameState]) {
++        let t0 = Instant::now();
++        for grp in &mut self.groups {
++            let sel: Vec<usize> = (0..grp.games.len()).filter(|&s| mask[grp.games[s]]).collect();
++            if sel.is_empty() {
++                continue;
++            }
++            let nc = grp.per_team * 2;
++            let k = sel.len();
++            let mut rmask = vec![false; grp.games.len()];
++            let (mut pos, mut rot, mut vel, mut ang) =
++                (vec![0f32; k * nc * 3], vec![0f32; k * nc * 4], vec![0f32; k * nc * 3], vec![0f32; k * nc * 3]);
++            let (mut demo, mut boost, mut int) = (vec![0i32; k * nc], vec![0f32; k * nc], vec![0f32; k * nc * INT_W]);
++            let (mut bpos, mut bvel, mut bang) = (vec![0f32; k * 3], vec![0f32; k * 3], vec![0f32; k * 3]);
++            let mut idx = Vec::with_capacity(k);
++            for (j, &s) in sel.iter().enumerate() {
++                rmask[s] = true;
++                idx.push(s as i64);
++                let gs = states[grp.games[s]];
++                let b = &gs.ball.phys;
++                bpos[j * 3..j * 3 + 3].copy_from_slice(&b.pos.to_array());
++                bvel[j * 3..j * 3 + 3].copy_from_slice(&b.vel.to_array());
++                bang[j * 3..j * 3 + 3].copy_from_slice(&b.ang_vel.to_array());
++                for i in 0..gs.cars.len() {
++                    let c = j * nc + carl_car(gs, i, grp.per_team);
++                    let car = &gs.cars[i].1;
++                    pos[c * 3..c * 3 + 3].copy_from_slice(&car.phys.pos.to_array());
++                    vel[c * 3..c * 3 + 3].copy_from_slice(&car.phys.vel.to_array());
++                    ang[c * 3..c * 3 + 3].copy_from_slice(&car.phys.ang_vel.to_array());
++                    rot[c * 4..c * 4 + 4].copy_from_slice(&quat_xyzw(&car.phys.rot_mat));
++                    demo[c] = i32::from(car.is_demoed);
++                    boost[c] = car.boost;
++                    let b = |x: bool| f32::from(u8::from(x));
++                    let t = car.flip_rel_torque;
++                    int[c * INT_W..(c + 1) * INT_W].copy_from_slice(&[
++                        b(car.is_on_ground()),
++                        car.air_time_since_jump,
++                        car.handbrake_val,
++                        b(car.has_jumped),
++                        b(car.is_jumping),
++                        b(car.controls.jump),
++                        car.jump_time(),
++                        b(car.has_double_jumped),
++                        b(car.has_flipped),
++                        b(car.is_flipping),
++                        car.flip_time,
++                        b(car.is_auto_flipping),
++                        car.auto_flip_timer,
++                        car.auto_flip_torque_scale,
++                        t.x,
++                        t.y,
++                        t.z,
++                        b(car.is_boosting),
++                        car.boosting_time,
++                    ]);
++                }
++            }
++            grp.env.reset_selected(&rmask).unwrap();
++            grp.env
++                .set_car(&pos, &rot, &vel, &ang, &demo, Some(&boost), Some(&int), Some(&idx))
++                .unwrap();
++            grp.env.set_ball(&bpos, &bvel, &bang, Some(&idx)).unwrap();
++        }
++        self.push_s += t0.elapsed().as_secs_f64();
++    }
++}
++
++/// Rebuild the rlgym `GameState` of one game from its CARL rows.
++/// `prev` = the state the actions were chosen on (car infos, slow fields).
++pub fn build_state(
++    prev: &GameState,
++    row: &[f32],
++    extra: &[f32],
++    per_team: usize,
++    controls: &[(usize, CarControls)],
++    pad_map: &[usize],
++) -> GameState {
++    let mut gs = prev.clone();
++    gs.tick_count = prev.tick_count + TICKS;
++    gs.events.clear();
++    gs.ball.phys.pos = v3(&row[0..]);
++    gs.ball.phys.vel = v3(&row[3..]);
++    gs.ball.phys.ang_vel = v3(&row[6..]);
++    // KWI-45: RocketGPU BallState has no tick_count_since_kickoff (CARL unused here)
++    let nc = gs.cars.len();
++    let ball_pos = gs.ball.phys.pos;
++    for i in 0..nc {
++        let c = carl_car(prev, i, per_team);
++        let o = 9 + c * CAR_W;
++        let e = &extra[c * EXTRA_W..(c + 1) * EXTRA_W];
++        let idx = gs.cars[i].0.idx;
++        let car = &mut gs.cars[i].1;
++        car.phys.pos = v3(&row[o..]);
++        car.phys.vel = v3(&row[o + 3..]);
++        car.phys.ang_vel = v3(&row[o + 6..]);
++        let fwd = v3(&row[o + 9..]);
++        let up = v3(&row[o + 12..]);
++        car.phys.rot_mat = Mat3A::from_cols(fwd, up.cross(fwd), up);
++        if let Some(&(_, ctl)) = controls.iter().find(|(k, _)| *k == idx) {
++            car.controls = ctl;
++            car.set_prev_controls(ctl);
++        }
++        car.boost = row[o + 15];
++        let on_ground = row[o + 16] > 0.5;
++        car.set_contact_flags(on_ground, [on_ground; 4]);
++        car.is_demoed = row[o + 17] > 0.5;
++        car.has_flipped = row[o + 18] > 0.5;
++        car.has_double_jumped = row[o + 19] > 0.5;
++        car.is_boosting = row[o + 20] > 0.5;
++        car.air_time = e[1];
++        car.air_time_since_jump = e[2];
++        car.handbrake_val = e[3];
++        car.has_jumped = e[4] > 0.5;
++        car.is_jumping = e[5] > 0.5;
++        car.jump_ticks = (e[6] * 120.0).round().max(0.0) as u32;
++        car.is_flipping = e[9] > 0.5;
++        car.flip_time = e[10];
++        car.boosting_time = e[13];
++        car.demo_respawn_timer = e[14];
++        car.time_since_boosted = if car.is_boosting { 0.0 } else { car.time_since_boosted + DT_STEP };
++        let speed = car.phys.vel.length();
++        car.is_supersonic = speed >= 2200.0 || (car.is_supersonic && speed >= 2100.0);
++        if row[o + 21] > 0.5 {
++            gs.events.push(ArenaEvent::CarHitBall(CarHitBallEvent {
++                car_idx: idx, // KWI-45: RocketGPU event has no contact point / extra hit vel
++            }));
++        }
++    }
++    let pb = 9 + nc * CAR_W;
++    for (i, (cfg, st)) in gs.boost_pads.iter_mut().enumerate() {
++        let active = row[pb + pad_map[i]] > 0.5;
++        st.cooldown = if active {
++            0.0
++        } else if st.cooldown <= 0.0 {
++            if cfg.is_big { 10.0 } else { 4.0 }
++        } else {
++            (st.cooldown - DT_STEP).max(1e-3)
++        };
++    }
++    gs
++}
+diff --git a/rlgymppo/src/environment/carl_stub.rs b/rlgymppo/src/environment/carl_stub.rs
+new file mode 100644
+index 0000000..9905061
+--- /dev/null
++++ b/rlgymppo/src/environment/carl_stub.rs
+@@ -0,0 +1,51 @@
++//! V2: stand-in for the KWI-43 CARL backend when the `carl` feature is off (the default). `enabled()` is false, so
++//! `BatchSim` never builds a `CarlBackend`; the methods exist only so the call sites compile.
++//! shortcut: stub instead of cfg-gating every call site in batch_sim.rs; build with `--features carl` (and a CARL
++//! checkout at the carl-rs path) to get the real backend back.
++use rlgym::GameState;
++use rlgym::rocketsim::CarControls;
++
++pub fn enabled() -> bool {
++    assert!(
++        !std::env::var("RLGYMPPO_CARL").is_ok_and(|v| v == "1"),
++        "RLGYMPPO_CARL=1 needs a build with the rlgymppo `carl` feature"
++    );
++    false
++}
++
++pub struct CarlBackend {
++    pub pad_map: Vec<usize>,
++    pub step_s: f64,
++    pub push_s: f64,
++    pub prep_s: f64,
++    pub steps: u64,
++}
++
++impl CarlBackend {
++    pub fn new(_states: &[&GameState]) -> Self {
++        unreachable!("CARL backend not built")
++    }
++    pub fn set_controls(&mut self, _g: usize, _gs: &GameState, _controls: &[(usize, CarControls)]) {
++        unreachable!()
++    }
++    pub fn step(&mut self) {
++        unreachable!()
++    }
++    pub fn rows(&self, _g: usize) -> (&[f32], &[f32], bool, usize) {
++        unreachable!()
++    }
++    pub fn push(&mut self, _mask: &[bool], _states: &[&GameState]) {
++        unreachable!()
++    }
++}
++
++pub fn build_state(
++    _prev: &GameState,
++    _row: &[f32],
++    _extra: &[f32],
++    _per_team: usize,
++    _controls: &[(usize, CarControls)],
++    _pad_map: &[usize],
++) -> GameState {
++    unreachable!()
++}
+diff --git a/rlgymppo/src/environment/mod.rs b/rlgymppo/src/environment/mod.rs
+index 57d39e6..95d49c4 100644
+--- a/rlgymppo/src/environment/mod.rs
++++ b/rlgymppo/src/environment/mod.rs
+@@ -1,5 +1,10 @@
++// V2: CARL is not built (no carl-rs dependency); the stub keeps batch_sim.rs unchanged. The real backend is
++// carl_backend.rs (swap the path back and re-add the dependency to use it).
++#[path = "carl_stub.rs"]
++pub mod carl_backend;
+ pub mod batch_sim;
+ pub(crate) mod pool_collector;
+ pub mod render;
+ pub mod sim;
+ pub mod thread_sim;
++pub mod rgpu_backend;
+diff --git a/rlgymppo/src/environment/rgpu_backend.rs b/rlgymppo/src/environment/rgpu_backend.rs
+new file mode 100644
+index 0000000..36fdbba
+--- /dev/null
++++ b/rlgymppo/src/environment/rgpu_backend.rs
+@@ -0,0 +1,152 @@
++//! KWI-45 SPS bench: RocketGPU batched physics behind `BatchSim`, enabled with `RLGYMPPO_RGPU=1` (binary built
++//! with the RocketGPU crate's `cuda` feature). Scratch only, never committed.
++//!
++//! Every game keeps its own RocketGPU compat `Arena` (setters, obs, rewards and terminals run on it exactly as in the
++//! CPU build). Games are grouped by car count; each group is one RocketGPU `BatchSim` (`GpuBatch`). Per decision:
++//! the env parses actions and sets the arena's controls (`Env::pre_step`) -> controls copied into the batch -> one
++//! `step(8)` per group -> each game's env written back into its arena (cars, ball, pads, env state, tick count and
++//! the 8 ticks' physics events) -> the trainer's own obs/rewards/terminals. A reset runs the setter on the arena,
++//! which is then staged into the batch with its full hidden state (DevBatch::SetEnv).
++//!
++//! Differences from the CPU path:
++//! - `SharedInfo::on_tick` runs once per decision (end state, all 8 ticks' events), not once per tick
++//! - no external opponents / action delay (asserted, like KWI-43 CARL)
++use std::sync::OnceLock;
++use std::time::Instant;
++
++use rlgym::rocketsim::{Arena, Gpu48, GpuBatch};
++use rlgymppo_utils::kwi48_dump::{fullgpu, sim_backend};
++
++pub const TICKS: u32 = 8;
++
++/// KWI-48 full-GPU hooks the trainer registers at startup: its state packer (`indococo_ppo_bot::kwi48::pack`) and
++/// whether the obs slot shuffle is on (`indococo_ppo_bot::obs::obs_shuffle`, read when the backend is built).
++pub struct FullGpuHooks {
++    pub pack: fn(&rlgym::GameState, &[bool]) -> Vec<u8>,
++    pub shuffle: fn() -> bool,
++}
++pub static FULLGPU_HOOKS: OnceLock<FullGpuHooks> = OnceLock::new();
++
++/// KWI48_CHECK=1 counters (process totals): steps, reward values, bad rewards, terminal/truncated mismatches,
++/// obs values compared (perm-independent columns [0,90) and [235,270)), bad obs values, max |reward diff| (f32 bits),
++/// bad obs values in the prediction columns [235,265), max |obs diff| (f32 bits).
++pub static CHECK: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
++
++/// RocketGPU batch backend on? `RLGYMPPO_SIM_BACKEND` wins; unset keeps the old `RLGYMPPO_RGPU=1` switch.
++/// rocketsim / rocketgpu_cpu step one `Arena` per game (whichever crate the binary links; rocketgpu_cpu asserts a
++/// CPU RocketGPU build), rocketgpu_cuda the KWI-45/47 batch, rocketgpu_cuda_fullgpu the batch plus KWI-48.
++pub fn enabled() -> bool {
++    let cuda = Gpu48::pack_bytes() > 0;
++    match sim_backend() {
++        "" => std::env::var("RLGYMPPO_RGPU").is_ok_and(|v| v == "1"),
++        "rocketsim" => false,
++        "rocketgpu_cpu" => {
++            assert!(!cuda, "RLGYMPPO_SIM_BACKEND=rocketgpu_cpu needs a CPU RocketGPU build (this binary is CUDA)");
++            false
++        }
++        b => {
++            assert!(cuda, "RLGYMPPO_SIM_BACKEND={b} needs a CUDA RocketGPU build (this binary is CPU)");
++            true
++        }
++    }
++}
++
++/// KWI-48 full-GPU state: packs and modes of every game (game order), the GPU kernels and their timers.
++pub struct FullGpu {
++    pub gpu: Gpu48,
++    pub packs: Vec<u8>,
++    /// `KWI48_PRED=cpu` (default): ball-prediction samples `[n][30]` from each env's CPU cache; empty with
++    /// `KWI48_PRED=gpu` (the exact GPU rolling cache, latency-bound: ~20-40 ms per decision with any rebuild).
++    pub pred: Vec<f32>,
++    pub modes: Vec<u8>,
++    pub pack_s: f64,
++    pub calls: u64,
++}
++
++pub struct RgpuBackend {
++    pub groups: Vec<GpuBatch>,
++    /// KWI-48 `rocketgpu_cuda_fullgpu`: obs / rewards / terminals on the GPU.
++    pub full: Option<FullGpu>,
++    /// game -> (group, env)
++    pub loc: Vec<(usize, usize)>,
++    pub prep_s: f64,
++    pub push_s: f64,
++    pub steps: u64,
++    pub resets: u64,
++}
++
++impl RgpuBackend {
++    pub fn new(arenas: &mut [&mut Arena]) -> Self {
++        let cap: usize = std::env::var("RLGYMPPO_RGPU_EVENT_CAP").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
++        let mut by_cars: Vec<(usize, Vec<usize>)> = Vec::new();
++        let one_group = std::env::var("KWI47_ONE_GROUP").is_ok_and(|v| v == "1");
++        for (g, a) in arenas.iter().enumerate() {
++            let n = if one_group { 0 } else { a.num_cars() };
++            match by_cars.iter_mut().find(|(c, _)| *c == n) {
++                Some((_, v)) => v.push(g),
++                None => by_cars.push((n, vec![g])),
++            }
++        }
++        let mut loc = vec![(0, 0); arenas.len()];
++        let mut groups = Vec::new();
++        for (gi, (_, games)) in by_cars.iter().enumerate() {
++            let mut b = GpuBatch::new(arenas[games[0]], games.len(), cap as u32);
++            for (e, &g) in games.iter().enumerate() {
++                b.set_env(e, arenas[g]);
++                loc[g] = (gi, e);
++            }
++            groups.push(b);
++        }
++        eprintln!(
++            "KWI-45 RocketGPU batch backend: {} games in {} groups {:?}",
++            arenas.len(),
++            groups.len(),
++            by_cars.iter().map(|(c, v)| (*c, v.len())).collect::<Vec<_>>()
++        );
++        let full = fullgpu().then(|| {
++            let hooks = FULLGPU_HOOKS.get().expect("rocketgpu_cuda_fullgpu: the trainer did not register FULLGPU_HOOKS");
++            let n = arenas.len();
++            let seed = std::env::var("KWI48_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(0x4B57_4948);
++            // perm_mode 1: the obs slot shuffle is drawn on the GPU at each episode start (same law as obs.rs, other RNG)
++            let perm_mode = u32::from((hooks.shuffle)());
++            let gpu_pred = match std::env::var("KWI48_PRED").as_deref() {
++                Ok("gpu") => true,
++                Ok("cpu") | Err(_) => false,
++                Ok(v) => panic!("KWI48_PRED={v:?}: cpu | gpu"),
++            };
++            let pred = if gpu_pred { Vec::new() } else { vec![0.0; n * 30] };
++            let gpu = Gpu48::new(n, perm_mode, if gpu_pred { 1 } else { 2 }, seed);
++            FullGpu { gpu, packs: vec![0; n * Gpu48::pack_bytes()], pred, modes: vec![0; n], pack_s: 0.0, calls: 0 }
++        });
++        if full.is_some() {
++            eprintln!("KWI-48 full-GPU obs/reward/terminal path on ({} games)", arenas.len());
++        }
++        Self { groups, full, loc, prep_s: 0.0, push_s: 0.0, steps: 0, resets: 0 }
++    }
++
++    pub fn step(&mut self) {
++        for g in &mut self.groups {
++            g.step(TICKS);
++        }
++        self.steps += 1;
++        if std::env::var("RLGYMPPO_RGPU_DEBUG").is_ok_and(|v| v == "1") && self.steps % 10 == 0 {
++            let g = &self.groups[0];
++            eprintln!(
++                "rgpu dbg {:?} steps {} flush {:.3} step {:.3} down {:.3} prep {:.3} push {:.3} resets {}",
++                std::thread::current().id(), self.steps, g.flush_s, g.step_s, g.down_s, self.prep_s, self.push_s, self.resets
++            );
++        }
++    }
++
++    pub fn push(&mut self, resets: &[bool], arenas: &mut [&mut Arena]) {
++        let t0 = Instant::now();
++        for (g, &r) in resets.iter().enumerate() {
++            if r {
++                let (gi, e) = self.loc[g];
++                self.groups[gi].set_env(e, arenas[g]);
++                self.resets += 1;
++            }
++        }
++        self.push_s += t0.elapsed().as_secs_f64();
++    }
++}
+diff --git a/rlgymppo/src/environment/sim.rs b/rlgymppo/src/environment/sim.rs
+index 5bdea10..e4ac622 100644
+--- a/rlgymppo/src/environment/sim.rs
++++ b/rlgymppo/src/environment/sim.rs
+@@ -140,6 +140,10 @@ where
+     metrics: Report,
+     step_counter: usize,
+     reward_sampling: RewardSamplingConfig,
++    /// KWI-43 bench: CPU seconds in physics (pre_step + step_physics) and in
++    /// post_step (obs, rewards, terminals) since the collector last took them.
++    pub phys_s: f64,
++    pub post_s: f64,
+ }
+ 
+ impl<SS, OBS, ACT, REW, TERM, TRUNC, SI> GameInstance<SS, OBS, ACT, REW, TERM, TRUNC, SI>
+@@ -171,24 +175,24 @@ where
+             metrics: Report::default(),
+             step_counter: 0,
+             reward_sampling,
++            phys_s: 0.0,
++            post_s: 0.0,
+         }
+     }
+ 
+-    pub fn set_vis_enabled(&mut self, enabled: bool) -> std::io::Result<()> {
+-        self.env.set_vis_enabled(enabled)
++    pub fn set_vis_enabled(&mut self, _enabled: bool) -> std::io::Result<()> {
++        // KWI-45: rlgym built without `vis` (RocketGPU crate)
++        Err(std::io::Error::other("vis disabled in KWI-45 build"))
+     }
+ 
+-    pub fn set_net_vis(&mut self, addr: Option<&str>) -> std::io::Result<()> {
+-        self.env.set_net_vis(addr)
++    pub fn set_net_vis(&mut self, _addr: Option<&str>) -> std::io::Result<()> {
++        Err(std::io::Error::other("vis disabled in KWI-45 build"))
+     }
+ 
+     /// Apply viewer requests and report the required renderer update.
+     pub(super) fn apply_vis_actions(&mut self) -> VisActionResult {
+-        let controls = self
+-            .env
+-            .latest_vis_controls()
+-            .map(|message| (message.car_index as usize, message.controls));
+-        let action_bits = self.env.take_vis_actions();
++        let controls = None::<(usize, CarControls)>; // KWI-45: no vis
++        let action_bits = 0u8; // KWI-45: no vis
+         apply_vis_requests(&mut self.env.arena, action_bits, controls)
+     }
+ 
+@@ -224,9 +228,162 @@ where
+     }
+ 
+     pub fn step(&mut self, actions: &[ACT::Input]) -> StepResult {
++        let t0 = std::time::Instant::now();
+         self.env.pre_step(&self.last_state, actions);
+         self.env.step_physics(ACT::get_tick_skip());
+-        self.finish_step()
++        let t1 = std::time::Instant::now();
++        let r = self.finish_step();
++        self.phys_s += (t1 - t0).as_secs_f64();
++        self.post_s += t1.elapsed().as_secs_f64();
++        r
++    }
++
++    /// KWI-43 CARL backend: parse this game's actions into RocketSim
++    /// controls (env car order) without touching the arena.
++    pub fn carl_controls(&mut self, actions: &[ACT::Input]) -> Vec<(usize, CarControls)> {
++        self.env
++            .action
++            .parse_actions(actions, &self.last_state, &mut self.env.shared_info)
++            .to_vec()
++    }
++
++    /// KWI-43 CARL backend: `Env::post_step` on a state built from CARL
++    /// instead of the arena. `force_terminal` = CARL scored and already
++    /// reset this sim (its goal line can differ from `is_ball_scored`).
++    pub fn carl_finish(&mut self, state: GameState, force_terminal: bool) -> StepResult {
++        let t1 = std::time::Instant::now();
++        let env = &mut self.env;
++        env.shared_info.update(&state);
++        let obs = env.observations.build_obs(&state, &mut env.shared_info);
++        let action_masks = env.action.get_action_masks(&state, &mut env.shared_info);
++        let rewards = env.reward.get_rewards(&state, &mut env.shared_info);
++        let is_terminal = env.terminal.is_terminal(&state, &mut env.shared_info) || force_terminal;
++        let truncated = env.truncate.should_truncate(&state, &mut env.shared_info);
++        if rlgymppo_utils::kwi48_dump::on() {
++            rlgymppo_utils::kwi48_dump::rec(5, 0, &[u8::from(is_terminal), u8::from(truncated)]);
++            rlgymppo_utils::kwi48_dump::flush();
++        }
++        let r = self.finish_with(rlgym::StepResult {
++            obs,
++            action_masks,
++            rewards,
++            is_terminal,
++            truncated,
++            state,
++        });
++        self.post_s += t1.elapsed().as_secs_f64();
++        r
++    }
++
++    /// KWI-45 RocketGPU batch backend: the env's own pre-step (parse actions, set the arena's controls).
++    pub fn rgpu_pre_step(&mut self, actions: &[ACT::Input]) {
++        let t0 = std::time::Instant::now();
++        self.env.pre_step(&self.last_state, actions);
++        self.phys_s += t0.elapsed().as_secs_f64();
++    }
++
++    pub fn rgpu_arena(&self) -> &rlgym::rocketsim::Arena {
++        &self.env.arena
++    }
++
++    pub fn rgpu_arena_mut(&mut self) -> &mut rlgym::rocketsim::Arena {
++        &mut self.env.arena
++    }
++
++    /// KWI-45: write the batch env back into the arena, then the normal post-step on its state. `on_tick` runs once
++    /// (end state, all of the interval's events).
++    pub fn rgpu_finish(&mut self, batch: &rlgym::rocketsim::GpuBatch, env_idx: usize) -> StepResult {
++        let t0 = std::time::Instant::now();
++        let _overflow = batch.write_back(env_idx, &mut self.env.arena, ACT::get_tick_skip() as u32);
++        let events = self.env.arena.get_last_step_events().to_vec();
++        self.env.shared_info.on_tick(&self.env.arena, &events);
++        let mut state = self.env.current_state();
++        state.events = events;
++        self.phys_s += t0.elapsed().as_secs_f64();
++        self.carl_finish(state, false)
++    }
++
++    /// KWI-48 full-GPU, step part 1: write back + shared info exactly as [`Self::rgpu_finish`], then the state pack
++    /// for the GPU kernels. The state waits in `last_state` for [`Self::fullgpu_finish`].
++    pub fn fullgpu_prepare(
++        &mut self,
++        batch: &rlgym::rocketsim::GpuBatch,
++        env_idx: usize,
++        pack: fn(&GameState, &[bool]) -> Vec<u8>,
++        out: &mut [u8],
++        pred_out: Option<&mut [f32]>,
++    ) {
++        let t0 = std::time::Instant::now();
++        let _overflow = batch.write_back(env_idx, &mut self.env.arena, ACT::get_tick_skip() as u32);
++        let events = self.env.arena.get_last_step_events().to_vec();
++        self.env.shared_info.on_tick(&self.env.arena, &events);
++        let mut state = self.env.current_state();
++        state.events = events;
++        self.env.shared_info.update(&state);
++        out.copy_from_slice(&pack(&state, self.env.shared_info.kwi48_tick_resets()));
++        if let Some(p) = pred_out {
++            p.copy_from_slice(&self.env.shared_info.kwi48_pred(&state));
++        }
++        self.last_state = state;
++        self.phys_s += t0.elapsed().as_secs_f64();
++    }
++
++    /// KWI-48 full-GPU, step part 2: the GPU's obs rows (`width` each), rewards and terminal flags replace the
++    /// env's obs builder, reward, terminal and truncate (shortcut: per-term `Reward/` metrics are not reported on
++    /// this backend; upgrade by downloading the debug-term buffer every reward_sample_interval steps).
++    pub fn fullgpu_finish(&mut self, obs: &[f32], width: usize, rewards: &[f32], is_terminal: bool, truncated: bool) -> StepResult {
++        let t1 = std::time::Instant::now();
++        let state = self.last_state.clone();
++        let n = state.cars.len();
++        let action_masks = self.env.action.get_action_masks(&state, &mut self.env.shared_info);
++        if rlgymppo_utils::kwi48_dump::fullgpu_check() {
++            use std::sync::atomic::Ordering::Relaxed;
++            let c = &super::rgpu_backend::CHECK;
++            let env = &mut self.env;
++            let cpu_obs = env.observations.build_obs(&state, &mut env.shared_info);
++            let cpu_rew = env.reward.get_rewards(&state, &mut env.shared_info);
++            let cpu_term = env.terminal.is_terminal(&state, &mut env.shared_info);
++            let cpu_trunc = env.truncate.should_truncate(&state, &mut env.shared_info);
++            c[0].fetch_add(1, Relaxed);
++            c[1].fetch_add(n as u64, Relaxed);
++            for (a, b) in cpu_rew.iter().zip(rewards) {
++                let d = (a - b).abs();
++                if d > 1e-5 + 1e-5 * a.abs() || !b.is_finite() {
++                    c[2].fetch_add(1, Relaxed);
++                }
++                c[6].fetch_max(u64::from(d.to_bits()), Relaxed);
++            }
++            c[3].fetch_add(u64::from(cpu_term != is_terminal) + u64::from(cpu_trunc != truncated), Relaxed);
++            for (i, row) in cpu_obs.iter().enumerate() {
++                let g = &obs[i * width..(i + 1) * width];
++                for j in (0..90).chain(235..width.min(row.len())) {
++                    c[4].fetch_add(1, Relaxed);
++                    if row[j].to_bits() != g[j].to_bits() {
++                        c[5].fetch_add(1, Relaxed);
++                        c[7].fetch_add(u64::from((235..265).contains(&j)), Relaxed);
++                        c[8].fetch_max(u64::from((row[j] - g[j]).abs().to_bits()), Relaxed);
++                    }
++                }
++            }
++        }
++        let r = self.finish_with(rlgym::StepResult {
++            obs: (0..n).map(|i| obs[i * width..(i + 1) * width].to_vec()).collect(),
++            action_masks,
++            rewards: rewards[..n].to_vec(),
++            is_terminal,
++            truncated,
++            state,
++        });
++        self.post_s += t1.elapsed().as_secs_f64();
++        r
++    }
++
++    /// KWI-48 full-GPU episode start: pack of the state the setter just made (no tick resets yet).
++    pub fn fullgpu_pack_last(&mut self, pack: fn(&GameState, &[bool]) -> Vec<u8>, out: &mut [u8], pred_out: Option<&mut [f32]>) {
++        out.copy_from_slice(&pack(&self.last_state, &[]));
++        if let Some(p) = pred_out {
++            p.copy_from_slice(&self.env.shared_info.kwi48_pred(&self.last_state));
++        }
+     }
+ 
+     /// Apply policy controls before the renderer advances a policy interval.
+@@ -236,10 +393,7 @@ where
+ 
+     /// Advance one physics tick and apply fresh viewer controls.
+     pub fn step_vis_tick(&mut self) {
+-        let controls = self
+-            .env
+-            .latest_vis_controls()
+-            .map(|message| (message.car_index as usize, message.controls));
++        let controls = None::<(usize, CarControls)>; // KWI-45: no vis
+         apply_vis_controls(&mut self.env.arena, controls);
+         self.env.step_physics(1);
+     }
+@@ -403,6 +557,10 @@ where
+ 
+     fn finish_step(&mut self) -> StepResult {
+         let result = self.env.post_step();
++        self.finish_with(result)
++    }
++
++    fn finish_with(&mut self, result: rlgym::StepResult) -> StepResult {
+         self.last_state = result.state.clone();
+ 
+         // Build the old (teacher) observations for the same states the env's
+diff --git a/rlgymppo/src/lib.rs b/rlgymppo/src/lib.rs
+index 451d1c2..dbdcd8b 100644
+--- a/rlgymppo/src/lib.rs
++++ b/rlgymppo/src/lib.rs
+@@ -44,6 +44,7 @@ use parking_lot::{Condvar, Mutex};
+ use rand::rngs::SmallRng;
+ use rand::{Rng, SeedableRng, rng};
+ pub use rlgym::{self, rocketsim};
++pub use environment::rgpu_backend::{FULLGPU_HOOKS, FullGpuHooks};
+ use rlgym::{Action, Env, Obs, Reward, SharedInfoProvider, StateSetter, Terminal, Truncate};
+ pub use rlgymppo_model::{ComputePrecision, TrainPrecision};
+ use rlgymppo_model::{
+@@ -634,6 +635,16 @@ pub trait CriticExtraProvider {
+         let _ = car;
+         Vec::new()
+     }
++    /// KWI-48 full-GPU pack: the step's per-tick flip-reset verdicts (empty = none known).
++    fn kwi48_tick_resets(&self) -> &[bool] {
++        &[]
++    }
++    /// KWI-48 full-GPU with host prediction (`KWI48_PRED=cpu`): this env's TM3 ball-prediction samples for `state`
++    /// (5 x pos, vel), from a rolling cache the provider keeps (cleared at reset).
++    fn kwi48_pred(&mut self, state: &rlgym::GameState) -> [f32; 30] {
++        let _ = state;
++        [0.0; 30]
++    }
+ }
+ 
+ static CRITIC_EXTRA_WIDTH: AtomicUsize = AtomicUsize::new(0);
+@@ -1255,6 +1266,10 @@ where
+     }
+ 
+     fn save_checkpoint(&self) {
++        // KWI-48 bench knob (scratch): SPS benches skip the 182 MB end-of-run save to keep the disk bounded
++        if std::env::var("KWI48_BENCH_NO_SAVE").is_ok_and(|v| v == "1") {
++            return;
++        }
+         let folder = save_checkpoint_files(
+             self.model.valid(),
+             &self.ppo,

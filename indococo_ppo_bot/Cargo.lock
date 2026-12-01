@@ -259,15 +259,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "atomic-polyfill"
-version = "1.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8cf2bce30dfe09ef0bfaef228b9d414faaf7e563035494d7fe092dba54b300f4"
-dependencies = [
- "critical-section",
-]
-
-[[package]]
 name = "atomic_float"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -641,7 +632,7 @@ dependencies = [
  "num-traits",
  "parking_lot",
  "portable-atomic",
- "spin 0.12.3",
+ "spin",
 ]
 
 [[package]]
@@ -660,7 +651,7 @@ dependencies = [
  "rand 0.10.3",
  "rand_distr",
  "serde",
- "spin 0.12.3",
+ "spin",
 ]
 
 [[package]]
@@ -703,7 +694,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
- "spin 0.12.3",
+ "spin",
 ]
 
 [[package]]
@@ -754,7 +745,7 @@ dependencies = [
  "derive-new",
  "hashbrown 0.16.1",
  "serde",
- "spin 0.12.3",
+ "spin",
 ]
 
 [[package]]
@@ -859,7 +850,7 @@ dependencies = [
  "hashbrown 0.16.1",
  "log",
  "serde",
- "spin 0.12.3",
+ "spin",
  "tracing",
 ]
 
@@ -999,7 +990,7 @@ dependencies = [
  "hashbrown 0.16.1",
  "portable-atomic",
  "serde",
- "spin 0.12.3",
+ "spin",
 ]
 
 [[package]]
@@ -1039,7 +1030,7 @@ dependencies = [
  "rand_distr",
  "serde",
  "smallvec",
- "spin 0.12.3",
+ "spin",
  "thiserror 2.0.21",
  "uuid",
 ]
@@ -1351,12 +1342,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "cobs"
-version = "0.3.0"
+name = "cmake"
+version = "0.1.58"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
+checksum = "c0f78a02292a74a88ac736019ab962ece0bc380e3f977bf72e376c5d78ff0678"
 dependencies = [
- "thiserror 2.0.21",
+ "cc",
 ]
 
 [[package]]
@@ -1690,7 +1681,7 @@ dependencies = [
  "portable-atomic",
  "portable-atomic-util",
  "serde",
- "spin 0.12.3",
+ "spin",
  "tynm",
  "xxhash-rust",
 ]
@@ -1767,7 +1758,7 @@ dependencies = [
  "libc",
  "log",
  "pliron",
- "spin 0.12.3",
+ "spin",
  "sysinfo",
  "winapi",
 ]
@@ -1823,7 +1814,7 @@ dependencies = [
  "serde",
  "serde_bytes",
  "serde_json",
- "spin 0.12.3",
+ "spin",
  "toml",
  "turso",
  "wasm-bindgen",
@@ -1892,7 +1883,7 @@ dependencies = [
  "rustc_apfloat",
  "serde",
  "smallvec",
- "spin 0.12.3",
+ "spin",
  "thiserror 2.0.21",
  "variadics_please",
 ]
@@ -2108,7 +2099,7 @@ dependencies = [
  "num-traits",
  "paste",
  "serde",
- "spin 0.12.3",
+ "spin",
  "variadics_please",
 ]
 
@@ -2666,18 +2657,6 @@ checksum = "0c4c685bbef7fe13c3c6dd4da26841ed3980ef33e841cddfa15ce8a8fb3f1884"
 dependencies = [
  "embedded-hal 1.0.0",
 ]
-
-[[package]]
-name = "embedded-io"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef1a6892d9eef45c8fa6b9e0086428a2cca8491aca8f787c534a3d6d0bcb3ced"
-
-[[package]]
-name = "embedded-io"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
 name = "enum-as-inner"
@@ -3387,15 +3366,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hash32"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b0c35f58762feb77d74ebe43bdbc3210f09be9fe6742234d573bacc26ed92b67"
-dependencies = [
- "byteorder",
-]
-
-[[package]]
 name = "hashbrown"
 version = "0.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3439,20 +3409,6 @@ dependencies = [
  "foldhash 0.2.0",
  "serde",
  "serde_core",
-]
-
-[[package]]
-name = "heapless"
-version = "0.7.17"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cdc6457c0eb62c71aac4bc17216026d8410337c4126773b9c5daba343f17964f"
-dependencies = [
- "atomic-polyfill",
- "hash32",
- "rustc_version",
- "serde",
- "spin 0.9.9",
- "stable_deref_trait",
 ]
 
 [[package]]
@@ -3813,6 +3769,7 @@ dependencies = [
  "rlgymppo-model",
  "rlgymppo-rlbot",
  "rlgymppo-utils",
+ "rocketsim_cpu",
  "rustc-hash 2.1.3",
  "serde",
  "serde_json",
@@ -5270,7 +5227,7 @@ dependencies = [
  "rustc_apfloat",
  "slotmap",
  "smallvec",
- "spin 0.12.3",
+ "spin",
  "thiserror 2.0.21",
  "utf8-chars",
 ]
@@ -5373,19 +5330,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "10ab3eb7f3becc3a1cbc4f2c6f20267996cfc1a6467a873763411b136a122715"
 dependencies = [
  "portable-atomic",
-]
-
-[[package]]
-name = "postcard"
-version = "1.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6764c3b5dd454e283a30e6dfe78e9b31096d9e32036b5d1eaac7a6119ccb9a24"
-dependencies = [
- "cobs",
- "embedded-io 0.4.0",
- "embedded-io 0.6.1",
- "heapless",
- "serde",
 ]
 
 [[package]]
@@ -6048,13 +5992,11 @@ version = "0.2.0"
 source = "git+https://github.com/VirxEC/rlgym_rs.git#1b7d8941e5a4085e5be2bee60c697ce586c17197"
 dependencies = [
  "rocketsim",
- "rocketsim_vis",
 ]
 
 [[package]]
 name = "rlgymppo"
 version = "0.1.0"
-source = "git+https://github.com/SentientPlatypus/indococo-ppo?rev=6e5866a1de51111d82dea27f92165b5e15a076b8#6e5866a1de51111d82dea27f92165b5e15a076b8"
 dependencies = [
  "arrayvec",
  "burn",
@@ -6077,7 +6019,6 @@ dependencies = [
 [[package]]
 name = "rlgymppo-model"
 version = "0.1.0"
-source = "git+https://github.com/SentientPlatypus/indococo-ppo?rev=6e5866a1de51111d82dea27f92165b5e15a076b8#6e5866a1de51111d82dea27f92165b5e15a076b8"
 dependencies = [
  "burn",
  "thiserror 2.0.21",
@@ -6086,7 +6027,6 @@ dependencies = [
 [[package]]
 name = "rlgymppo-nexto"
 version = "0.1.0"
-source = "git+https://github.com/SentientPlatypus/indococo-ppo?rev=6e5866a1de51111d82dea27f92165b5e15a076b8#6e5866a1de51111d82dea27f92165b5e15a076b8"
 dependencies = [
  "burn",
  "burn-store",
@@ -6097,7 +6037,6 @@ dependencies = [
 [[package]]
 name = "rlgymppo-rlbot"
 version = "0.1.0"
-source = "git+https://github.com/SentientPlatypus/indococo-ppo?rev=6e5866a1de51111d82dea27f92165b5e15a076b8#6e5866a1de51111d82dea27f92165b5e15a076b8"
 dependencies = [
  "burn",
  "rand 0.10.3",
@@ -6111,7 +6050,6 @@ dependencies = [
 [[package]]
 name = "rlgymppo-utils"
 version = "0.1.0"
-source = "git+https://github.com/SentientPlatypus/indococo-ppo?rev=6e5866a1de51111d82dea27f92165b5e15a076b8#6e5866a1de51111d82dea27f92165b5e15a076b8"
 dependencies = [
  "arrayvec",
  "rand 0.10.3",
@@ -6152,6 +6090,14 @@ dependencies = [
 name = "rocketsim"
 version = "0.3.3"
 dependencies = [
+ "cmake",
+ "glam",
+]
+
+[[package]]
+name = "rocketsim_cpu"
+version = "0.3.3"
+dependencies = [
  "arrayvec",
  "byteorder",
  "fastrand",
@@ -6159,19 +6105,6 @@ dependencies = [
  "glam",
  "log",
  "rustc-hash 2.1.3",
- "serde",
-]
-
-[[package]]
-name = "rocketsim_vis"
-version = "0.3.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f046ddfe6098f8337a04027170c941bb8b15c9de4b16fe45398ef4bfa1f02800"
-dependencies = [
- "glam",
- "postcard",
- "rocketsim",
- "serde",
 ]
 
 [[package]]
@@ -6656,15 +6589,6 @@ name = "softaes"
 version = "0.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c4fdfe13e1c42e45f497416afb8dc4e783bf0e25b7be9077c1c77c5fb14cb998"
-
-[[package]]
-name = "spin"
-version = "0.9.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
-dependencies = [
- "lock_api",
-]
 
 [[package]]
 name = "spin"

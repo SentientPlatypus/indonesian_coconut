@@ -73,4 +73,8 @@ pub trait StepReward: Send {
     fn reset(&mut self, initial: &StateView);
     /// Unweighted reward for each car, in `state.cars` order.
     fn get_rewards(&mut self, state: &StateView) -> Vec<f64>;
+    /// V2 logging: the schedule multiplier this wrapper applies now (`TermRamp`), 1.0 for everything else.
+    fn ramp_scale(&self) -> f64 {
+        1.0
+    }
 }

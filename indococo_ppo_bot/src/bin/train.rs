@@ -55,6 +55,9 @@ use serde::{Deserialize, Serialize};
 
 #[path = "../bc_cli.rs"]
 mod bc_cli;
+#[cfg(feature = "ripple")]
+#[path = "../v2_dagger.rs"]
+mod v2_dagger;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -668,6 +671,8 @@ fn train_cfg(mut cfg: TrainConfig) {
     install_pfsp(&cfg, &fixed, &external);
     // TM1: rewards read the learner step (team-spirit schedule).
     indococo_bot::team::set_step_source(rlgymppo::cumulative_steps);
+    // KWI-48: hooks for RLGYMPPO_SIM_BACKEND=rocketgpu_cuda_fullgpu (unused on every other backend)
+    let _ = rlgymppo::FULLGPU_HOOKS.set(rlgymppo::FullGpuHooks { pack: indococo_bot::kwi48::pack, shuffle: indococo_bot::obs::obs_shuffle });
     if let Some(t) = &cfg.team {
         indococo_bot::obs::set_obs_shuffle(t.obs_shuffle && indococo_bot::obs::obs_team());
         if !t.mode_mix.is_empty() {
@@ -2093,6 +2098,8 @@ fn main() {
         "train" => train(Path::new(arg(1))),
         "curr" => bc_cli::curr(&args[1..]),
         "normal-obs" => bc_cli::normal_obs(&args[1..]),
+        #[cfg(feature = "ripple")]
+        "v2-dagger" => v2_dagger::dagger(&args[1..]),
         "import" => import(Path::new(arg(1)), Path::new(arg(2))),
         "widen" => widen(Path::new(arg(1)), Path::new(arg(2))),
         "widen-team" => widen_team(Path::new(arg(1)), Path::new(arg(2))),

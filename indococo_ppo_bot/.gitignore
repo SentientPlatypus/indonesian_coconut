@@ -3,3 +3,4 @@
 /runs
 *.jsonl
 !tests/fixtures/*.jsonl
+/third_party

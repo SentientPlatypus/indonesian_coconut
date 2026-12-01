@@ -1,0 +1,13 @@
+# V2 phase 1: states for the TM13 team-play KL anchor (`normal-obs`, INDOCOCO_TEAM_SIZE=2 / 3). Kickoffs give
+# normal play; team_play / random add mid-game spreads (the TM13 mix without its replay banks or drills).
+[[state_setters]]
+kind = "kickoff"
+weight = 0.6
+[[state_setters]]
+kind = "team_play"
+weight = 0.25
+[[state_setters]]
+kind = "random"
+weight = 0.15
+ball_speed = true
+cars_on_ground = true

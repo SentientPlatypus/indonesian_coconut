@@ -387,8 +387,12 @@ impl StepReward for TermRamp {
         self.inner.reset(initial);
     }
 
+    fn ramp_scale(&self) -> f64 {
+        if self.points.is_empty() { 1.0 } else { crate::team::piecewise(&self.points, crate::team::global_step() as f64) }
+    }
+
     fn get_rewards(&mut self, state: &StateView) -> Vec<f64> {
-        let k = if self.points.is_empty() { 1.0 } else { crate::team::piecewise(&self.points, crate::team::global_step() as f64) };
+        let k = self.ramp_scale();
         let mut r = self.inner.get_rewards(state);
         if (k - 1.0).abs() > 1e-12 {
             for x in &mut r {

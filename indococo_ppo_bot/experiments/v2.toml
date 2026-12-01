@@ -1,0 +1,150 @@
+# V2 Phase 2 PPO reward: the short set (Gene t409u, locked for V2 2026-12-01).
+# Standalone (no extends): every value is TM13's merged config (tm13.toml chain) except
+#   - only 11 terms are weighted, so the other ~40 TM13 terms are not built (CPU obs/reward time is the RocketGPU
+#     CUDA bottleneck; KWI-47 section 4)
+#   - touch 6.0 -> 7.0: RocketGPU emits touch-start events only, ~13% fewer touches than RocketSim (KWI-45/47 touch
+#     ratio), so 6 / 0.87 keeps TM13's touch signal per minute
+#   - team spirit ramps 0.3 -> 1.0 over 1B steps from the run start (OpenAI Five schedule); goal and possession stay
+#     fully team-shared (spirit_full) as in TM13
+#   - the 7 shaping terms (first-man approach, boost_keep, demo, last-man / concede, kickoff_outcome) fade 1.0 -> 0
+#     over 1B steps, so the run reaches the always-on set (goal, vel_ball_to_goal, touch, possession) before GCO
+# Deferred: chain_dash (TM14b payout) needs the ts8 dash macro, wheel obs and Opti setters; obs270 is locked, so it
+# stays off (weight 0, not built). spirit_origin is filled by experiments/v2_launch.sh.
+
+[weights]
+goal = 1200.0
+vel_ball_to_goal = 12.0
+touch = 7.0
+possession = 68.0
+speed_to_ball = 1.0
+face_ball = 1.0
+boost_keep = 5.0
+demo = 50.0
+last_man_goalside = 0.3
+concede_role = 120.0
+kickoff_outcome = 120.0
+
+[zero_sum]
+face_ball = 0.0
+speed_to_ball = 0.0
+vel_ball_to_goal = 1.0
+touch = 1.0
+
+[demo]
+aerial_attack_extra = 1.9
+aerial_attack_min_boost = 20.0
+aerial_hard_target = 900.0
+aerial_hard_power = 2.0
+aerial_ball_min_z = 300.0
+aerial_ball_max_dist = 1800.0
+aerial_away_weight = 0.5
+aerial_carry_min_dist = 300.0
+aerial_front_margin = 80.0
+aerial_require_boost = true
+aerial_nose_goal_min = 0.4
+aerial_nose_hit_min = 0.1
+ground_attack_extra = 1.5
+ground_ball_max_dist = 2200.0
+ground_carry_min_dist = 180.0
+wheel_scale = 0.0
+victim_gate = true
+
+[kickoff_outcome]
+horizon_steps = 22
+y_scale = 1500.0
+min_team = 2
+last_scale_2v2 = 0.5
+last_scale_3v3 = 0.0
+second_scale_3v3 = 0.0
+
+[team]
+spirit_origin = 0.0
+individual = ["speed_to_ball", "face_ball", "boost_keep", "last_man_goalside", "concede_role", "kickoff_outcome"]
+closest_gate = []
+last_back_gate = []
+no_double_commit_gate = []
+spirit_full = ["goal", "possession"]
+no_second_commit_gate = ["touch", "possession"]
+double_commit_second_only = true
+role_first_gate = ["speed_to_ball", "face_ball"]
+role_not_first_gate = []
+kickoff_exempt = []
+kickoff_grace_s = 1.0
+role_metrics = ["speed_to_ball", "face_ball", "last_man_goalside", "concede_role", "kickoff_outcome"]
+kickoff_pad_radius = 1500.0
+kickoff_pad_grace_s = 3.0
+kickoff_one_corner = true
+kickoff_scale_grace_s = 3.0
+kickoff_charge_3v3 = []
+spirit = [[0.0, 0.3], [1_000_000_000.0, 1.0]]
+
+[team.double_tap]
+assist_share = 0.5
+backboard_helper = 0.05
+
+[team.double_commit_term]
+radius = 1000.0
+min_approach = 200.0
+
+[team.spacing]
+near = 600.0
+clear = 1800.0
+exempt_closest = true
+last_min = 1500.0
+last_max = 4500.0
+support_min = 2000.0
+support_max = 3500.0
+ramp = [[0.0, 1.0]]
+spacing_ramp = [[0.0, 1.0]]
+double_commit_ramp = [[0.0, 1.0]]
+role_ramp = [[0.0, 1.0]]
+last_ramp = [[0.0, 1.0]]
+support_ramp = [[0.0, 1.0]]
+last_max_attack_third = 3500.0
+support_band_2 = [1800.0, 4000.0]
+support_band_3 = [1500.0, 3500.0]
+support_falloff = 700.0
+far_start = 4500.0
+far_span = 1500.0
+kickoff_positioning = true
+
+[team.commit_order]
+hold = 8
+
+[team.roles]
+margin = 300.0
+hold = 8
+obs_tiebreak = true
+touch_mode = "hysteresis"
+
+[team.pass]
+receiver_min_sep = 1200.0
+
+[team.concede_role]
+lag_steps = 15
+first = 0.7
+second = 1.0
+last = 1.3
+
+[team.kickoff_scale]
+boost_keep = 0.25
+
+[team.cover]
+min_dist = 800.0
+max_dist = 4500.0
+net_gap = 600.0
+falloff = 600.0
+width = 700.0
+width_slope = 0.3
+covered_q = 0.3
+miss_penalty = 0.5
+at_kickoff = true
+
+[team.term_ramp]
+speed_to_ball = [[0.0, 1.0], [1_000_000_000.0, 0.0]]
+face_ball = [[0.0, 1.0], [1_000_000_000.0, 0.0]]
+boost_keep = [[0.0, 1.0], [1_000_000_000.0, 0.0]]
+demo = [[0.0, 1.0], [1_000_000_000.0, 0.0]]
+last_man_goalside = [[0.0, 1.0], [1_000_000_000.0, 0.0]]
+concede_role = [[0.0, 1.0], [1_000_000_000.0, 0.0]]
+kickoff_outcome = [[0.0, 1.0], [1_000_000_000.0, 0.0]]

@@ -48,7 +48,7 @@ fn parse_pol(s: &str) -> Pol {
     }
 }
 
-fn logits(actor: &Net, obs: &[&Vec<f32>], dev: &Device) -> Vec<Vec<f32>> {
+pub(super) fn logits(actor: &Net, obs: &[&Vec<f32>], dev: &Device) -> Vec<Vec<f32>> {
     let flat: Vec<f32> = obs.iter().flat_map(|o| o.iter().copied()).collect();
     let x = Tensor::<2>::from_data(TensorData::new(flat, [obs.len(), obs_size()]), dev);
     actor
@@ -61,7 +61,7 @@ fn logits(actor: &Net, obs: &[&Vec<f32>], dev: &Device) -> Vec<Vec<f32>> {
         .collect()
 }
 
-fn pick(row: &[f32], greedy: bool, rng: &mut SmallRng) -> usize {
+pub(super) fn pick(row: &[f32], greedy: bool, rng: &mut SmallRng) -> usize {
     if greedy {
         return (0..N_ACTIONS)
             .max_by(|&i, &j| row[i].total_cmp(&row[j]))
