@@ -596,6 +596,33 @@ mod tests {
 
 
     #[test]
+    fn chain_dash_cars_fall_toward_the_ball_with_their_flip() {
+        let mut si = Si(SmallRng::seed_from_u64(17));
+        let (mut cars, mut empty) = (0usize, 0usize);
+        for per_team in 1..=3 {
+            let mut a = arena(per_team);
+            for _ in 0..200 {
+                ChainDash::default().apply(&mut a, &mut si);
+                check(&a);
+                let ball = a.get_ball_state().phys.pos;
+                for i in 0..a.num_cars() {
+                    let c = a.get_car_state(i);
+                    let to_ball = (ball - c.phys.pos).truncate().normalize_or_zero();
+                    let speed = c.phys.vel.length();
+                    assert!((50.0..=350.0).contains(&c.phys.pos.z), "{:?}", c.phys.pos);
+                    assert!((600.0..=2000.0).contains(&speed), "{speed}");
+                    assert!(c.phys.vel.truncate().normalize_or_zero().dot(to_ball) > 0.9, "not toward the ball");
+                    assert!(!c.has_jumped && !c.has_flipped && !c.is_on_ground());
+                    cars += 1;
+                    empty += usize::from(c.boost == 0.0);
+                }
+            }
+        }
+        let frac = empty as f32 / cars as f32;
+        assert!((0.6..0.8).contains(&frac), "zero-boost share {frac}");
+    }
+
+    #[test]
     fn defend_carry_in_bounds_apart() {
         let mut si = Si(SmallRng::seed_from_u64(11));
         let roof = DefendCarry::default().roof;
@@ -749,5 +776,55 @@ mod tests {
             }
         }
         assert!(ok * 10 >= n * 9, "on roof after 4 ticks: {ok}/{n}");
+    }
+}
+
+/// V2 chain-dash practice (Opti `Chaindash` state, `mybots_statesets.py:531`): every car 50-350 uu up, upright,
+/// moving 600-2000 uu/s toward the ball (+-25 deg), flip kept (not jumped), 70% of cars with 0 boost; the ball
+/// rolling on the floor somewhere in the field. Falling cars can dodge just before landing (a wavedash) and keep
+/// going. Positions use [`free_spot`]; the kickoff reset clears every other car field first.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ChainDash {
+    pub height: [f32; 2],
+    pub speed: [f32; 2],
+    pub zero_boost: f32,
+    pub boost: [f32; 2],
+    pub ball_dist: [f32; 2],
+}
+
+impl Default for ChainDash {
+    fn default() -> Self {
+        Self { height: [50.0, 350.0], speed: [600.0, 2000.0], zero_boost: 0.7, boost: [10.0, 100.0], ball_dist: [800.0, 4000.0] }
+    }
+}
+
+impl<SI: SharedInfoRng> StateSetter<SI> for ChainDash {
+    fn apply(&mut self, arena: &mut Arena, shared_info: &mut SI) {
+        arena.reset_to_random_kickoff(None);
+        let rng = shared_info.rng();
+        let ball = Vec3A::new(rng.random_range(-3000.0..3000.0), rng.random_range(-4000.0..4000.0), 93.0);
+        let roll = Vec3A::new(rng.random_range(-400.0..400.0), rng.random_range(-400.0..400.0), 0.0);
+        arena.set_ball_state(ball_at(ball, roll));
+        let mut placed = Vec::new();
+        for idx in 0..arena.num_cars() {
+            let (lo, hi) = (self.ball_dist[0], self.ball_dist[1]);
+            let mut pos = free_spot(rng, &placed, ball, lo, |u| {
+                let a = u() * std::f32::consts::TAU;
+                let d = lo + (hi - lo) * u();
+                Vec3A::new(ball.x + d * a.cos(), ball.y + d * a.sin(), CAR_REST_HEIGHT)
+            });
+            pos.z = range(rng, self.height);
+            let to_ball = Vec3A::new(ball.x - pos.x, ball.y - pos.y, 0.0).normalize_or_zero();
+            let turn = rng.random_range(-25.0f32..25.0).to_radians();
+            let dir = Vec3A::new(to_ball.x * turn.cos() - to_ball.y * turn.sin(), to_ball.x * turn.sin() + to_ball.y * turn.cos(), 0.0);
+            let boost = if rng.random_range(0.0f32..1.0) < self.zero_boost { 0.0 } else { range(rng, self.boost) };
+            let mut car = grounded(pos, dir, boost);
+            car.phys.pos = pos;
+            car.phys.vel = dir * range(rng, self.speed);
+            car.set_contact_flags(false, [false; 4]);
+            arena.set_car_state(idx, car.core());
+            placed.push(pos);
+        }
     }
 }

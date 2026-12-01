@@ -163,6 +163,20 @@ phase 2 (experiments/v2_launch.sh, tmux `v2`; START_CK default TM13)
   metrics.jsonl: Reward/*, RewardWeight/* (weight x ramp), RewardRawAbs/*, RewardShare/*, PPO/kl_anchor, explained var
 ```
 
+**Chain dashing (V2b, staged; EXPERIMENTS.md "V2b").** Four pieces, each off unless turned on:
+
+| piece | where | switch |
+|---|---|---|
+| ts8 dash macro: when a car presses jump + a dodge direction (pitch <= 0) while airborne below 150 uu with its flip left but held jump on the previous tick, jump is released for tick 1 and pressed for ticks 2-8, so jump -> dodge is 2 steps, not 3. Action table / obs unchanged | fork `rlgymppo/src/environment/dash_macro.rs`, used by `sim.rs` (CPU arenas), `batch_sim.rs` (RocketGPU batch: 1 + 7 tick steps only when a game needs it) and `env::step_env` (h2h) | train toml `dash_macro = true` (sets `RLGYMPPO_DASH_MACRO=1`) |
+| wheel-contact obs: the per-car on_ground column reads wheels / 4 (0 / 0.25 / 0.5) on partial contact instead of 0; 1.0 from 3 wheels, so obs270 width and TM13 compatibility hold | `obs::obs_wheels` | `obs_wheels = true` (`INDOCOCO_OBS_WHEELS=1`) |
+| `chain_dash` setter: every car 50-350 uu up, 600-2000 uu/s toward the ball, flip kept, 70% 0 boost (Opti `Chaindash`) | `team_setters::ChainDash` | `[[state_setters]] kind = "chain_dash"` |
+| `chain_dash` reward (TM14b: wavedash landing x speed gain, chain bonus) | `rewards/chain_dash.rs` | `[weights] chain_dash` (`experiments/v2b.toml`) |
+
+`experiments/train_v2b.toml` + `v2b.toml` turn all four on; `v2_launch.sh` takes `CFG TRAIN_TMPL REWARD_TMPL B_RUN BE_RUN`
+and exports the macro / wheel flags to its h2h evals; `experiments/v2_cutover.sh` switches a running V2 to them at a chunk
+boundary. Not covered: the RLBot pack (`src/bin/rlbot.rs`), the Nexto / Necto / Galactus / Ripple eval harnesses and the
+KWI-48 full-GPU obs kernel do not apply the macro / wheel obs.
+
 ## Train
 
 ```sh

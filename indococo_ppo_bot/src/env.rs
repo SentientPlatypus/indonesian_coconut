@@ -339,6 +339,25 @@ pub type BotEnv = Env<
 /// An Octane arena (1v1, or [`crate::obs::team_size`] per team) with the configured rewards and reset mix
 /// (see [`crate::setters`]; [`crate::setters::default_mix`] is the old fixed one).
 #[must_use]
+/// `BotEnv::step` with the V2 dash macro (`RLGYMPPO_DASH_MACRO=1`: a 1-tick jump release before a low dodge, see
+/// `rlgymppo::environment::dash_macro`), so evals step exactly like the trainer. Macro off = `env.step`.
+pub fn step_env(env: &mut BotEnv, state: &GameState, actions: &[usize]) -> rlgymppo_utils::rlgym::StepResult {
+    use rlgymppo::dash_macro;
+    if !dash_macro::enabled() {
+        return env.step(state, actions);
+    }
+    env.pre_step(state, actions);
+    let released = dash_macro::release(&mut env.arena);
+    if released.is_empty() {
+        env.step_physics(crate::consts::TICK_SKIP);
+    } else {
+        env.step_physics(1);
+        dash_macro::restore(&mut env.arena, &released);
+        env.step_physics(crate::consts::TICK_SKIP - 1);
+    }
+    env.post_step()
+}
+
 pub fn create_env(rewards: &RewardConfig, setters: &[WeightedSetter]) -> BotEnv {
     create_env_sized(rewards, setters, crate::obs::team_size())
 }
@@ -419,6 +438,78 @@ mod tests {
 
     use crate::rewards::RewardConfig;
     use crate::setters::default_mix;
+
+    mod dash_rules {
+        use rlgymppo::dash_macro::wants_release;
+        use rlgymppo_utils::rlgym::rocketsim::{CarControls, CarState};
+
+        fn airborne() -> CarState {
+            let mut s = CarState::default();
+            s.phys.pos.z = 60.0;
+            s.has_jumped = true;
+            s.air_time_since_jump = 0.07;
+            s.set_contact_flags(false, [false; 4]);
+            s
+        }
+        fn dodge() -> CarControls {
+            CarControls { jump: true, pitch: -1.0, ..CarControls::DEFAULT }
+        }
+        fn held() -> CarControls {
+            CarControls { jump: true, ..CarControls::DEFAULT }
+        }
+
+        #[test]
+        fn dash_macro_trigger_rules() {
+            let st = airborne();
+            assert!(wants_release(&held(), &dodge(), &st), "jump held, then forward dodge low: release");
+            assert!(!wants_release(&CarControls::DEFAULT, &dodge(), &st), "jump not held: the press edge exists already");
+            assert!(!wants_release(&held(), &CarControls { pitch: 1.0, ..dodge() }, &st), "nose-up (aerial) never");
+            assert!(!wants_release(&held(), &held(), &st), "no direction = double jump / hold, not a dodge");
+            assert!(wants_release(&held(), &CarControls { pitch: 0.0, yaw: 1.0, ..dodge() }, &st), "side dash");
+            let mut high = st;
+            high.phys.pos.z = 400.0;
+            assert!(!wants_release(&held(), &dodge(), &high), "above MAX_Z");
+            let mut used = st;
+            used.has_flipped = true;
+            assert!(!wants_release(&held(), &dodge(), &used), "flip used");
+            let mut late = st;
+            late.air_time_since_jump = 1.3;
+            assert!(!wants_release(&held(), &dodge(), &late), "flip window over");
+        }
+
+    }
+
+    /// V2 dash macro on a real arena: jump held for one 8-tick step, then "jump + forward" for the next. Without the
+    /// macro the hold continues and the car never dodges; with it (1 released tick, 7 pressed) it front-flips.
+    #[test]
+    fn dash_macro_turns_held_jump_into_a_dodge() {
+        use rlgymppo::dash_macro;
+        use rlgymppo_utils::rlgym::rocketsim::CarControls;
+        init(concat!(env!("CARGO_MANIFEST_DIR"), "/../collision_meshes"), true).expect("collision meshes");
+        let run = |with_macro: bool| {
+            let mut env = create_env_sized(&RewardConfig::default(), &default_mix(), 1);
+            let a = &mut env.arena;
+            a.reset_to_random_kickoff(Some(0));
+            for _ in 0..60 {
+                a.step_tick();
+            }
+            let jump = CarControls { jump: true, ..CarControls::DEFAULT };
+            a.set_car_controls(0, jump);
+            for _ in 0..8 {
+                a.step_tick();
+            }
+            a.set_car_controls(0, CarControls { pitch: -1.0, throttle: 1.0, ..jump });
+            let released = if with_macro { dash_macro::release(a) } else { Vec::new() };
+            assert_eq!(released.len(), usize::from(with_macro), "trigger");
+            a.step_tick();
+            dash_macro::restore(a, &released);
+            for _ in 0..7 {
+                a.step_tick();
+            }
+            a.get_car_state(0).has_flipped
+        };
+        assert_eq!((run(false), run(true)), (false, true));
+    }
 
     /// `create_env_sized` adds cars Blue, Orange, Blue, Orange, … so
     /// `team_setters::attack_sign(idx)` (sign from `idx % 2`) matches the

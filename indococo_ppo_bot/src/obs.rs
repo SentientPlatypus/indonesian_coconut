@@ -96,7 +96,7 @@ fn car_obs(o: &mut Vec<f32>, c: &CarState, invert: bool) {
     push_scaled(o, inv(c.phys.ang_vel, invert), ANG_VEL_COEF);
     o.push(c.boost * BOOST_COEF);
     o.push(c.demo_respawn_timer);
-    o.push(f32::from(f.on_ground));
+    o.push(on_ground_value(c, f.on_ground));
     o.push(f32::from(f.is_boosting));
     o.push(f32::from(f.is_supersonic));
 }
@@ -805,6 +805,30 @@ impl Default for V2DefaultObs {
 pub const OBS_SIZE: usize = 92;
 
 /// Cars per team for this process: `INDOCOCO_TEAM_SIZE` (1, 2 or 3; default 1).
+/// V2 wheel-contact obs (`INDOCOCO_OBS_WHEELS=1`, default off). obs270 has no free column, so the per-car
+/// `on_ground` column carries it: 1.0 with 3+ wheels in contact (unchanged), otherwise wheels / 4 (0, 0.25, 0.5)
+/// instead of 0. Only partial contact (landings, wall transitions, tilted touch-downs) changes, so TM13-init
+/// checkpoints see the same input on every grounded or airborne step.
+/// shortcut: a count, not per-wheel bits or suspension; the KWI-48 full-GPU obs kernel does not implement it.
+#[must_use]
+pub fn obs_wheels() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("INDOCOCO_OBS_WHEELS").is_ok_and(|v| v == "1"))
+}
+
+fn on_ground_value(c: &CarState, on_ground: bool) -> f32 {
+    if on_ground || !obs_wheels() {
+        return f32::from(on_ground);
+    }
+    wheel_fraction(c.wheels_with_contact().iter().filter(|w| w.is_some()).count())
+}
+
+/// Partial-contact value of the wheel obs: `wheels / 4` below 3 wheels, 1.0 from 3.
+#[must_use]
+pub fn wheel_fraction(wheels: usize) -> f32 {
+    if wheels >= 3 { 1.0 } else { wheels as f32 / 4.0 }
+}
+
 /// Read once, so a training or eval process is either 1v1 or team mode.
 #[must_use]
 pub fn team_size() -> usize {
@@ -901,5 +925,14 @@ impl<SI> Obs<SI> for V2DefaultObs {
         (0..state.cars.len())
             .map(|i| build_full(state, i, &order))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod wheel_obs_tests {
+    #[test]
+    fn wheel_fraction_keeps_full_contact_at_one() {
+        let v: Vec<f32> = (0..=4).map(super::wheel_fraction).collect();
+        assert_eq!(v, [0.0, 0.25, 0.5, 1.0, 1.0]);
     }
 }

@@ -1438,6 +1438,23 @@ mod extends_tests {
         assert!(!tm14.build().terms.iter().any(|t| t.name == "chain_dash"));
     }
 
+    /// V2b: v2.toml plus TM14b's chain_dash (40, individual, no ramp) and the separately flagged
+    /// vel_ball_to_goal 12 -> 6; everything else equals v2.toml.
+    #[test]
+    fn v2b_is_v2_plus_chain_dash() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("experiments");
+        let c = RewardConfig::from_file(&dir.join("v2b.toml")).unwrap();
+        let v2 = RewardConfig::from_file(&dir.join("v2.toml")).unwrap();
+        assert_eq!((c.weights.chain_dash, v2.weights.chain_dash), (40.0, 0.0));
+        assert_eq!((c.weights.vel_ball_to_goal, v2.weights.vel_ball_to_goal), (6.0, 12.0));
+        assert_eq!(c.chain_dash, super::ChainDashParams::default());
+        assert_eq!(c.team.individual[..v2.team.individual.len()], v2.team.individual[..]);
+        assert_eq!(c.team.individual.last().map(String::as_str), Some("chain_dash"));
+        assert_eq!(c.team.term_ramp, v2.team.term_ramp);
+        assert_eq!((c.weights.goal, c.weights.touch, c.weights.possession), (v2.weights.goal, v2.weights.touch, v2.weights.possession));
+        assert!(c.build().terms.iter().any(|t| t.name == "chain_dash"));
+    }
+
     /// TM13: GCO-lite anneal of 27 non-goal terms 1.0 -> 0.3 over 1.5B steps,
     /// keep-full list held, 3v3 kickoff hygiene (charge double_commit; outcome
     /// pays only the taker).

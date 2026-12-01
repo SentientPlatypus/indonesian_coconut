@@ -75,6 +75,7 @@ Body sections below are in chronological-note order, not run order. This table i
 | TM13 | done; **current team_best** | from TM10, BT=TM10 → last 62957.3M; official finals / promoted 62386.1M | yes (user-approved 2026-11-28 12:28 PM ET); `tm13_62386M.bpk` (promoted), also `tm13_62957M.bpk` (last ckpt, not promoted) | [TM13 results](#tm13-results-team-best--tm13-official-finals-623861m-2026-11-28) |
 | TM14 | training (as of 2026-11-28 12:28 PM ET) | from TM13 `1795863914` (62386.1M), **BT_PIN=TM10** (unchanged by the TM13 promotion; h2h stays vs TM10) | n/a | [TM14 cross-exam](#tm14--cross-exam-note-gco-goal--concede-only-after-a-500m-anneal-staged-2026-11-27) |
 | V2 | training (launched 2026-12-01 3:06 AM ET) | from TM13 `1795863914` (62386.1M) on RocketGPU CUDA; phase-1 BC/DAgger from Ripple lost the gate, not used | n/a | [V2](#v2-rocketgpu-sim-bcdagger-from-ripple-short-reward-set--launched-2026-12-01) |
+| V2b | staged (not cut over) | V2 + chain dashing (ts8 dash macro, wheel obs, chain_dash setter + reward) + vel_ball_to_goal 12 -> 6 at a chunk boundary | n/a | [V2b](#v2b-chain-dashing--vel_ball_to_goal-staged-2026-12-01) |
 | Eval fidelity (E1–E3) | report-only tooling + findings (2026-11-23) | — | n/a (no promotion rule changed) | [Eval fidelity](#eval-fidelity-galactus-headline-metric-diag-fix-rust-vs-c-engine-2026-11-23) |
 
 Three arms, all warm-started from the full 430.8M checkpoint (actor, critic
@@ -5244,3 +5245,54 @@ explained variance 0.81–0.87, `PPO/kl_anchor` 2–4e-4 at coef 0.093. Reward s
 face_ball 0.22, boost_keep 0.07, speed_to_ball 0.07, touch 0.03, possession 0.02, last_man_goalside 0.01, demo 0.006,
 goal 0.002; kickoff_outcome / concede_role ~0 per step (sparse). Smoke run (3 PPO iterations, same code) is in
 `ippo_runs/v2_smoke`.
+
+## V2b (chain dashing + vel_ball_to_goal, staged 2026-12-01)
+
+Gene (2026-12-01 8:43 AM ET): "Add chaindashing thats important also why is vel ball to goal 57%".
+
+**Why vel_ball_to_goal reads 57%.** `RewardShare/<t>` is the per-step mean of |w_t| / sum |w| over car-steps, so a dense
+term wins it almost every step and a sparse one (goal: non-zero on ~0.2% of steps) reads ~0 even when it carries the most
+signal. The weight is TM13's (12, zero-sum 1.0); nothing was double-counted by accident. Mass share (RewardAbs_t / sum
+RewardAbs) is the fairer view:
+
+| term | weight | RawAbs / step | RewardAbs | non-zero steps | per-step share | mass share |
+|---|---|---|---|---|---|---|
+| vel_ball_to_goal | 12 | 0.175 | 2.10 | ~90% | 0.94 | 40% |
+| goal | 1200 | 0.002 | 2.41 | ~0.2% | 0.002 | 46% |
+| possession | 68 | | 0.35 | | 0.03 | 7% |
+| touch | 7 | | 0.26 | | 0.04 | 5% |
+
+(V2 at ~1.02B steps, after the 7 shaping terms faded to 0.) At the run start the mass split was goal 41%, vel_ball_to_goal
+32%, face_ball 9%, possession 5.7%, touch 3.8%, speed_to_ball 2.7%, boost_keep 2.5%, concede_role 1.3%. TM13 (latest row):
+goal 29%, vel_ball_to_goal 22%, goal_dist 14%, goal_prob 7%, energy 6%, spirit shift 4%, possession 3.7%, touch 2.7%.
+face_ball / speed_to_ball were on by design (V2's "first-man approach", role_first_gate, fading 1 -> 0 over 1B steps) and are
+now 0; face_ball was a judgment call. Once the shaping faded, vel_ball_to_goal is the only dense term left: zero-sum, mean ~0,
+high variance, correlated with goals. The 2v2 dip in chunks 8-9 lines up with the fade reaching 0.
+**Proposal (flagged separately in `v2b.toml`): vel_ball_to_goal 12 -> 6** (~25% mass, near TM13's 22%).
+
+**Chain dashing.** README "Chain dashing (V2b)" has the parts. The macro is needed because at tick skip 8 "jump" then
+"jump + forward" is one long hold (RocketSim dodges on a press edge only), so a wavedash took 3 steps (jump, release,
+dodge). The macro releases jump for tick 1 when the car already held it, so jump -> dodge takes 2 steps; it never fires for
+nose-up / backward inputs (aerial take-offs), above 150 uu, on the ground or without a flip. Obs270 stays: the wheel count
+reuses the on_ground column (changes only partial-contact steps). The reward is TM14b's chain_dash (40, individual, no ramp).
+Setter: `chain_dash` 0.08 of the mix (from random 2 x 0.02, team_play 0.04).
+
+Costs / limits: on a decision where any game triggers the macro, every RocketGPU group runs two batch steps (1 + 7 ticks);
+with `KWI47_NOEVENTS` events are state diffs per batch step, so a touch / bump that starts and ends inside tick 1 is
+missed. RLBot deploy (`src/bin/rlbot.rs`) and the Nexto / Necto / Galactus / Ripple harnesses do not apply the macro, so
+a V2b policy would dash differently there until that is ported.
+
+Cut-over (staged, not run): `experiments/v2_cutover.sh LAUNCHER_PID TRAINER_PID` waits for the current chunk's trainer to
+exit and its h2h line, stops the V2 launcher and the next chunk's trainer before any save, smoke-tests the V2b CUDA
+binary for 2 iterations on a scratch copy of the checkpoint, then resumes the same run dir in tmux `v2b` with
+`CFG=exp_V2/cfg_v2b TRAIN_TMPL=train_v2b.toml REWARD_TMPL=v2b.toml B_RUN=exp_V2/indococo-train-v2b`.
+
+Tests (EC2, `/home/ubuntu/v2b` source copy, RocketGPU CPU build): 14 lib tests pass, among them
+`env::tests::dash_macro_turns_held_jump_into_a_dodge` (real arena: jump held 8 ticks, then jump + forward: no dodge
+without the macro, a front flip with it), `dash_rules::dash_macro_trigger_rules`, `chain_dash_cars_fall_toward_the_ball_with_their_flip`,
+`wheel_fraction_keeps_full_contact_at_one`, `v2b_is_v2_plus_chain_dash`, and the bin test `v2b_train_template_parses`.
+CPU smoke (`backend = "torch_cpu"`, RocketSim CPU arenas, 16 games, 3 x 20k steps from TM13, chain_dash setter weight 1.0):
+both macro on and off run clean (`dash_macro=true obs_wheels=true` logged); wavedashes 6.1-7.1 / car-min on vs 5.5-6.9 off,
+chain_dash RewardAbs ~0.02 at weight 40, chains ~0.04 / min. TM13 never learned to use the macro, so 3 iterations show no
+change; that the macro dodges is shown by the arena test. The RocketGPU CUDA batch path (1 + 7 ticks) is first run by
+`v2_cutover.sh`'s GPU smoke, because the GPU was busy with V2.

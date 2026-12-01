@@ -1189,7 +1189,7 @@ mod tests {
     }
 
     fn ko_state(cars: &[(Team, f32, f32)]) -> GameState {
-        use rlgymppo::rlgym::rocketsim::{BallState, CarInfo, CarState, GameMode, Vec3A};
+        use rlgymppo::rlgym::rocketsim::{BallState, CarBodyConfig, CarInfo, CarState, GameMode, Vec3A};
         GameState {
             game_mode: GameMode::Soccar,
             tick_count: 0,
@@ -1198,7 +1198,7 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(idx, &(team, x, y))| {
-                    let info = CarInfo { idx, team, ..CarInfo::default() };
+                    let info = CarInfo { idx, team, config: CarBodyConfig::OCTANE }; // V2: RocketGPU CarInfo has no Default
                     let mut c = CarState::default();
                     c.phys.pos = Vec3A::new(x, y, 17.0);
                     (info, c)

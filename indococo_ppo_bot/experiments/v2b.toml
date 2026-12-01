@@ -1,0 +1,23 @@
+# V2b reward = v2.toml + chain dashing (Gene t434u, 2026-12-01: "Add chaindashing thats important"), EXPERIMENTS.md
+# "V2b". Takes effect at a chunk boundary via experiments/v2_cutover.sh (REWARD_TMPL=v2b.toml).
+# 1) chain_dash: TM14b's payout unchanged (wavedash landing x horizontal speed gain / 2300, x min(3, 1 + 0.5 * chain),
+#    only when moving forward / toward the ball), weight 40 vs goal 1200, individual, not zero-sum, no ramp. Needs the
+#    ts8 dash macro (train_v2b.toml dash_macro = true), otherwise a low dodge at 8-tick decisions is nearly impossible.
+extends = "v2.toml"
+
+[weights]
+chain_dash = 40.0
+# 2) PART A PROPOSAL, separate from chain dashing (needs Gene's OK on its own; set back to 12.0 to drop it):
+#    vel_ball_to_goal 12 -> 6. At 12 it is ~40% of reward mass (RewardAbs) and ~94% of the per-step RewardShare once
+#    V2's shaping faded to 0 at 1B steps; TM13 had it at ~22% of mass. 6 puts it back near ~25%.
+vel_ball_to_goal = 6.0
+
+[chain_dash]
+max_dodge_to_land_s = 0.5
+chain_window_s = 0.5
+chain_bonus = 0.5
+chain_cap = 3.0
+
+[team]
+# Arrays replace on extends: v2.toml's list plus chain_dash.
+individual = ["speed_to_ball", "face_ball", "boost_keep", "last_man_goalside", "concede_role", "kickoff_outcome", "chain_dash"]

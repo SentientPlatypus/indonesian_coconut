@@ -24,6 +24,9 @@ STEPS=${STEPS:-5000000000}; CHUNK=${CHUNK:-100_000_000}; TPI=${TPI:-300000}; KEE
 WARM_REL=${WARM_REL:-20000000}; HOLDREL=${HOLDREL:-4000000000}
 KL_COEF=${KL_COEF:-0.1}; KL_HALF=${KL_HALF:-200000000}      # KL(phase-1 actor || pi), halves every KL_HALF steps
 MID_GAMES=${MID_GAMES:-100}; EV_THREADS=${EV_THREADS:-8}; MIN_FREE_GB=${MIN_FREE_GB:-20}
+# V2b knobs (experiments/v2_cutover.sh): config templates under CFG/experiments and the binaries a resumed run uses.
+# Defaults = V2 as launched. TRAIN_TMPL with dash_macro / obs_wheels = true also turns them on for the h2h evals.
+TRAIN_TMPL=${TRAIN_TMPL:-train_v2.toml}; REWARD_TMPL=${REWARD_TMPL:-v2.toml}
 mkdir -p $X/logs $X/checkpoints $X/opponents
 log() { echo "$(date '+%F %T %Z') $*" | tee -a $X/logs/train.log; }
 die() { log "FATAL: $*"; exit 1; }
@@ -48,9 +51,10 @@ if ! ls $X/checkpoints 2>/dev/null | grep -qE '^[0-9]+$'; then
   echo "$START_CK $START" > $X/START
   log "V2 start from $START_CK ($START); anchor = its actor; opponents TM13 + TM3_final"
 fi
-B=$X/indococo-train; BE=$X/indococo-train-eval
+CFG=${CFG:-$X/cfg}; B=${B_RUN:-$X/indococo-train}; BE=${BE_RUN:-$X/indococo-train-eval}
+[[ -x $B && -x $BE && -s $CFG/experiments/$TRAIN_TMPL && -s $CFG/experiments/$REWARD_TMPL ]] || die "missing $B / $BE / $CFG templates"
 read _ START0 < $X/START; END=$((START0 + STEPS))
-printf 'extends = "%s"\n[team]\nspirit_origin = %s.0\n' "$X/cfg/experiments/v2.toml" "$START0" > $X/v2_rewards.toml
+printf 'extends = "%s"\n[team]\nspirit_origin = %s.0\n' "$CFG/experiments/$REWARD_TMPL" "$START0" > $X/v2_rewards.toml
 sim_env() {
   unset RLGYMPPO_SIM_BACKEND RLGYMPPO_RGPU KWI45_SHARE_MESH KWI47_NOLOCK KWI47_PIN KWI47_ONE_GROUP KWI47_STREAM KWI47_NOEVENTS
   case $V2_SIM in
@@ -69,20 +73,23 @@ while :; do
   stop=$(( now + CHUNK )); (( stop > END )) && stop=$END
   left=$(( (stop - now + TPI - 1) / TPI ))
   sed -e "s|@RUN@|$X|g" -e "s|@ITERATIONS@|$left|" -e "s|@WARM@|$((START0 + WARM_REL))|" -e "s|@HOLD@|$((START0 + HOLDREL))|" -e "s|@KEEP@|$KEEP|" \
-      $X/cfg/experiments/train_v2.toml > $X/train_v2.toml
+      $CFG/experiments/$TRAIN_TMPL > $X/train_v2.toml
   grep -qE '^epochs = 1$' $X/train_v2.toml || die "epochs != 1"
   ! grep -qE '^[a-z_]*bf16 = true' $X/train_v2.toml || die "bf16 on"
   ! grep -q '@' $X/train_v2.toml || die "unrendered placeholder in train_v2.toml"
   sim_env
+  unset RLGYMPPO_DASH_MACRO INDOCOCO_OBS_WHEELS
+  grep -qE '^dash_macro = true' $X/train_v2.toml && export RLGYMPPO_DASH_MACRO=1
+  grep -qE '^obs_wheels = true' $X/train_v2.toml && export INDOCOCO_OBS_WHEELS=1
   # shortcut: "config on rows" = this sidecar line per chunk (keyed by step range) + RewardWeight/* in metrics.jsonl
-  "$PYT" - "$X" "$now" "$stop" <<'PY' >> $X/logs/run_config.jsonl
+  "$PYT" - "$X" "$now" "$stop" "$CFG/experiments/$REWARD_TMPL" "$B" <<'PY' >> $X/logs/run_config.jsonl
 import json, os, sys, hashlib
-x, a, b = sys.argv[1:]
+x, a, b, rt, bn = sys.argv[1:]
 keys = sorted(k for k in os.environ if k.startswith(("RLGYMPPO_", "KWI4", "INDOCOCO_")))
 h = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()[:12]
 print(json.dumps({"from": int(a), "to": int(b), "env": {k: os.environ[k] for k in keys},
-                  "train_toml": h(f"{x}/train_v2.toml"), "reward_toml": h(f"{x}/cfg/experiments/v2.toml"),
-                  "bin": h(f"{x}/indococo-train")}))
+                  "train_toml": h(f"{x}/train_v2.toml"), "reward_toml": h(rt), "reward_tmpl": rt,
+                  "bin": h(bn), "bin_path": bn}))
 PY
   log "V2 train ($V2_SIM): $left iterations from $now"
   ( cd "$MESH_REPO" && nice -n 19 "$B" train $X/train_v2.toml ) >> $X/logs/train.log 2>&1

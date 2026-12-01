@@ -295,7 +295,7 @@ index 470ba74..a09919b 100644
      }
  
 diff --git a/rlgymppo/src/environment/batch_sim.rs b/rlgymppo/src/environment/batch_sim.rs
-index 410fabd..610cd06 100644
+index 410fabd..4e9e4c5 100644
 --- a/rlgymppo/src/environment/batch_sim.rs
 +++ b/rlgymppo/src/environment/batch_sim.rs
 @@ -10,6 +10,8 @@ use rlgym::{
@@ -465,7 +465,7 @@ index 410fabd..610cd06 100644
              metrics: Report::default(),
              games,
              np,
-@@ -1174,6 +1289,53 @@ where
+@@ -1174,6 +1289,54 @@ where
          report[COLLECT_DELAYED_TIME_KEY] = total_delayed_time.into();
          report[COLLECT_WAIT_TIME_KEY] = total_wait_time.into();
          report[COLLECT_BOOKKEEPING_TIME_KEY] = total_bookkeeping_time.into();
@@ -498,6 +498,7 @@ index 410fabd..610cd06 100644
 +            report["Collect/rgpu reset push time"] = mem::take(&mut rb.push_s).into();
 +            report["Collect/rgpu steps"] = (mem::take(&mut rb.steps) as f64).into();
 +            report["Collect/rgpu resets"] = (mem::take(&mut rb.resets) as f64).into();
++            report["Collect/rgpu dash macro steps"] = (mem::take(&mut rb.macro_steps) as f64).into();
 +            report["Collect/rgpu lock wait"] = rlgym::rocketsim::GpuBatch::take_lock_wait_s().into();
 +            if let Some(f) = rb.full.as_mut() {
 +                report["Collect/k48 pack time"] = mem::take(&mut f.pack_s).into();
@@ -519,7 +520,7 @@ index 410fabd..610cd06 100644
  
          report
      }
-@@ -1531,6 +1693,108 @@ where
+@@ -1531,6 +1694,131 @@ where
          self.outcomes.clear();
          self.outcomes.resize_with(self.games.len(), || None);
  
@@ -546,15 +547,38 @@ index 410fabd..610cd06 100644
 +                "KWI-45 RocketGPU batch backend: no external opponents and no action delay"
 +            );
 +            let t0 = Instant::now();
++            let dash = super::dash_macro::enabled();
++            let mut released: Vec<(usize, Vec<(usize, rlgym::rocketsim::CarControls)>)> = Vec::new();
 +            for g in 0..self.games.len() {
 +                let ps = self.player_offsets[g];
 +                let n = self.np[g];
 +                self.games[g].rgpu_pre_step(&actions[ps..ps + n]);
++                if dash {
++                    let r = super::dash_macro::release(self.games[g].rgpu_arena_mut());
++                    if !r.is_empty() {
++                        released.push((g, r));
++                    }
++                }
 +                let (gi, e) = rb.loc[g];
 +                rb.groups[gi].set_controls(e, self.games[g].rgpu_arena());
 +            }
 +            rb.prep_s += t0.elapsed().as_secs_f64();
-+            rb.step();
++            if released.is_empty() {
++                rb.step();
++            } else {
++                // V2 dash macro: tick 1 with the released jumps, then the held controls for the other ticks.
++                // shortcut: every group steps 1 + 7 (two batch steps); derived events see only the 7-tick part, so a
++                // touch / pickup / bump whose only tick is tick 1 is missed (KWI47_NOEVENTS derives from state diffs).
++                rb.step_ticks(1);
++                for (g, r) in &released {
++                    super::dash_macro::restore(self.games[*g].rgpu_arena_mut(), r);
++                    let (gi, e) = rb.loc[*g];
++                    rb.groups[gi].set_controls(e, self.games[*g].rgpu_arena());
++                }
++                rb.step_ticks(rgpu_backend::TICKS - 1);
++                rb.steps += 1;
++                rb.macro_steps += 1;
++            }
 +            if let Some(full) = rb.full.as_mut() {
 +                // KWI-48 full-GPU: write back + shared info + pack per game (pool), then obs/rewards/terminals on the GPU
 +                let t1 = Instant::now();
@@ -628,7 +652,7 @@ index 410fabd..610cd06 100644
          if let Some(pool) = pool {
              let games = &mut self.games;
              let np = &self.np;
-@@ -1557,11 +1821,15 @@ where
+@@ -1557,11 +1845,15 @@ where
                  let mut trajs = &mut player_trajs[..];
                  let mut teams = &mut player_teams[..];
  
@@ -645,7 +669,7 @@ index 410fabd..610cd06 100644
                      .enumerate()
                  {
                      let player_start = player_offsets[game_idx];
-@@ -1609,6 +1877,10 @@ where
+@@ -1609,6 +1901,10 @@ where
                                  action_delay_primed: primed,
                                  player_teams: game_teams,
                                  outcome,
@@ -656,7 +680,7 @@ index 410fabd..610cd06 100644
                              },
                              &config,
                          );
-@@ -1635,6 +1907,10 @@ where
+@@ -1635,6 +1931,10 @@ where
                          action_delay_primed: &mut self.action_delay_primed[game_idx],
                          player_teams: &mut self.player_teams[player_start..player_start + n],
                          outcome: &mut self.outcomes[game_idx],
@@ -667,7 +691,7 @@ index 410fabd..610cd06 100644
                      },
                      &StepConfig {
                          state_width: self.state_width,
-@@ -1657,6 +1933,39 @@ where
+@@ -1657,6 +1957,39 @@ where
                  );
              }
          }
@@ -1233,11 +1257,85 @@ index 0000000..9905061
 +) -> GameState {
 +    unreachable!()
 +}
+diff --git a/rlgymppo/src/environment/dash_macro.rs b/rlgymppo/src/environment/dash_macro.rs
+new file mode 100644
+index 0000000..622d20d
+--- /dev/null
++++ b/rlgymppo/src/environment/dash_macro.rs
+@@ -0,0 +1,68 @@
++//! V2 ts8 dash macro (`RLGYMPPO_DASH_MACRO=1`, default off; EXPERIMENTS.md "V2 chain dash").
++//!
++//! At tick skip 8 an action is held for 8 ticks, so "jump" followed by "jump + direction" on the next step is one
++//! long jump hold: RocketSim only dodges on a jump *press*, and the press edge is gone. A wavedash then takes three
++//! steps (jump, release, dodge), which lands too late to chain. The macro gives the press back: when a car's new
++//! controls press jump with a dodge direction while it is airborne near the floor with its flip left, but it held
++//! jump on the previous tick, jump is released for the first tick of the step and pressed for the other 7. Jump ->
++//! dodge becomes two steps. Nose-up / backward inputs (`pitch > 0`: aerial take-offs pull back) never trigger it, so
++//! a held-jump aerial is unchanged. The action space and obs are unchanged (checkpoints stay compatible).
++//!
++//! Used by `sim::GameInstance::step` (CPU arenas), the RocketGPU batch path in `batch_sim` (1-tick + 7-tick steps
++//! when any game needs it) and `indococo_bot::env::step_env` (h2h evals).
++use std::sync::OnceLock;
++
++use rlgym::rocketsim::{Arena, CarControls, CarState};
++
++/// Floor dashes only (car rest height 17; a ts8 ground jump is ~40-70 uu up after 8 ticks).
++/// shortcut: fixed height gate, not fit to replays; walls / ceiling dashes do not trigger.
++pub const MAX_Z: f32 = 150.0;
++/// RocketSim dodge deadzone on |pitch| + |yaw| + |roll|.
++pub const DODGE_DEADZONE: f32 = 0.5;
++/// RocketSim `DOUBLEJUMP_MAX_DELAY` (flip window after a jump).
++const FLIP_WINDOW: f32 = 1.25;
++
++pub fn enabled() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var("RLGYMPPO_DASH_MACRO").is_ok_and(|v| v == "1"))
++}
++
++/// True when this car's new controls `now` should get a 1-tick jump release before they apply.
++#[must_use]
++pub fn wants_release(prev: &CarControls, now: &CarControls, st: &CarState) -> bool {
++    let flip_left = !st.has_flipped && !st.has_double_jumped && (!st.has_jumped || st.air_time_since_jump < FLIP_WINDOW);
++    now.jump
++        && prev.jump
++        && !st.is_on_ground()
++        && !st.is_demoed
++        && flip_left
++        && st.phys.pos.z < MAX_Z
++        && now.pitch <= 0.0
++        && now.pitch.abs() + now.yaw.abs() + now.roll.abs() >= DODGE_DEADZONE
++}
++
++/// Releases jump on every car that [`wants_release`]; returns `(car, controls)` to restore after one tick.
++/// Call after the step's controls are set (`Env::pre_step`) and before any physics tick.
++pub fn release(arena: &mut Arena) -> Vec<(usize, CarControls)> {
++    let mut out = Vec::new();
++    for i in 0..arena.num_cars() {
++        let st = arena.get_car_state(i);
++        let now = *arena.get_car_controls(i);
++        if wants_release(st.prev_controls(), &now, st) {
++            out.push((i, now));
++        }
++    }
++    for &(i, now) in &out {
++        arena.set_car_controls(i, CarControls { jump: false, ..now });
++    }
++    out
++}
++
++/// Puts back the controls [`release`] changed (after the first tick).
++pub fn restore(arena: &mut Arena, released: &[(usize, CarControls)]) {
++    for &(i, c) in released {
++        arena.set_car_controls(i, c);
++    }
++}
++
++// Tests: indococo_ppo_bot `env::tests` (dash_macro_*): they need RocketGPU, which only the bot workspace links.
 diff --git a/rlgymppo/src/environment/mod.rs b/rlgymppo/src/environment/mod.rs
-index 57d39e6..95d49c4 100644
+index 57d39e6..e9eff76 100644
 --- a/rlgymppo/src/environment/mod.rs
 +++ b/rlgymppo/src/environment/mod.rs
-@@ -1,5 +1,10 @@
+@@ -1,5 +1,11 @@
 +// V2: CARL is not built (no carl-rs dependency); the stub keeps batch_sim.rs unchanged. The real backend is
 +// carl_backend.rs (swap the path back and re-add the dependency to use it).
 +#[path = "carl_stub.rs"]
@@ -1248,12 +1346,13 @@ index 57d39e6..95d49c4 100644
  pub mod sim;
  pub mod thread_sim;
 +pub mod rgpu_backend;
++pub mod dash_macro;
 diff --git a/rlgymppo/src/environment/rgpu_backend.rs b/rlgymppo/src/environment/rgpu_backend.rs
 new file mode 100644
-index 0000000..36fdbba
+index 0000000..bddb5d7
 --- /dev/null
 +++ b/rlgymppo/src/environment/rgpu_backend.rs
-@@ -0,0 +1,152 @@
+@@ -0,0 +1,159 @@
 +//! KWI-45 SPS bench: RocketGPU batched physics behind `BatchSim`, enabled with `RLGYMPPO_RGPU=1` (binary built
 +//! with the RocketGPU crate's `cuda` feature). Scratch only, never committed.
 +//!
@@ -1329,6 +1428,8 @@ index 0000000..36fdbba
 +    pub push_s: f64,
 +    pub steps: u64,
 +    pub resets: u64,
++    /// V2 dash macro: decisions stepped as 1 + 7 ticks.
++    pub macro_steps: u64,
 +}
 +
 +impl RgpuBackend {
@@ -1377,13 +1478,11 @@ index 0000000..36fdbba
 +        if full.is_some() {
 +            eprintln!("KWI-48 full-GPU obs/reward/terminal path on ({} games)", arenas.len());
 +        }
-+        Self { groups, full, loc, prep_s: 0.0, push_s: 0.0, steps: 0, resets: 0 }
++        Self { groups, full, loc, prep_s: 0.0, push_s: 0.0, steps: 0, resets: 0, macro_steps: 0 }
 +    }
 +
 +    pub fn step(&mut self) {
-+        for g in &mut self.groups {
-+            g.step(TICKS);
-+        }
++        self.step_ticks(TICKS);
 +        self.steps += 1;
 +        if std::env::var("RLGYMPPO_RGPU_DEBUG").is_ok_and(|v| v == "1") && self.steps % 10 == 0 {
 +            let g = &self.groups[0];
@@ -1391,6 +1490,13 @@ index 0000000..36fdbba
 +                "rgpu dbg {:?} steps {} flush {:.3} step {:.3} down {:.3} prep {:.3} push {:.3} resets {}",
 +                std::thread::current().id(), self.steps, g.flush_s, g.step_s, g.down_s, self.prep_s, self.push_s, self.resets
 +            );
++        }
++    }
++
++    /// Every group steps `ticks` (V2 dash macro: 1 + 7 when any game released a jump).
++    pub fn step_ticks(&mut self, ticks: u32) {
++        for g in &mut self.groups {
++            g.step(ticks);
 +        }
 +    }
 +
@@ -1407,7 +1513,7 @@ index 0000000..36fdbba
 +    }
 +}
 diff --git a/rlgymppo/src/environment/sim.rs b/rlgymppo/src/environment/sim.rs
-index 5bdea10..e4ac622 100644
+index 5bdea10..4766a05 100644
 --- a/rlgymppo/src/environment/sim.rs
 +++ b/rlgymppo/src/environment/sim.rs
 @@ -140,6 +140,10 @@ where
@@ -1455,14 +1561,23 @@ index 5bdea10..e4ac622 100644
          apply_vis_requests(&mut self.env.arena, action_bits, controls)
      }
  
-@@ -224,9 +228,162 @@ where
+@@ -224,9 +228,170 @@ where
      }
  
      pub fn step(&mut self, actions: &[ACT::Input]) -> StepResult {
 +        let t0 = std::time::Instant::now();
          self.env.pre_step(&self.last_state, actions);
-         self.env.step_physics(ACT::get_tick_skip());
+-        self.env.step_physics(ACT::get_tick_skip());
 -        self.finish_step()
++        let released = if super::dash_macro::enabled() { super::dash_macro::release(&mut self.env.arena) } else { Vec::new() };
++        if released.is_empty() {
++            self.env.step_physics(ACT::get_tick_skip());
++        } else {
++            // V2 dash macro: jump released for tick 1 only (press edge -> dodge on tick 2)
++            self.env.step_physics(1);
++            super::dash_macro::restore(&mut self.env.arena, &released);
++            self.env.step_physics(ACT::get_tick_skip() - 1);
++        }
 +        let t1 = std::time::Instant::now();
 +        let r = self.finish_step();
 +        self.phys_s += (t1 - t0).as_secs_f64();
@@ -1619,7 +1734,7 @@ index 5bdea10..e4ac622 100644
      }
  
      /// Apply policy controls before the renderer advances a policy interval.
-@@ -236,10 +393,7 @@ where
+@@ -236,10 +401,7 @@ where
  
      /// Advance one physics tick and apply fresh viewer controls.
      pub fn step_vis_tick(&mut self) {
@@ -1631,7 +1746,7 @@ index 5bdea10..e4ac622 100644
          apply_vis_controls(&mut self.env.arena, controls);
          self.env.step_physics(1);
      }
-@@ -403,6 +557,10 @@ where
+@@ -403,6 +565,10 @@ where
  
      fn finish_step(&mut self) -> StepResult {
          let result = self.env.post_step();
@@ -1643,18 +1758,20 @@ index 5bdea10..e4ac622 100644
  
          // Build the old (teacher) observations for the same states the env's
 diff --git a/rlgymppo/src/lib.rs b/rlgymppo/src/lib.rs
-index 451d1c2..dbdcd8b 100644
+index 451d1c2..001692b 100644
 --- a/rlgymppo/src/lib.rs
 +++ b/rlgymppo/src/lib.rs
-@@ -44,6 +44,7 @@ use parking_lot::{Condvar, Mutex};
+@@ -44,6 +44,9 @@ use parking_lot::{Condvar, Mutex};
  use rand::rngs::SmallRng;
  use rand::{Rng, SeedableRng, rng};
  pub use rlgym::{self, rocketsim};
 +pub use environment::rgpu_backend::{FULLGPU_HOOKS, FullGpuHooks};
++/// V2 ts8 dash macro (`RLGYMPPO_DASH_MACRO=1`), shared with the bot's eval stepping.
++pub use environment::dash_macro;
  use rlgym::{Action, Env, Obs, Reward, SharedInfoProvider, StateSetter, Terminal, Truncate};
  pub use rlgymppo_model::{ComputePrecision, TrainPrecision};
  use rlgymppo_model::{
-@@ -634,6 +635,16 @@ pub trait CriticExtraProvider {
+@@ -634,6 +637,16 @@ pub trait CriticExtraProvider {
          let _ = car;
          Vec::new()
      }
@@ -1671,7 +1788,7 @@ index 451d1c2..dbdcd8b 100644
  }
  
  static CRITIC_EXTRA_WIDTH: AtomicUsize = AtomicUsize::new(0);
-@@ -1255,6 +1266,10 @@ where
+@@ -1255,6 +1268,10 @@ where
      }
  
      fn save_checkpoint(&self) {

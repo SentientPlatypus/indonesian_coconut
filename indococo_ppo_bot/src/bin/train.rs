@@ -88,6 +88,12 @@ struct TrainConfig {
     /// the critic learns. Use after `import`, whose critic is untrained.
     #[serde(default)]
     critic_warmup_steps: u64,
+    /// V2 chain dashing: the ts8 dash macro (`rlgymppo::dash_macro`, sets `RLGYMPPO_DASH_MACRO=1`). Default off.
+    #[serde(default)]
+    dash_macro: bool,
+    /// V2 wheel-contact obs in the on_ground column (`indococo_bot::obs::obs_wheels`, sets `INDOCOCO_OBS_WHEELS=1`).
+    #[serde(default)]
+    obs_wheels: bool,
     /// Learning-rate schedule for policy and critic (default: constant).
     #[serde(default)]
     lr_schedule: LrScheduleConfig,
@@ -640,6 +646,17 @@ fn print_tf32_status() {
 }
 
 fn train_cfg(mut cfg: TrainConfig) {
+    for (on, var) in [(cfg.dash_macro, "RLGYMPPO_DASH_MACRO"), (cfg.obs_wheels, "INDOCOCO_OBS_WHEELS")] {
+        if on {
+            // SAFETY: before the collector threads start; both flags are read once (OnceLock) after this.
+            unsafe { std::env::set_var(var, "1") };
+        }
+    }
+    println!(
+        "v2 chain dash: dash_macro={} obs_wheels={}",
+        rlgymppo::dash_macro::enabled(),
+        indococo_bot::obs::obs_wheels()
+    );
     cfg.async_collect =
         async_collect_override(std::env::var("INDOCOCO_ASYNC_COLLECT").ok().as_deref(), cfg.async_collect);
     println!("async_collect={} (collect N+1 overlaps PPO on N)", cfg.async_collect);
@@ -3149,7 +3166,7 @@ mod tests {
             ("@RUN@", "/tmp/tm11"), ("@ITERATIONS@", "1"), ("@WARM@", "0"), ("@HOLD@", "0"),
             ("@SNAP@", "/tmp/snap.f32"), ("@PREGOAL@", "/tmp/pregoal"), ("@TPI@", "300_000"), ("@MB@", "100_000"), ("@LR@", "5e-5"),
             ("@ENT@", "0.016"), ("@GAMMA@", "0.995"), ("@OPPCH@", "0.40"), ("@PASTW@", "1.0"),
-            ("@DECAY@", "1_000_000_000"), ("@MINLR@", "0.4"),
+            ("@DECAY@", "1_000_000_000"), ("@MINLR@", "0.4"), ("@KEEP@", "3"),
         ] {
             text = text.replace(k, v);
         }
@@ -3158,6 +3175,18 @@ mod tests {
 
     fn share_of(shares: &[(&str, f32)], label: &str) -> f32 {
         shares.iter().find(|(l, _)| *l == label).map(|(_, w)| *w).unwrap_or(0.0)
+    }
+
+    /// V2b train template: train_v2 plus dash_macro / obs_wheels and a 0.08 chain_dash setter; same total weight.
+    #[test]
+    fn v2b_train_template_parses() {
+        let parse = |s: &str| -> TrainConfig { toml::from_str(&fill_train_placeholders(s)).expect("train template") };
+        let (a, b) = (parse(include_str!("../../experiments/train_v2.toml")), parse(include_str!("../../experiments/train_v2b.toml")));
+        assert!(!a.dash_macro && !a.obs_wheels && b.dash_macro && b.obs_wheels);
+        let total = |c: &TrainConfig| c.state_setters.iter().map(|s| s.weight).sum::<f32>();
+        assert!((total(&a) - total(&b)).abs() < 1e-5);
+        let cd: Vec<_> = b.state_setters.iter().filter(|s| s.kind.label() == "chain_dash").map(|s| s.weight).collect();
+        assert_eq!(cd, [0.08]);
     }
 
     /// TM11 train template: per-mode shares match the §2 table; replay is
@@ -4027,7 +4056,7 @@ fn h2h_worker(mix: &[WeightedSetter], a: &Path, b: &Path, games: usize, seed: u6
                 let x = if c.team == g.a_team { ia += 1; aa[ia - 1] } else { ib += 1; ab[ib - 1] };
                 if rng.random_bool(RATES_RANDOM_ACTION) { rng.random_range(0..N_ACTIONS) } else { x }
             }).collect();
-            let res = g.env.step(&g.state, &acts);
+            let res = indococo_bot::env::step_env(&mut g.env, &g.state, &acts);
             let view = g.env.get_shared_info().view(&res.state);
             traj_line(&mut traj, g.gid, g.a_team, &view, res.is_terminal || res.truncated);
             let used = g.uses.get_rewards(&view);

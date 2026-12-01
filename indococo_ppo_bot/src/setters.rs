@@ -190,6 +190,8 @@ pub enum SetterKind {
     GoalieShot(crate::team_setters::GoalieShot),
     /// TM11: an opponent grounded roof carry at our net.
     DefendCarry(crate::team_setters::DefendCarry),
+    /// V2: chain-dash practice, every car falling toward the ball with its flip (`team_setters::ChainDash`).
+    ChainDash(crate::team_setters::ChainDash),
 }
 
 impl SetterKind {
@@ -217,6 +219,7 @@ impl SetterKind {
             Self::Breakaway(_) => "breakaway",
             Self::GoalieShot(_) => "goalie_shot",
             Self::DefendCarry(_) => "defend_carry",
+            Self::ChainDash(_) => "chain_dash",
         }
     }
 
@@ -492,6 +495,7 @@ impl SetterKind {
             Self::Breakaway(ref s) => Box::new(s.clone()),
             Self::GoalieShot(ref s) => Box::new(s.clone()),
             Self::DefendCarry(ref s) => Box::new(s.clone()),
+            Self::ChainDash(ref s) => Box::new(s.clone()),
         }
     }
 }
