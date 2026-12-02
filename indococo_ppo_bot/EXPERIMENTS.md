@@ -5308,3 +5308,111 @@ TM13 (104 games, dash macro + wheel obs on): 1v1 **73–31 (70.2%)**, 2v2 **71�
 exported as `checkpoints_to_test/v2b_67386M.bpk` (not promoted; team_best stays TM13). In-game pack
 with the macro and wheel obs: `rlbot_indococo_ppo/`. Testing notes: `checkpoints_to_test/v2b_67386M.md`.
 
+
+## V2c — Gene's decisions and the CPU checks (steps 0–3), 2026-12-02
+
+Still V2 (no new branch); "V2c" = the next run on `indococo-ppo-V2`, resuming from V2b final 67,386.2M. Design write-up:
+`/workspace/v3_design/DESIGN.md` on the box (folder name kept).
+
+**Gene's decisions** (2026-12-02 11:44 AM ET, America/New_York):
+1. Break V2's reward lock: add the team-role terms back (double_commit, teammate_spacing, support_role, playmaking).
+2. Titan-style demos: flat `demo` +120.
+3. Relax tick skip only if chain dashing is impossible at ts8.
+4. Run the CPU checks now, while he tests V2b.
+
+No GPU job and no training ran for these checks. Everything below is CPU only (`nice -n 19`) on the EC2 build copy
+`/home/ubuntu/v2b/src` (RocketGPU CPU build, `target_cpu`).
+
+### Step 0: the "700x fewer demos on RocketGPU" bug: the physics was right; the demoer was never credited
+
+Repro: `src/sim_parity.rs`. A supersonic hitter drives into a parked victim. It runs on the compat `Arena` tick by tick
+(the CPU path) and through `GpuBatch` (the exact `rocketgpu_cuda` trainer path: `set_env`, `step(8)`, `write_back`), with and
+without `KWI47_NOEVENTS`. The tick trace (`SIM_PARITY_TRACE=1`, with `--features kwi45_cpu_pred` also on the RocketSim CPU build)
+matched to 0.1 uu on both sims: the demo lands on the same tick, at the same speed and position.
+
+| | victim demoed | `CarHitCar{is_demo}` | hitter `bump_cooldown_victim` after the demo | `StepEvents.demo` (hitter credit) | `StepEvents.demoed` |
+|---|---|---|---|---|---|
+| RocketSim CPU (TM era) | yes | 1 | `Some(victim)`, 0.242 s | 1 | 1 |
+| RocketGPU arena, before | yes | 1 | **None, 0.0** | **0** | 1 |
+| RocketGPU batch (CUDA path code), before | yes | 1 | **None, 0.0** | **0** | 1 |
+| RocketGPU arena / batch, after the fix | yes | 1 | `Some(victim)`, 0.242 s (same as RocketSim) | 1 | 1 |
+
+**Root cause.** The trainer credits a demo to the hitter only when the hitter's `bump_cooldown_victim` newly points at a car
+that got demoed in the same step (`events.rs` `StepEvents::between`). RocketSim sets the attacker's bump cooldown on every
+car-car hit, demos included. RocketGPU 1.4.1's demo branch in `ResolveCarCarDirectionalContact`
+(`include/rocketgpu/detail/step/triangle_and_carcar.hpp`, both the swept and the static path) called `DemolishCar` and
+returned before setting `hitter.car_contact`. So on RocketGPU every demo counted for the victim (`Events/Demoed per min`
+0.10 in V2b, close to TM-era 0.13–0.16) and never for the hitter: `Events/Demos per min` 0.0, the `demo` reward never paid,
+and mid-eval `demos_a` / `demos_b` stayed 0 while `demos_against_*` did not. The ~700x figure compared that dead counter with
+RocketSim runs. Demos happened at normal rates.
+
+**Fix** (in `v2/patches/rocketgpu.patch`, 2 x 2 lines): set `hitter.car_contact.{other_car_id, cooldown_timer =
+bump_cooldown_time}` in both demo branches. This is the shared `ROCKETGPU_HD` code, so the CUDA kernel gets it on the next
+CUDA build. The cooldown value matches RocketSim tick for tick (0.242, 0.233, 0.225 ...). Test:
+`sim_parity::tests::sim_parity_supersonic_demo` asserts hitter credit, victim count and cooldown victim on both paths. It
+passes with and without `KWI47_NOEVENTS` after the fix and fails before it.
+
+Not done: no CUDA build and no GPU smoke test (both are needed before V2c starts: build with `v2/build_v2.sh cuda`, then run
+`sim_parity` on the CUDA build, which takes a few seconds on the GPU). Existing third-party trees need the new hunk applied by hand
+(`setup_third_party.sh` skips trees it already patched). The EC2 build copy already has it.
+
+### Step 1: mid-eval counters
+
+`demos_a` / `demos_b` were 0 for the same reason (same `StepEvents` path), so the step-0 fix makes them count. The eval
+binary (`build_v2.sh cpu`) must be rebuilt with the patched RocketGPU. New keys in every `h2h` line, for all modes, 1v1
+included (`N_H2H` 59 -> 69, `h2h_counters.rs`):
+`demos_per_car_min_{a,b}`, `wavedashes_per_car_min_{a,b}`, `chain_dashes_per_car_min_{a,b}` (the trainer's
+`ChainDashTracker`), and `time_to_possession_s_{a,b}`. The last one is the mean seconds from losing the ball (an opponent
+touch, or the kickoff) to the side's next touch; it uses `PossessionClock` and its test `possession_clock_times_regains`.
+The double-commit and attacker-switch rates were already there (`team.double_commit_ratio`, `double_commit_wide_ratio`,
+`role_swaps_per_min`).
+
+Smoke run (CPU eval build with the patch, `nice -n 19`, 48 games per mode, V2b final 1796211465 vs TM13, V2b eval flags):
+
+| | demos_a / against_b | demos_b / against_a | demos/car-min a / b | wavedashes/car-min a / b | chains/car-min a / b | time to possession s a / b | win (decisive) |
+|---|---|---|---|---|---|---|---|
+| last V2b mid 1v1 (old binary, 104 games) | **0** / 8 | **0** / 2 | — | — | — | — | 70.2% |
+| 1v1 smoke (patched) | 6 / 6 | 5 / 5 | 0.39 / 0.33 | 9.6 / 10.9 | 0.13 / 0.07 | 2.73 / 3.07 | 56.3% |
+| 3v3 smoke (patched) | 7 / 7 | 3 / 3 | 0.073 / 0.031 | 9.1 / 9.9 | 0.02 / 0.00 | 2.80 / 2.76 | 64.6% |
+
+Credited demos now equal the other side's `demos_against`. The team block is unchanged (`team.demos_per_min` 0.22 / 0.09
+in 3v3). Wavedash counts use the 0.5 s window (see step 2).
+
+### Step 2: our wavedash / chain detector vs subtr-actor
+
+subtr-actor only parses `.replay` files, so the two detectors were compared on Gene's 1v1 replay vs GalactusV2. Our
+detector rule was ported to `/workspace/v3_design/detector_compare.py`. Every subtr-actor wavedash is also one of ours
+(recall 3/3 for us and 9/9 for Galactus). Ours is looser: 9 vs 3 for us and 12 vs 9 for Galactus. subtr-actor's
+wavedashes land 0.07–0.23 s after the dodge, while ours accept up to 0.5 s (`max_dodge_to_land_s`). That explains part of the
+sim-vs-game gap (7.9 vs 1.3 per min). Neither detector found a chain. Suggestion for V2c: `max_dodge_to_land_s = 0.25`.
+
+### Step 3: scripted chain-dash feasibility
+
+`src/chain_feasibility.rs` (`CHAIN_FEAS=1`, 30 s per script, boostless, V2 dash macro). It drives only table actions: jump,
+then a bang-bang pitch controller to a nose-up target, then a forward dodge (timed, or when the predicted time to land is
+under r ticks). It grid-searches hold x tilt x ground x wait x react scripts per tick skip on the RocketGPU arena and counts with the trainer's own
+`ChainDashTracker`. Plain throttle holds 1410 uu/s.
+
+| tick skip | best sustained dash cycle (dashes/min, mean speed) | chain landings/min, best script | max chain | min land-to-land |
+|---|---|---|---|---|
+| 8 | 44, **2258 uu/s (+60%)** | 2–4 | 1 | 0.20 s |
+| 6 | 46, 2256 | 4–6 | 1 | 0.25 s |
+| 4 | 24, 2248 | 6–8 | 1 | 0.23 s |
+| 2 (reference) | — | 8 | 3 | 0.12 s |
+
+A dash every ~1.3 s pays at ts8/ts6 (at ts4 the fastest script found was a slower 2.3 s cycle) (+60% boostless speed). This scripted controller sustains no chain at any tick
+skip, ts2 included. Single landings under 0.5 s apart do happen at ts8 (min 0.20 s), so it is not physically impossible.
+ts4 only roughly doubles the occasional chain landings. Recommendation: **keep ts8 for V2c**. Gene's condition
+("impossible at 8") is not met. Pay the single-dash speed gain, and don't spend the lock change until a stronger search
+(a per-tick optimizer) shows chains that ts8 can't reach. Full grid:
+`/workspace/v3_design/chain_feasibility_grid.txt`.
+
+### Recent-plays viewer (Gene t445u)
+
+Neither RocketGPU nor the vendor tree ships a viewer (`vendor/rocketsim` has only a `Vis` debug hook). RLViser (VirxEC,
+v0.9.3 Linux binary) driven by rlviser-py 0.6.14 renders headless on EC2, **CPU only**: Xvfb, Mesa lavapipe Vulkan with the
+NVIDIA ICD hidden, and ffmpeg x11grab. It runs at 12–22 fps. Mesa on the box has no usable adapter for it.
+A 35 s clip takes 47 s wall time (12 s start-up), ~23 CPU-s and 0.33 MB, and the reward/event payouts are burned in with
+ffmpeg `drawtext` (they also stay in the episode JSON as a sidecar). Sample: `/workspace/v3_design/viewer/rlviser/`.
+Per 100M chunk (6 clips x 30 s): ~5 min wall time at ~0.5 core and ~2 MB, with no GPU and no SPS cost. The custom three.js
+arena is dropped.

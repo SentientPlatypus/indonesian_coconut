@@ -121,7 +121,7 @@ not cargo git deps. `v2/setup_third_party.sh` (idempotent, never deletes) builds
 | dir | what | from |
 |---|---|---|
 | `third_party/indococo-ppo` | `rlgymppo*` crates | fork @ `6e5866a` + `v2/patches/indococo-ppo.patch` (KWI-45..48 batch backend, CARL stub, V2 KL anchor) |
-| `third_party/RocketGPU` | the `rocketsim` crate (`[patch.crates-io]`) | thecosmicskye/RocketGPU 1.4.1 @ `506bb8a` (MIT) + `v2/patches/rocketgpu.patch` (KWI-47 shim, KWI-48 kernels, `gpu48.rs`) |
+| `third_party/RocketGPU` | the `rocketsim` crate (`[patch.crates-io]`) | thecosmicskye/RocketGPU 1.4.1 @ `506bb8a` (MIT) + `v2/patches/rocketgpu.patch` (KWI-47 shim, KWI-48 kernels, `gpu48.rs`, V2c demo credit) |
 | `third_party/rocketsim_cpu` | RocketSim 0.3.3 renamed, for the per-game ball-prediction arena (`kwi45_cpu_pred`) | `vendor/rocketsim` |
 
 `v2/build_v2.sh cuda` builds the trainer (`torch,kwi45_cpu_pred`, CUDA RocketGPU for `ARCH`); `v2/build_v2.sh cpu`
@@ -176,6 +176,23 @@ phase 2 (experiments/v2_launch.sh, tmux `v2`; START_CK default TM13)
 and exports the macro / wheel flags to its h2h evals; `experiments/v2_cutover.sh` switches a running V2 to them at a chunk
 boundary. Not covered: the RLBot pack (`src/bin/rlbot.rs`), the Nexto / Necto / Galactus / Ripple eval harnesses and the
 KWI-48 full-GPU obs kernel do not apply the macro / wheel obs.
+
+**V2c checks (EXPERIMENTS.md "V2c — Gene's decisions and the CPU checks").**
+- Demo credit: RocketGPU 1.4.1 returned from its car-car demo branch before setting the hitter's bump cooldown, so
+  `StepEvents.demo` (which reads `bump_cooldown_victim`) never credited the demoer on any RocketGPU path. The `demo` reward,
+  `Events/Demos per min` and h2h `demos_a/b` were all 0 while victims were demoed at normal rates. `v2/patches/rocketgpu.patch`
+  now sets `car_contact.{other_car_id, cooldown_timer}` in both demo branches, as RocketSim does. Trees set up before
+  2026-12-02 need that hunk applied by hand (`setup_third_party.sh` skips patched trees), then a rebuild of both binaries.
+- Tests: `sim_parity` (`src/sim_parity.rs`, all builds) runs a supersonic demo through the compat Arena and through
+  `GpuBatch` (`set_env` / `step(8)` / `write_back`, the CUDA trainer path) and asserts the trainer's demo / demoed credit.
+  `SIM_PARITY_TRACE=1` prints a per-tick trace, also against RocketSim with `kwi45_cpu_pred`. `chain_feasibility`
+  (`src/chain_feasibility.rs`, `train` feature, run with `CHAIN_FEAS=1`) grid-searches scripted jump / tilt / dodge
+  controllers per tick skip and counts with `ChainDashTracker`.
+- h2h JSON (all modes): `demos_per_car_min_{a,b}`, `wavedashes_per_car_min_{a,b}`, `chain_dashes_per_car_min_{a,b}`,
+  `time_to_possession_s_{a,b}` (`h2h_counters::PossessionClock`: mean seconds from losing the ball, meaning an opponent touch
+  or the kickoff, to the side's next touch). `N_H2H` is 69.
+- Recent-plays viewer (planned): a CPU recorder at chunk boundaries writes episodes, and RLViser renders them to MP4
+  headless on EC2 (Xvfb + Mesa lavapipe Vulkan, no GPU) with a burned-in reward overlay.
 
 ## Train
 
