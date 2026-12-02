@@ -40,7 +40,7 @@ pub struct StepEvents {
     /// Scored within [`AERIAL_GOAL_S`] of its own airborne touch. Only set
     /// by [`EventTracker`].
     pub aerial_goal: bool,
-    /// TM14b: a wavedash landing (dodge then landing within 0.5 s; see
+    /// TM14b: a wavedash landing (dodge then landing within 0.25 s since V2c; see
     /// [`ChainDashTracker`]), with or without speed gain. Only set by [`EventTracker`].
     pub wavedash: bool,
     /// Earlier landings in the current chain at this landing (0 = first).

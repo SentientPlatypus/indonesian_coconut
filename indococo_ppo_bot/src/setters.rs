@@ -192,6 +192,12 @@ pub enum SetterKind {
     DefendCarry(crate::team_setters::DefendCarry),
     /// V2: chain-dash practice, every car falling toward the ball with its flip (`team_setters::ChainDash`).
     ChainDash(crate::team_setters::ChainDash),
+    /// V2c: slow grounded car with the ball at a clock bearing (`team_setters::AngledSlowStart`).
+    AngledSlowStart(crate::team_setters::AngledSlowStart),
+    /// V2c: tumbling airborne cars near the ball (`team_setters::Recovery`).
+    Recovery(crate::team_setters::Recovery),
+    /// V2c: slow car vs a fast (often ball-carrying) opponent to demo (`team_setters::DemoChase`).
+    DemoChase(crate::team_setters::DemoChase),
 }
 
 impl SetterKind {
@@ -220,6 +226,9 @@ impl SetterKind {
             Self::GoalieShot(_) => "goalie_shot",
             Self::DefendCarry(_) => "defend_carry",
             Self::ChainDash(_) => "chain_dash",
+            Self::AngledSlowStart(_) => "angled_slow_start",
+            Self::Recovery(_) => "recovery",
+            Self::DemoChase(_) => "demo_chase",
         }
     }
 
@@ -233,7 +242,10 @@ impl SetterKind {
             Self::Replay(r) | Self::ResetReplay(r) | Self::HumanReplay(r) => r.paths.is_empty(),
             Self::AerialDefense(_)
             | Self::DemoThreat(_)
-            | Self::AirDribbleWallChallenge(_) => true,
+            | Self::AirDribbleWallChallenge(_)
+            | Self::AngledSlowStart(_)
+            | Self::Recovery(_)
+            | Self::DemoChase(_) => true,
             _ => false,
         }
     }
@@ -496,6 +508,9 @@ impl SetterKind {
             Self::GoalieShot(ref s) => Box::new(s.clone()),
             Self::DefendCarry(ref s) => Box::new(s.clone()),
             Self::ChainDash(ref s) => Box::new(s.clone()),
+            Self::AngledSlowStart(ref s) => Box::new(s.clone()),
+            Self::Recovery(ref s) => Box::new(s.clone()),
+            Self::DemoChase(ref s) => Box::new(s.clone()),
         }
     }
 }

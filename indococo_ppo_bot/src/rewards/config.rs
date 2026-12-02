@@ -1455,6 +1455,31 @@ mod extends_tests {
         assert!(c.build().terms.iter().any(|t| t.name == "chain_dash"));
     }
 
+    /// V2c: role terms back (none fading), Titan-style demos, small chain bonus; builds.
+    #[test]
+    fn v2c_roles_demos_chain() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("experiments");
+        let c = RewardConfig::from_file(&dir.join("v2c.toml")).unwrap();
+        let w = &c.weights;
+        assert_eq!((w.goal, w.vel_ball_to_goal, w.touch, w.possession), (1200.0, 6.0, 7.0, 68.0));
+        assert_eq!((w.double_commit, w.teammate_spacing, w.support_role, w.speed_to_ball, w.last_man_goalside), (2.0, 1.0, 0.3, 0.5, 0.3));
+        assert_eq!((w.demo, c.demo.attacker_reward, c.demo.victim_punishment), (120.0, 1.0, 0.5));
+        assert_eq!((c.demo.last_man_own_half_scale, c.demo.teammate_demo_negative), (0.3, true));
+        assert_eq!((w.face_ball, w.boost_keep, w.concede_role, w.kickoff_outcome), (0.0, 0.0, 0.0, 0.0));
+        assert_eq!((w.chain_dash, c.chain_dash.max_dodge_to_land_s, c.chain_dash.chain_bonus, c.chain_dash.chain_cap), (40.0, 0.25, 0.25, 1.5));
+        assert!(c.team.term_ramp.is_empty(), "nothing fades in V2c");
+        assert_eq!(c.team.spirit, vec![[0.0, 1.0]]);
+        assert_eq!(c.team.roles.as_ref().unwrap().touch_mode, "eta");
+        assert!(c.team.double_commit_term.as_ref().unwrap().save_exempt);
+        for k in ["demo", "double_commit", "teammate_spacing", "support_role", "speed_to_ball", "last_man_goalside", "chain_dash"] {
+            assert!(c.team.individual.iter().any(|i| i == k), "{k} individual");
+        }
+        let built = c.build();
+        for k in ["goal", "demo", "double_commit", "teammate_spacing", "support_role", "speed_to_ball", "last_man_goalside", "chain_dash"] {
+            assert!(built.terms.iter().any(|t| t.name == k), "{k} built");
+        }
+    }
+
     /// TM13: GCO-lite anneal of 27 non-goal terms 1.0 -> 0.3 over 1.5B steps,
     /// keep-full list held, 3v3 kickoff hygiene (charge double_commit; outcome
     /// pays only the taker).

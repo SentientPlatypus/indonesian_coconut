@@ -69,11 +69,23 @@ fn hspeed(c: &CarView) -> f64 {
     c.vel.truncate().length()
 }
 
+/// V2c: dodge-to-landing window of the *metric* detector (`ChainDashTracker::default()`: training
+/// `Events/Wavedashes per min`, h2h `wavedashes_per_car_min_*`). subtr-actor's wavedashes land 0.07-0.23 s after the
+/// dodge; 0.5 s also counted flips that merely landed (EXPERIMENTS.md "V2c", step 2). The reward keeps its configured
+/// `[chain_dash] max_dodge_to_land_s` (default 0.5, so older configs are unchanged; v2c.toml sets 0.25).
+pub const WAVEDASH_MAX_DODGE_TO_LAND_S: f64 = 0.25;
+
 /// Per-car wavedash / chain detector.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ChainDashTracker {
     params: ChainDashParams,
     cars: Vec<CarDash>,
+}
+
+impl Default for ChainDashTracker {
+    fn default() -> Self {
+        Self::new(ChainDashParams { max_dodge_to_land_s: WAVEDASH_MAX_DODGE_TO_LAND_S, ..ChainDashParams::default() })
+    }
 }
 
 impl ChainDashTracker {
@@ -240,5 +252,18 @@ mod tests {
         b.get_rewards(&st(8, car(40.0, 0.0, false, false, 1.0)));
         b.get_rewards(&st(16, car(30.0, -300.0, false, true, 0.02)));
         assert_eq!(b.get_rewards(&st(24, car(17.0, -500.0, true, false, 0.1)))[0], 0.0);
+    }
+
+    /// V2c: the metric detector (default tracker) drops a landing 0.3 s after the dodge; the reward default keeps it.
+    #[test]
+    fn metric_detector_window_is_quarter_second() {
+        let run = |mut t: ChainDashTracker| {
+            t.reset(&st(0, car(40.0, 1000.0, false, false, 1.0)));
+            t.step(&st(8, car(40.0, 1000.0, false, true, 0.02)));
+            t.step(&st(24, car(30.0, 1300.0, false, true, 0.2)));
+            t.step(&st(44, car(17.0, 1400.0, true, false, 0.3)))[0].is_some() // 36 ticks = 0.3 s after the dodge
+        };
+        assert!(!run(ChainDashTracker::default()));
+        assert!(run(ChainDashTracker::new(ChainDashParams::default())));
     }
 }

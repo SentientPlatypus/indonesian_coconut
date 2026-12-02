@@ -76,6 +76,7 @@ Body sections below are in chronological-note order, not run order. This table i
 | TM14 | training (as of 2026-11-28 12:28 PM ET) | from TM13 `1795863914` (62386.1M), **BT_PIN=TM10** (unchanged by the TM13 promotion; h2h stays vs TM10) | n/a | [TM14 cross-exam](#tm14--cross-exam-note-gco-goal--concede-only-after-a-500m-anneal-staged-2026-11-27) |
 | V2 | training (launched 2026-12-01 3:06 AM ET) | from TM13 `1795863914` (62386.1M) on RocketGPU CUDA; phase-1 BC/DAgger from Ripple lost the gate, not used | n/a | [V2](#v2-rocketgpu-sim-bcdagger-from-ripple-short-reward-set--launched-2026-12-01) |
 | V2b | finished 2026-12-02 6:39 AM ET | V2 + chain dashing (ts8 dash macro, wheel obs, chain_dash setter + reward) + vel_ball_to_goal 6; 5B cap at 67386.2M | n/a (not promoted; team_best stays TM13). Last mid vs TM13 104 g: 1v1 73-31, 2v2 71-33, 3v3 70-34. `checkpoints_to_test/v2b_67386M.bpk`, pack `rlbot_indococo_ppo/` | [V2b](#v2b-chain-dashing--vel_ball_to_goal-staged-2026-12-01) |
+| V2c | training (launched 2026-12-02 3:05 PM ET, tmux `v2c`) | from V2b final `exp_V2/checkpoints/1796211465` (67386.2M); role terms back, Titan-style demos, angled / recovery / demo-chase starts; 5B cap | n/a | [V2c launch](#v2c-launch-2026-12-02) |
 | Eval fidelity (E1–E3) | report-only tooling + findings (2026-11-23) | — | n/a (no promotion rule changed) | [Eval fidelity](#eval-fidelity-galactus-headline-metric-diag-fix-rust-vs-c-engine-2026-11-23) |
 
 Three arms, all warm-started from the full 430.8M checkpoint (actor, critic
@@ -5425,3 +5426,65 @@ is `S f` and the basis stays a proper rotation. Re-exported from the replay's ow
 the 35 s segment, on-ground and speed > 500 uu/s (n=270): mean 7.8°, p50 3.8°, p90 14.2°, 90.4% within 15°
 (the tail is sharp powerslides, not a leftover 180°). Sim episodes skip this conversion: `TRAJ_DUMP` now
 dumps the sim forward and up. Clip: `/workspace/v3_design/viewer/rlviser/rlviser_replay_clip.mp4`.
+
+## V2c launch, 2026-12-02
+
+Gene said go at 2:34 PM ET ("Go. Lets train v2c"). Launched at 3:05 PM ET in tmux `v2c` (`~/v2c_work/launch_v2c.sh` on EC2 ->
+`experiments/v2_launch.sh` under `nice -n 19`). It is the only GPU job.
+
+**Run.** `X=/home/ubuntu/ippo_runs/exp_V2c` -> `/opt/dlami/nvme/v2/exp_V2c` (root has ~21G free; the run dir is on nvme).
+Init and KL anchor = **V2b final `exp_V2/checkpoints/1796211465` (67,386.2M)**. It is in the TM13 lineage (V2 started from TM13),
+it has already adapted to the dash macro and wheel obs that V2c keeps, and it beats TM13 (last mid 73/71/70 of 104 in 1v1/2v2/3v3).
+TM13 would have to relearn the macro and wheels. **STEPS = 5B** (to 72,386.2M), CHUNK 100M, KEEP 3, critic warmup 20M
+(policy lr 0 for the first 67 iterations: the critic is V2b's, the rewards changed), KL 0.1 halving every 200M, 1 epoch, no bf16,
+ts8, obs270 + `obs_wheels`, `dash_macro`, MLP, no centralized critic. Mid-evals every chunk: vs TM13 (100 games per mode) and
+vs V2b final (`V2B=…`, 50 games per mode; keys `vs_v2b_1v1/2v2/3v3`). Binaries: CUDA `e625b236…`, CPU eval `88573628…`
+(built from this commit's tree in `/home/ubuntu/v2b`, demo-credit patch in).
+
+**Reward (`experiments/v2c.toml`, standalone, nothing fades, spirit 1.0).**
+
+| term | weight | notes |
+|---|---|---|
+| goal | 1200 | spirit-full |
+| vel_ball_to_goal | 6 | zero-sum |
+| touch | 7 | zero-sum; no-second-commit gate |
+| possession | 68 | spirit-full; no-second-commit gate |
+| speed_to_ball | 0.5 | individual, first man only (attacker) |
+| last_man_goalside | 0.3 | individual |
+| demo | 120 | individual: attacker +120, victim −60; bumps 0.15 × impact (V2's absolute size: ~18, aerial +96, ground +72); demoing a teammate −120 and teammate bumps negative; demo by our last man in our own half ×0.3 |
+| chain_dash | 40 | wavedash (dodge→land ≤ 0.25 s) × speed gain; chain bonus ×1.25 per link, cap 1.5 |
+| double_commit | 2 | −2/step for the second committer (commit order); a team whose goal faces a real save (ball deep in our third, toward our line > 500 uu/s, < 1.5 s out) is exempt |
+| teammate_spacing | 1.0 | individual |
+| support_role | 0.3 | role-aware Second / Last band |
+| face_ball, boost_keep, concede_role, kickoff_outcome | 0 | as V2b ended |
+
+Roles: `touch_mode = "eta"`, margin 300, hold 8, obs tie-break.
+
+**Start states (`experiments/train_v2c.toml`, sum 1.0).** kickoff 0.14 (3v3 0.20), **angled_slow_start 0.16** (ball 600–2200
+away, car 0–500 uu/s, bearing 90°/60°/120°/180° at 25/30/25/20%, 70% a second car racing), **recovery 0.06** (tumbling
+50–600 up near the ball), **demo_chase 0.05** (slow chaser, 1000–1800 uu/s target, 50% target carrying), demo_threat 0.04,
+chain_dash 0.04, random 0.03, team_play 0.07, fr7 replay 0.06 (1v1 only), pre-goal replay 0.10, defend_carry 0.07,
+aerial_defense 0.05, breakaway 0.03, goalie_shot 0.03, mechanics 0.07 in total. No human replay (KWI-36 not started).
+
+**Metric change.** `Events/Wavedashes per min` and h2h `wavedashes_per_car_min` now count dodge→landing ≤ 0.25 s
+(`WAVEDASH_MAX_DODGE_TO_LAND_S`); the reward default stays 0.5 for older configs, and v2c.toml sets 0.25.
+
+**Checks before launch (EC2).**
+- CUDA build (`TGT_ROOT=/home/ubuntu/v2b v2/build_v2.sh cuda`, 396 s) with the RocketGPU demo hunk in (`triangle_and_carcar.hpp`
+  md5 `6c11892d…`). `indococo-train sim-parity` (new subcommand: `sim_parity::supersonic_demo_check`, Arena and `GpuBatch`
+  on the CUDA kernel) passes in 2.6 s with `KWI47_NOEVENTS` unset and set: both scenarios give demo 1 / demoed 1 and the
+  hitter's victim id set. The CPU eval binary passes it too.
+- Lib tests (CPU build): 243/244 pass, including the new `v2c_roles_demos_chain`, `v2c_demo_tests`, `v2c_setter_tests`,
+  `metric_detector_window_is_quarter_second` and `double_commit_save_exempt`. The 1 failure is
+  `ripple::tests::test_forecast_skips_quantize_and_game_arena_does_not` (Ripple forecast quantize, untouched here). The bin test
+  `v2c_train_template_parses` was not built (it needs another ~400 MB test binary on a root disk at 21G); the smoke train parsed
+  and ran the same template.
+- Smoke train (5.1M steps, own dir `/opt/dlami/nvme/v2/v2c_smoke`, stopped by PID): every V2c term fires. Last 4 iterations:
+  demos 0.11–0.14 per min (V2/V2b: 0, the credit bug), `RewardAbs/demo` 0.046–0.058, double_commit 0.012–0.014,
+  teammate_spacing 0.061–0.067, support_role 0.032–0.033, speed_to_ball 0.085–0.086, last_man_goalside 0.030–0.031,
+  chain_dash 0.028–0.039; wavedashes 4.4–6.1 per min at 0.25 s; demo_chase share 3–8%.
+
+**Not done yet.** The per-chunk CPU recorder + RLViser clips are not wired in (added at a chunk boundary later, without
+touching the live binary); no V2b clip yet. Risks: root at ~21G (the launcher stops under 20G; the run writes to nvme,
+26G free); the mid-eval now runs 6 h2h jobs per chunk (CPU, trainer down), ~+50% eval time.
+

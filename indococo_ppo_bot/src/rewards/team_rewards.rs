@@ -269,17 +269,27 @@ impl StepReward for DoubleCommit {
     }
 
     fn get_rewards(&mut self, state: &StateView) -> Vec<f64> {
-        if let Some(o) = &mut self.order {
+        let mut r: Vec<f64> = if let Some(o) = &mut self.order {
             let k = ramp_scale(&self.ramp);
-            return o.update(state).now.into_iter().map(|s| if s { -k } else { 0.0 }).collect();
+            o.update(state).now.into_iter().map(|s| if s { -k } else { 0.0 }).collect()
+        } else {
+            let closest = if self.exempt_closest { closest_on_team(state) } else { vec![false; state.cars.len()] };
+            let k = ramp_scale(&self.ramp);
+            double_committing(state, &self.p)
+                .into_iter()
+                .zip(closest)
+                .map(|(d, c)| if d && !c { -k } else { 0.0 })
+                .collect()
+        };
+        if self.p.save_exempt {
+            let em = [crate::team::save_emergency(state, 0), crate::team::save_emergency(state, 1)];
+            for (v, c) in r.iter_mut().zip(&state.cars) {
+                if em[usize::from(c.team.min(1))] {
+                    *v = 0.0;
+                }
+            }
         }
-        let closest = if self.exempt_closest { closest_on_team(state) } else { vec![false; state.cars.len()] };
-        let k = ramp_scale(&self.ramp);
-        double_committing(state, &self.p)
-            .into_iter()
-            .zip(closest)
-            .map(|(d, c)| if d && !c { -k } else { 0.0 })
-            .collect()
+        r
     }
 }
 
@@ -1017,7 +1027,7 @@ mod tests {
     /// for `hold` steps after the double commit ends; the TM5 gate is not.
     #[test]
     fn tm5r_commit_order_gates_an_overtaking_second_committer() {
-        let wide = DoubleCommitParams { radius: 1000.0, min_approach: 200.0 };
+        let wide = DoubleCommitParams { radius: 1000.0, min_approach: 200.0, ..DoubleCommitParams::default() };
         let mk = |a: f64, b: f64| -> StateView {
             // Blue 0 at y = a, blue 2 at y = b, both driving +y at 1000 toward the ball at y 0.
             not_kickoff(st(0.0, vec![carp(0, 0.0, a), carp(1, 0.0, 3000.0), carp(0, 300.0, b)]))
@@ -1305,5 +1315,35 @@ mod tests {
         assert!(far[0] > 0.0 && (far[2] - far[0]).abs() < 1e-9, "{far:?}");
         let near = run(900.0);
         assert!(near[0] > 0.0 && near[2] == 0.0, "{near:?}");
+    }
+
+    /// V2c: with `save_exempt`, two blue cars closing on a ball flying into the blue net are not charged.
+    #[test]
+    fn double_commit_save_exempt() {
+        use glam::DVec3;
+        let car = |team, x: f64, y: f64, vy: f64| CarView {
+            team,
+            pos: DVec3::new(x, y, 17.0),
+            vel: DVec3::new(0.0, vy, 0.0),
+            up: DVec3::Z,
+            ..CarView::default()
+        };
+        let mk = |ball_y: f64, ball_vy: f64| StateView {
+            ball: crate::state::BallView { pos: DVec3::new(0.0, ball_y, 93.0), vel: DVec3::new(0.0, ball_vy, 0.0), ..Default::default() },
+            // both blue cars 300 uu goal-side... closing on the ball from below/above within 600
+            cars: vec![car(0, -150.0, ball_y - 300.0, 900.0), car(1, 0.0, 4000.0, 0.0), car(0, 150.0, ball_y + 300.0, -900.0)],
+            ..StateView::default()
+        };
+        let p = DoubleCommitParams::default();
+        let ex = DoubleCommitParams { save_exempt: true, ..DoubleCommitParams::default() };
+        // midfield, slow ball: charged with or without the exemption
+        let calm = mk(0.0, 0.0);
+        assert!(DoubleCommit::new(p.clone()).get_rewards(&calm)[0] < 0.0);
+        assert!(DoubleCommit::new(ex.clone()).get_rewards(&calm)[0] < 0.0);
+        // ball at y=-3000 moving -2000 uu/s toward the blue net (1.06 s): exempt only with save_exempt
+        let shot = mk(-3000.0, -2000.0);
+        assert!(crate::team::save_emergency(&shot, 0) && !crate::team::save_emergency(&shot, 1));
+        assert!(DoubleCommit::new(p).get_rewards(&shot)[0] < 0.0);
+        assert_eq!(DoubleCommit::new(ex).get_rewards(&shot), vec![0.0, 0.0, 0.0]);
     }
 }

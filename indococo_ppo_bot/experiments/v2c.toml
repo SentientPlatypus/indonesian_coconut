@@ -1,0 +1,136 @@
+# V2c reward (Gene t446u/t449u, 2026-12-02; EXPERIMENTS.md "V2c"). Standalone (no extends: term_ramp / kickoff_scale
+# tables would merge back V2's faded terms). Breaks V2's short-set lock on purpose (Gene's decision 1).
+# vs v2b.toml (as V2b ended, every V2 shaping term faded to 0 at +1B):
+#  - team roles back, none fading: touch_mode eta, double_commit 2 per step (second committer by commit order, a real
+#    save attempt exempt), teammate_spacing 1, support_role 0.3, speed_to_ball 0.5 for the first man only,
+#    last_man_goalside 0.3
+#  - demos Titan-style (decision 2): flat demo 120 to the attacker, -60 to the victim, individual. Bumps keep their
+#    V2 size (base 0.35 x 50 ~ 0.15 x 120; aerial / ground extras scaled by 50/120), impact-scaled, negative on a
+#    teammate; demoing a teammate costs 120; a last-man demo in our own half pays 0.3x
+#  - chain_dash 40: single-wavedash speed gain (dodge->land <= 0.25 s) with a small chain bonus (x1.25 per link, cap 1.5)
+#  - face_ball, boost_keep, concede_role, kickoff_outcome stay off (0, as V2b ended); team spirit 1.0 (V2b's end value;
+#    V2's 0.3 -> 1.0 ramp would restart from spirit_origin)
+# spirit_origin is filled by experiments/v2_launch.sh.
+
+[weights]
+goal = 1200.0
+vel_ball_to_goal = 6.0
+touch = 7.0
+possession = 68.0
+speed_to_ball = 0.5
+last_man_goalside = 0.3
+demo = 120.0
+chain_dash = 40.0
+double_commit = 2.0
+teammate_spacing = 1.0
+support_role = 0.3
+
+[zero_sum]
+speed_to_ball = 0.0
+vel_ball_to_goal = 1.0
+touch = 1.0
+
+[demo]
+attacker_reward = 1.0
+victim_punishment = 0.5
+bump_acceleration_reward = 0.15
+aerial_attack_extra = 0.8
+aerial_attack_min_boost = 20.0
+aerial_hard_target = 900.0
+aerial_hard_power = 2.0
+aerial_ball_min_z = 300.0
+aerial_ball_max_dist = 1800.0
+aerial_away_weight = 0.5
+aerial_carry_min_dist = 300.0
+aerial_front_margin = 80.0
+aerial_require_boost = true
+aerial_nose_goal_min = 0.4
+aerial_nose_hit_min = 0.1
+ground_attack_extra = 0.6
+ground_ball_max_dist = 2200.0
+ground_carry_min_dist = 180.0
+wheel_scale = 0.0
+victim_gate = true
+last_man_own_half_scale = 0.3
+teammate_demo_negative = true
+
+[chain_dash]
+max_dodge_to_land_s = 0.25
+chain_window_s = 0.5
+chain_bonus = 0.25
+chain_cap = 1.5
+
+[team]
+spirit_origin = 0.0
+spirit = [[0.0, 1.0]]
+individual = ["speed_to_ball", "last_man_goalside", "chain_dash", "demo", "double_commit", "teammate_spacing", "support_role"]
+closest_gate = []
+last_back_gate = []
+no_double_commit_gate = []
+spirit_full = ["goal", "possession"]
+no_second_commit_gate = ["touch", "possession"]
+double_commit_second_only = true
+role_first_gate = ["speed_to_ball"]
+role_not_first_gate = []
+kickoff_exempt = []
+kickoff_grace_s = 1.0
+role_metrics = ["speed_to_ball", "last_man_goalside", "double_commit", "teammate_spacing", "support_role"]
+kickoff_pad_radius = 1500.0
+kickoff_pad_grace_s = 3.0
+kickoff_one_corner = true
+kickoff_scale_grace_s = 3.0
+kickoff_charge_3v3 = ["double_commit"]
+
+[team.double_tap]
+assist_share = 0.5
+backboard_helper = 0.05
+
+[team.double_commit_term]
+radius = 1000.0
+min_approach = 200.0
+save_exempt = true
+
+[team.spacing]
+near = 600.0
+clear = 1800.0
+exempt_closest = true
+last_min = 1500.0
+last_max = 4500.0
+support_min = 2000.0
+support_max = 3500.0
+ramp = [[0.0, 1.0]]
+spacing_ramp = [[0.0, 1.0]]
+double_commit_ramp = [[0.0, 1.0]]
+role_ramp = [[0.0, 1.0]]
+last_ramp = [[0.0, 1.0]]
+support_ramp = [[0.0, 1.0]]
+last_max_attack_third = 3500.0
+support_band_2 = [1800.0, 4000.0]
+support_band_3 = [1500.0, 3500.0]
+support_falloff = 700.0
+far_start = 4500.0
+far_span = 1500.0
+kickoff_positioning = true
+
+[team.commit_order]
+hold = 8
+
+[team.roles]
+margin = 300.0
+hold = 8
+obs_tiebreak = true
+touch_mode = "eta"
+
+[team.pass]
+receiver_min_sep = 1200.0
+
+[team.cover]
+min_dist = 800.0
+max_dist = 4500.0
+net_gap = 600.0
+falloff = 600.0
+width = 700.0
+width_slope = 0.3
+covered_q = 0.3
+miss_penalty = 0.5
+at_kickoff = true

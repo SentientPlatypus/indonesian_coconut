@@ -197,6 +197,17 @@ KWI-48 full-GPU obs kernel do not apply the macro / wheel obs.
   `tools/rlviser/replay_rotation.py` (Unreal quat → RocketSim: X-flip, then 180° about car up — without that last step
   cars face backward).
 
+**V2c (EXPERIMENTS.md "V2c launch").** `experiments/v2c.toml` + `train_v2c.toml`, from V2b final, via `v2_launch.sh`
+(`START_CK`, `V2B` = extra mid-eval opponent, `V2B_GAMES`). New pieces:
+
+| piece | where |
+|---|---|
+| role terms on, none fading: `double_commit` (save exemption `[team.double_commit_term] save_exempt`, `team::save_emergency`), `teammate_spacing`, `support_role`, `speed_to_ball` (first man), `last_man_goalside`; `touch_mode = "eta"` | `rewards/team_rewards.rs`, `team.rs` |
+| demos: `[demo] last_man_own_half_scale` (last man in own half), `teammate_demo_negative` (teammate demo / bump pays negative) | `rewards/demo.rs` |
+| start states `angled_slow_start`, `recovery`, `demo_chase` | `team_setters.rs`, `setters.rs` |
+| wavedash metric window 0.25 s (`WAVEDASH_MAX_DODGE_TO_LAND_S`, metric detector only; reward default 0.5) | `rewards/chain_dash.rs` |
+| `indococo-train sim-parity`: supersonic demo through Arena and `GpuBatch`, prints `SIM_PARITY OK/FAIL` (run after every CUDA rebuild, from the repo dir for `collision_meshes`, with `$CUDA/lib64` on `LD_LIBRARY_PATH`) | `sim_parity.rs` |
+
 ## Train
 
 ```sh

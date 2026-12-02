@@ -52,6 +52,12 @@ pub struct DemoParams {
     /// bumper's, so the car that got knocked is never paid (RocketSim can set
     /// `bump_victim` on both cars). Off by default for Python parity.
     pub victim_gate: bool,
+    /// V2c: a demo by the team's last man (deepest alive car) inside its own half pays the attacker this fraction
+    /// (don't abandon the net to hunt). 1.0 = off (older configs).
+    pub last_man_own_half_scale: f64,
+    /// V2c: demoing a teammate costs `attacker_reward` instead of paying it (bumps on teammates were already
+    /// negative). Off by default for older configs.
+    pub teammate_demo_negative: bool,
 }
 
 impl Default for DemoParams {
@@ -78,6 +84,8 @@ impl Default for DemoParams {
             ground_carry_min_dist: 180.0,
             wheel_scale: 1.0,
             victim_gate: false,
+            last_man_own_half_scale: 1.0,
+            teammate_demo_negative: false,
         }
     }
 }
@@ -149,7 +157,13 @@ impl StepReward for Demo {
             let victim_car = &state.cars[victim];
             if victim_car.is_demoed() {
                 if !self.prev[victim].is_demoed() {
-                    rewards[agent] += p.attacker_reward;
+                    let mate = car.team == victim_car.team;
+                    let k = if !mate && p.last_man_own_half_scale != 1.0 && last_man_own_half(state, agent) {
+                        p.last_man_own_half_scale
+                    } else {
+                        1.0
+                    };
+                    rewards[agent] += if mate && p.teammate_demo_negative { -p.attacker_reward } else { p.attacker_reward * k };
                     rewards[victim] -= p.victim_punishment;
                 }
                 continue;
@@ -193,6 +207,59 @@ impl StepReward for Demo {
         }
         self.prev = state.cars.clone();
         rewards
+    }
+}
+
+/// `agent` is its team's deepest alive car (last man) and is in its own half.
+fn last_man_own_half(state: &StateView, agent: usize) -> bool {
+    let car = &state.cars[agent];
+    let s = car.attack_sign();
+    s * car.pos.y < 0.0
+        && state.cars.iter().enumerate().all(|(j, c)| {
+            j == agent || c.team != car.team || c.is_demoed() || s * c.pos.y >= s * car.pos.y
+        })
+}
+
+#[cfg(test)]
+mod v2c_demo_tests {
+    use glam::DVec3;
+
+    use super::*;
+
+    /// 2v2: car 0 (blue, attacks +y) demos orange car 1. Car 2 is blue's teammate.
+    fn demo_step(attacker_y: f64, mate_y: f64, victim: usize, victim_team: u8) -> (StateView, StateView) {
+        let car = |team, y| CarView { team, pos: DVec3::new(0.0, y, 17.0), up: DVec3::Z, ..CarView::default() };
+        let mut cars = vec![car(0, attacker_y), car(1, attacker_y + 300.0), car(0, mate_y), car(1, 3000.0)];
+        cars[victim].team = victim_team;
+        let s0 = StateView { cars, ..StateView::default() };
+        let mut s1 = s0.clone();
+        s1.cars[0].bump_victim = Some(victim);
+        s1.cars[victim].demo_respawn_timer = 3.0;
+        (s0, s1)
+    }
+
+    fn pay(p: DemoParams, (s0, s1): (StateView, StateView)) -> Vec<f64> {
+        let mut d = Demo::new(p);
+        d.reset(&s0);
+        d.get_rewards(&s1)
+    }
+
+    #[test]
+    fn last_man_own_half_demo_is_scaled_and_teammate_demo_costs() {
+        let p = DemoParams { victim_punishment: 0.5, last_man_own_half_scale: 0.3, teammate_demo_negative: true, ..DemoParams::default() };
+        assert!(demo_step(-2000.0, 0.0, 1, 1).1.cars[1].is_demoed(), "fixture: victim demoed");
+        // Last man (teammate further up) in own half: 0.3x; victim -0.5.
+        let r = pay(p.clone(), demo_step(-2000.0, 0.0, 1, 1));
+        assert!((r[0] - 0.3).abs() < 1e-9 && (r[1] + 0.5).abs() < 1e-9, "{r:?}");
+        // Teammate deeper: full pay.
+        assert!((pay(p.clone(), demo_step(-2000.0, -4000.0, 1, 1))[0] - 1.0).abs() < 1e-9);
+        // Last man but in the attacking half: full pay.
+        assert!((pay(p.clone(), demo_step(500.0, 1000.0, 1, 1))[0] - 1.0).abs() < 1e-9);
+        // Demoing a teammate (car 2) costs the attacker.
+        assert!((pay(p.clone(), demo_step(0.0, 200.0, 2, 0))[0] + 1.0).abs() < 1e-9);
+        // Defaults: older behaviour (full pay, teammate demo pays).
+        assert!((pay(DemoParams::default(), demo_step(-2000.0, 0.0, 1, 1))[0] - 1.0).abs() < 1e-9);
+        assert!((pay(DemoParams::default(), demo_step(0.0, 200.0, 2, 0))[0] - 1.0).abs() < 1e-9);
     }
 }
 

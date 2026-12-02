@@ -2168,6 +2168,14 @@ fn main() {
             args.get(4).map_or(8, |t| t.parse().expect("threads")),
             args.get(5).map(Path::new),
         ),
+        // V2c: RocketGPU demo-credit smoke (src/sim_parity.rs); on a CUDA build the batch path is the CUDA kernel.
+        "sim-parity" => match indococo_bot::sim_parity::supersonic_demo_check() {
+            Ok(r) => println!("{r}SIM_PARITY OK"),
+            Err(r) => {
+                println!("{r}SIM_PARITY FAIL");
+                std::process::exit(1);
+            }
+        },
         "megabyte-obs" => megabyte_obs(Path::new(arg(1)), Path::new(arg(2))),
         "megabyte-h2h" => megabyte_h2h(
             Path::new(arg(1)),
@@ -3194,6 +3202,22 @@ mod tests {
         assert!((total(&a) - total(&b)).abs() < 1e-5);
         let cd: Vec<_> = b.state_setters.iter().filter(|s| s.kind.label() == "chain_dash").map(|s| s.weight).collect();
         assert_eq!(cd, [0.08]);
+    }
+
+    /// V2c train template: V2b's locks (macro, wheels) with the V2c start states; total 1.0; the mix builds.
+    #[test]
+    fn v2c_train_template_parses() {
+        let text = fill_train_placeholders(include_str!("../../experiments/train_v2c.toml"));
+        assert!(!text.contains('@'), "unfilled placeholder");
+        let c: TrainConfig = toml::from_str(&text).expect("train_v2c.toml");
+        assert!(c.dash_macro && c.obs_wheels);
+        let total: f32 = c.state_setters.iter().map(|s| s.weight).sum();
+        assert!((total - 1.0).abs() < 1e-5, "{total}");
+        let labels: Vec<_> = c.state_setters.iter().map(|s| s.kind.label()).collect();
+        for l in ["angled_slow_start", "recovery", "demo_chase", "chain_dash", "kickoff"] {
+            assert!(labels.contains(&l), "{l} missing: {labels:?}");
+        }
+        let _mix = indococo_bot::setters::build_mix::<indococo_bot::env::SharedInfo>(&c.state_setters);
     }
 
     /// TM11 train template: per-mode shares match the §2 table; replay is

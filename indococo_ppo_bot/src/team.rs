@@ -109,6 +109,9 @@ pub struct DoubleCommitParams {
     pub radius: f64,
     /// Both cars closing on the ball at least this fast (uu/s).
     pub min_approach: f64,
+    /// V2c: the `double_commit` term charges nobody on a team facing a real shot ([`save_emergency`]): two cars
+    /// may challenge a ball headed into their net. Off by default (older configs unchanged).
+    pub save_exempt: bool,
 }
 
 impl Default for DoubleCommitParams {
@@ -116,8 +119,21 @@ impl Default for DoubleCommitParams {
         Self {
             radius: 600.0,
             min_approach: 300.0,
+            save_exempt: false,
         }
     }
+}
+
+/// V2c save exemption: the ball is in `team`'s defensive third, moving toward that team's goal line faster than
+/// 500 uu/s and would reach it within 1.5 s (straight-line, no gravity / bounce).
+#[must_use]
+pub fn save_emergency(state: &StateView, team: u8) -> bool {
+    // blue (team 0) attacks +y, so it defends -y
+    let own = if team == 0 { -1.0 } else { 1.0 };
+    let b = &state.ball;
+    let depth = own * b.pos.y; // toward own goal line, 5120 = on it
+    let toward = own * b.vel.y;
+    depth > crate::consts::BACK_WALL_Y / 3.0 && toward > 500.0 && (crate::consts::BACK_WALL_Y - depth) / toward < 1.5
 }
 
 /// Per car: it and at least one teammate are within `radius` of the ball

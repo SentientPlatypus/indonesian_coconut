@@ -37,8 +37,7 @@ pub mod speed;
 pub mod state;
 pub mod team;
 pub mod team_setters;
-#[cfg(test)]
-mod sim_parity;
+pub mod sim_parity;
 #[cfg(all(test, feature = "train"))]
 mod chain_feasibility;
 

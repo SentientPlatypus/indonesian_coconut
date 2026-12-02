@@ -4,7 +4,9 @@
 //! Root cause found with it: RocketGPU's demo branch returned before setting the hitter's bump cooldown, so the
 //! trainer (which credits a demo via the hitter's `bump_cooldown_victim`) saw demos_against but never demos.
 //! Run: `cargo test --release --features torch,ripple --lib sim_parity -- --nocapture` (KWI47_NOEVENTS=1 for the
-//! trainer's event-derive path).
+//! trainer's event-derive path), or on any built binary `indococo-train sim-parity` (the same check via
+//! [`supersonic_demo_check`]; on a CUDA build the batch path runs the CUDA step kernel, so it is the few-second GPU
+//! smoke without a separate test build).
 use crate::events::StepEvents;
 use crate::state::StateView;
 use rlgymppo::rlgym::GameState;
@@ -144,6 +146,24 @@ pub fn run_batch(x0: f32, speed: f32, steps: u32, trace: bool) -> Outcome {
         }
     }
     o
+}
+
+/// `sim_parity_supersonic_demo`'s assertions as a callable check (the `sim-parity` subcommand): Ok(report) when both
+/// scenarios demo on the arena and batch paths and the hitter is credited, Err(report) otherwise.
+pub fn supersonic_demo_check() -> Result<String, String> {
+    let noev = std::env::var("KWI47_NOEVENTS").unwrap_or_default();
+    let mut rep = String::new();
+    let mut ok = true;
+    for &(x0, speed, steps) in &[(-1200.0f32, 2290.0f32, 8u32), (-4000.0, 1400.0, 30)] {
+        let ar = run_arena(x0, speed, steps);
+        let ba = run_batch(x0, speed, steps, std::env::var("SIM_PARITY_TRACE").is_ok());
+        rep += &format!("x0 {x0} v0 {speed} KWI47_NOEVENTS={noev:?}\n  arena {ar:?}\n  batch {ba:?}\n");
+        ok &= ar.victim_demoed && ar.victim_demoed == ba.victim_demoed;
+        for o in [ar, ba] {
+            ok &= o.trainer_demo == 1 && o.trainer_demoed == 1 && o.hitter_victim_after == Some(1);
+        }
+    }
+    if ok { Ok(rep) } else { Err(rep) }
 }
 
 #[cfg(test)]
