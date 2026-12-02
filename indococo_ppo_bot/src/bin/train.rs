@@ -2698,8 +2698,11 @@ const TICK_SKIP_NF: u32 = indococo_bot::nectofam::TICK_SKIP;
 
 /// Spacing analysis: with `TRAJ_DUMP=<prefix>`, `h2h` and `nexto-h2h` /
 /// `necto-h2h` workers write one JSON line per policy step (ball, every car:
-/// team, pos, vel, boost, demoed, cumulative ball touches) to
-/// `<prefix>.<tag>.<seed>.jsonl`, read by `tools/team_spacing.py`.
+/// team, pos, vel, boost, demoed, cumulative ball touches, then forward and up
+/// unit vectors from the sim rot mat) to `<prefix>.<tag>.<seed>.jsonl`, read by
+/// `tools/team_spacing.py`. Extra rotation fields are appended so older readers
+/// that use indices 0–9 keep working. Convert to an RLViser episode with
+/// `tools/rlviser/traj_to_episode.py`.
 type TrajW = Option<std::io::BufWriter<std::fs::File>>;
 fn traj_writer(tag: &str, seed: u64) -> TrajW {
     let p = std::env::var("TRAJ_DUMP").ok()?;
@@ -2709,9 +2712,13 @@ fn traj_line(w: &mut TrajW, gid: usize, a_team: u8, v: &StateView, done: bool) {
     use std::io::Write;
     let Some(f) = w.as_mut() else { return };
     let r = |x: f64| x.round();
+    let ru = |x: f64| (x * 10000.0).round() / 10000.0; // unit vectors, 4 dp
     let cars: Vec<_> = v.cars.iter().map(|c| serde_json::json!([
         c.team, r(c.pos.x), r(c.pos.y), r(c.pos.z), r(c.vel.x), r(c.vel.y), r(c.vel.z),
         (c.boost * 100.0).round() / 100.0, u8::from(c.is_demoed()), c.ball_touches,
+        // shortcut: append sim forward/up so RLViser / record-plays get real rotation (V2c);
+        // older readers stop at index 9.
+        ru(c.forward.x), ru(c.forward.y), ru(c.forward.z), ru(c.up.x), ru(c.up.y), ru(c.up.z),
     ])).collect();
     let b = &v.ball;
     let s = if done { v.scoring_team().map_or(-1, i64::from) } else { -1 };

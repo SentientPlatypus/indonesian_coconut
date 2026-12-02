@@ -5416,3 +5416,12 @@ A 35 s clip takes 47 s wall time (12 s start-up), ~23 CPU-s and 0.33 MB, and the
 ffmpeg `drawtext` (they also stay in the episode JSON as a sidecar). Sample: `/workspace/v3_design/viewer/rlviser/`.
 Per 100M chunk (6 clips x 30 s): ~5 min wall time at ~0.5 core and ~2 MB, with no GPU and no SPS cost. The custom three.js
 arena is dropped.
+
+**Viewer rotation fix (Gene t446u, 2026-12-02):** the first clip had every car facing backward. The replay
+export flipped world X and applied the usual quaternion map `(x,-y,-z,w)`, which is the similarity `S R S`
+and points the RocketSim forward axis at `-S f` (180° from the flipped velocity). Kickoff blue (y = −3840)
+faced −Y (own goal). Fix: after that map, compose 180° about the car's up axis (`q * (0,0,1,0)`), so forward
+is `S f` and the basis stays a proper rotation. Re-exported from the replay's own quaternions. Alignment on
+the 35 s segment, on-ground and speed > 500 uu/s (n=270): mean 7.8°, p50 3.8°, p90 14.2°, 90.4% within 15°
+(the tail is sharp powerslides, not a leftover 180°). Sim episodes skip this conversion: `TRAJ_DUMP` now
+dumps the sim forward and up. Clip: `/workspace/v3_design/viewer/rlviser/rlviser_replay_clip.mp4`.

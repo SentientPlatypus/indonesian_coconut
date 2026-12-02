@@ -192,7 +192,10 @@ KWI-48 full-GPU obs kernel do not apply the macro / wheel obs.
   `time_to_possession_s_{a,b}` (`h2h_counters::PossessionClock`: mean seconds from losing the ball, meaning an opponent touch
   or the kickoff, to the side's next touch). `N_H2H` is 69.
 - Recent-plays viewer (planned): a CPU recorder at chunk boundaries writes episodes, and RLViser renders them to MP4
-  headless on EC2 (Xvfb + Mesa lavapipe Vulkan, no GPU) with a burned-in reward overlay.
+  headless on EC2 (Xvfb + Mesa lavapipe Vulkan, no GPU) with a burned-in reward overlay. Car rotation comes from the
+  sim (`TRAJ_DUMP` now appends each car's forward and up; `tools/rlviser/traj_to_episode.py`). Replay segments use
+  `tools/rlviser/replay_rotation.py` (Unreal quat → RocketSim: X-flip, then 180° about car up — without that last step
+  cars face backward).
 
 ## Train
 
