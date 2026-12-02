@@ -5704,3 +5704,26 @@ index 0000000..19e624d
 +        (r, e)
 +    }
 +}
+diff --git a/include/rocketgpu/detail/step/triangle_and_carcar.hpp b/include/rocketgpu/detail/step/triangle_and_carcar.hpp
+--- a/include/rocketgpu/detail/step/triangle_and_carcar.hpp
++++ b/include/rocketgpu/detail/step/triangle_and_carcar.hpp
+@@ -2951,6 +2951,10 @@
+             if (cal_is_demo) {
+                 DemolishCar(victim, mutator, tick_dt);
+                 RecordCarHit(hitter, hitter_id, victim_id, true);
++                // V2c: RocketSim sets the hitter's bump cooldown on a demo too (Arena car-car callback); without it
++                // the trainer never credits the demoer (StepEvents.demo reads bump_cooldown_victim).
++                hitter.car_contact.other_car_id = victim_id;
++                hitter.car_contact.cooldown_timer = mutator.bump_cooldown_time;
+                 if (mutator.physics_events.windows) {
+                     PhysicsEvent event;
+                     event.type = PhysicsEventType::CarBump;
+@@ -2998,6 +3002,8 @@
+         if (cal_is_demo) {
+             DemolishCar(victim, mutator, tick_dt);
+             RecordCarHit(hitter, hitter_id, victim_id, true);
++            hitter.car_contact.other_car_id = victim_id;  // V2c: as above (RocketSim parity)
++            hitter.car_contact.cooldown_timer = mutator.bump_cooldown_time;
+             if (mutator.physics_events.windows) {
+                 PhysicsEvent event;
+                 event.type = PhysicsEventType::CarBump;

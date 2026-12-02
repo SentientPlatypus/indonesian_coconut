@@ -1,4 +1,4 @@
-//! Named layout of the 59-slot `h2h` counter array in `src/bin/train.rs`.
+//! Named layout of the 69-slot `h2h` counter array in `src/bin/train.rs`.
 //!
 //! The train binary still writes and reads raw indices (`tot[9 + k]`, …).
 //! Wiring [`H2hCounters`] into `h2h` / `h2h_worker` is deferred until after
@@ -7,7 +7,7 @@
 //! later mechanical swap can be checked.
 
 /// Length of the `h2h_worker` output array (`train.rs` `N_H2H`).
-pub const N_H2H: usize = 59;
+pub const N_H2H: usize = 69;
 
 /// One named field of the `h2h` counter array.
 ///
@@ -46,7 +46,7 @@ impl H2hField {
     }
 }
 
-/// The 59-slot `h2h` layout, one entry per named field.
+/// The 69-slot `h2h` layout, one entry per named field.
 ///
 /// Index map (matches `h2h` JSON / `h2h_worker` writes in `train.rs`):
 /// 0 wins, 1 losses, 2 draws, 3–4 resets a/b, 5–6 uses a/b, 7–8 demos_against
@@ -57,7 +57,9 @@ impl H2hField {
 /// deep_last_man, 33–34 spacing_steps, 35–36 role_swaps, 37–38 touch_first,
 /// 39–40 touch_second, 41–42 touch_last, 43–44 no_challenger, 45–46
 /// opp_ball_own_half, 47–48 touches, 49–50 car_steps, 51–52 depth_count,
-/// 53–54 deepest_car_depth (sum), 55–56 bumps, 57–58 demos.
+/// 53–54 deepest_car_depth (sum), 55–56 bumps, 57–58 demos, 59–60 wavedashes,
+/// 61–62 chain_dashes, 63–64 regain_steps (sum), 65–66 regains, 67–68 all_car_steps
+/// (V2c: every mode, kickoffs included).
 pub const H2H_FIELDS: &[H2hField] = &[
     H2hField::shared("wins", 0),
     H2hField::shared("losses", 1),
@@ -91,6 +93,11 @@ pub const H2H_FIELDS: &[H2hField] = &[
     H2hField::sides("deepest_car_depth", 53),
     H2hField::sides("bumps", 55),
     H2hField::sides("demos", 57),
+    H2hField::sides("wavedashes", 59),
+    H2hField::sides("chain_dashes", 61),
+    H2hField::sides("regain_steps", 63),
+    H2hField::sides("regains", 65),
+    H2hField::sides("all_car_steps", 67),
 ];
 
 /// Named `h2h` counters, one field per metric. Convertible to and from the
@@ -129,6 +136,11 @@ pub struct H2hCounters {
     pub deepest_car_depth: [u64; 2],
     pub bumps: [u64; 2],
     pub demos: [u64; 2],
+    pub wavedashes: [u64; 2],
+    pub chain_dashes: [u64; 2],
+    pub regain_steps: [u64; 2],
+    pub regains: [u64; 2],
+    pub all_car_steps: [u64; 2],
 }
 
 impl H2hCounters {
@@ -169,6 +181,11 @@ impl H2hCounters {
             deepest_car_depth: side(53),
             bumps: side(55),
             demos: side(57),
+            wavedashes: side(59),
+            chain_dashes: side(61),
+            regain_steps: side(63),
+            regains: side(65),
+            all_car_steps: side(67),
         }
     }
 
@@ -235,12 +252,66 @@ impl H2hCounters {
         tot[56] = self.bumps[1];
         tot[57] = self.demos[0];
         tot[58] = self.demos[1];
+        for (i, s) in [self.wavedashes, self.chain_dashes, self.regain_steps, self.regains, self.all_car_steps]
+            .into_iter()
+            .enumerate()
+        {
+            tot[59 + 2 * i] = s[0];
+            tot[60 + 2 * i] = s[1];
+        }
         tot
+    }
+}
+
+/// V2c time-to-possession: when one side touches the ball, the other side's clock starts (unless it is already
+/// running); the side's next touch stops it and adds the elapsed steps to `regain_steps`. A new episode starts
+/// both clocks (the kickoff counts as a loose ball).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PossessionClock {
+    since: [Option<u64>; 2],
+}
+
+impl PossessionClock {
+    #[must_use]
+    pub fn new() -> Self {
+        Self { since: [Some(0); 2] }
+    }
+
+    /// One step; `touched[k]` = side k touched the ball this step. Returns `(side, steps)` per finished regain.
+    pub fn step(&mut self, touched: [bool; 2]) -> Vec<(usize, u64)> {
+        let mut out = Vec::new();
+        for s in self.since.iter_mut().flatten() {
+            *s += 1;
+        }
+        for k in 0..2 {
+            if touched[k] {
+                if let Some(s) = self.since[k].take() {
+                    out.push((k, s));
+                }
+                if !touched[1 - k] {
+                    self.since[1 - k].get_or_insert(0);
+                }
+            }
+        }
+        out
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn possession_clock_times_regains() {
+        let mut c = super::PossessionClock::new();
+        assert_eq!(c.step([false, false]), vec![]);
+        assert_eq!(c.step([true, false]), vec![(0, 2)]); // kickoff: side 0 first after 2 steps
+        assert_eq!(c.step([true, false]), vec![]); // side 0 keeps it; side 1's clock still runs from the kickoff
+        assert_eq!(c.step([false, false]), vec![]);
+        assert_eq!(c.step([false, true]), vec![(1, 5)]); // side 1's first touch, 5 steps after the kickoff
+        assert_eq!(c.step([true, true]), vec![(0, 1)]); // 50/50: side 0 regains, both clocks stopped
+        assert_eq!(c.step([false, true]), vec![]); // side 0's clock starts
+        assert_eq!(c.step([true, false]), vec![(0, 1)]);
+    }
+
     use super::*;
 
     /// Every slot 0..N_H2H is claimed by exactly one field (no overlap, no
@@ -288,5 +359,6 @@ mod tests {
         assert_eq!(named.deepest_car_depth, [54 * 3, 55 * 3]);
         assert_eq!(named.bumps, [56 * 3, 57 * 3]);
         assert_eq!(named.demos, [58 * 3, 59 * 3]);
+        assert_eq!(named.all_car_steps, [68 * 3, 69 * 3]);
     }
 }

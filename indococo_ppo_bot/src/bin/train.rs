@@ -3899,7 +3899,7 @@ mod role_metric_tests {
 
     #[test]
     fn n_h2h_in_sync() {
-        assert_eq!(N_H2H, 59);
+        assert_eq!(N_H2H, 69);
         assert_eq!(N_H2H, indococo_bot::h2h_counters::N_H2H);
     }
 }
@@ -3921,7 +3921,7 @@ fn h2h_role_params() -> indococo_bot::team::RoleParams {
     h2h_role_params_from(std::env::var("H2H_REWARD_CONFIG").ok().as_deref())
 }
 
-const N_H2H: usize = 59;
+const N_H2H: usize = 69;
 
 fn h2h(a: &Path, b: &Path, games: usize, threads: usize) {
     init_from_default(true).expect("load collision meshes");
@@ -3957,6 +3957,15 @@ fn h2h(a: &Path, b: &Path, games: usize, threads: usize) {
         "bumps_a": tot[55], "bumps_b": tot[56], "demos_a": tot[57], "demos_b": tot[58],
         "roles": serde_json::to_value(&roles).expect("roles"),
     });
+    // V2c: every mode (1v1 too). Per car-minute of game time (kickoffs included); time to possession = mean seconds
+    // from losing the ball (an opponent touch, or the kickoff) to the side's next touch.
+    for (k, s) in ["a", "b"].into_iter().enumerate() {
+        let car_min = tot[67 + k] as f64 / (120.0 / 8.0 * 60.0);
+        out[format!("demos_per_car_min_{s}")] = (tot[57 + k] as f64 / car_min.max(1e-9)).into();
+        out[format!("wavedashes_per_car_min_{s}")] = (tot[59 + k] as f64 / car_min.max(1e-9)).into();
+        out[format!("chain_dashes_per_car_min_{s}")] = (tot[61 + k] as f64 / car_min.max(1e-9)).into();
+        out[format!("time_to_possession_s_{s}")] = (tot[63 + k] as f64 / tot[65 + k].max(1) as f64 / 15.0).into();
+    }
     // TM1 team metrics (team modes only): per side a / b.
     if indococo_bot::obs::team_size() > 1 {
         let steps = tot[19].max(1) as f64;
@@ -4015,6 +4024,8 @@ fn h2h_worker(mix: &[WeightedSetter], a: &Path, b: &Path, games: usize, seed: u6
         roles: indococo_bot::team::RoleTracker,
         live: bool,
         gid: usize,
+        dash: indococo_bot::rewards::chain_dash::ChainDashTracker,
+        clock: indococo_bot::h2h_counters::PossessionClock,
     }
     let mut traj = traj_writer("h2h", seed);
     let mut new_game = |k: usize, started: &mut usize| -> G {
@@ -4034,7 +4045,10 @@ fn h2h_worker(mix: &[WeightedSetter], a: &Path, b: &Path, games: usize, seed: u6
         let gid = *started;
         *started += 1;
         let roles = indococo_bot::team::RoleTracker::new(roles.clone());
-        G { env, state, obs, prev, a_team: (k % 2) as u8, uses, touches, roles, live, gid }
+        let mut dash = indococo_bot::rewards::chain_dash::ChainDashTracker::default();
+        dash.reset(&prev);
+        let clock = indococo_bot::h2h_counters::PossessionClock::new();
+        G { env, state, obs, prev, a_team: (k % 2) as u8, uses, touches, roles, live, gid, dash, clock }
     };
     let mut gs: Vec<G> = (0..ENVS).map(|k| new_game(k, &mut started)).collect();
     while gs.iter().any(|g| g.live) {
@@ -4074,6 +4088,20 @@ fn h2h_worker(mix: &[WeightedSetter], a: &Path, b: &Path, games: usize, seed: u6
                 }
                 out[55 + side] += u64::from(events[i].bump);
                 out[57 + side] += u64::from(events[i].demo);
+                out[67 + side] += 1;
+            }
+            // V2c: wavedash / chain landings (the trainer's detector) and time to possession, every mode.
+            for (i, l) in g.dash.step(&view).into_iter().enumerate() {
+                if let Some(l) = l {
+                    let side = usize::from(view.cars[i].team != g.a_team);
+                    out[59 + side] += 1;
+                    out[61 + side] += u64::from(l.chain > 0);
+                }
+            }
+            let touched = [0, 1].map(|s| view.cars.iter().any(|c| usize::from(c.team != g.a_team) == s && c.ball_touches > 0));
+            for (side, steps) in g.clock.step(touched) {
+                out[63 + side] += steps;
+                out[65 + side] += 1;
             }
             if view.cars.len() > 2 {
                 let te = g.touches.step(&view);

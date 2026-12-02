@@ -37,6 +37,10 @@ pub mod speed;
 pub mod state;
 pub mod team;
 pub mod team_setters;
+#[cfg(test)]
+mod sim_parity;
+#[cfg(all(test, feature = "train"))]
+mod chain_feasibility;
 
 /// Collection-thread CUDA stream used when `async_collect` is on.
 /// Registered with `rlgymppo::set_collect_stream_hook`.
