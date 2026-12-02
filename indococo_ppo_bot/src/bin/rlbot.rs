@@ -7,7 +7,7 @@
 //!   `INDOCOCO_TEAM_MODEL`), default `tm2`.
 //!
 //! A model name is a directory under `weights/` next to the executable
-//! holding `actor.bpk` (`weights/st25`, `weights/tm2`); anything containing
+//! holding `actor.bpk` (`weights/v2b` in the pack; also `st25`/`tm2` if present); anything containing
 //! a path separator is taken as a checkpoint directory path instead.
 //! `INDOCOCO_WEIGHTS` (a checkpoint directory) overrides both choices.
 //!
@@ -22,7 +22,7 @@
 //! `--dash-macro` sets `RLGYMPPO_DASH_MACRO=1` (ts8 1-tick jump release, same
 //! trigger as the V2 trainer). `--obs-wheels` sets `INDOCOCO_OBS_WHEELS=1`
 //! (partial wheel contact in the on_ground column; obs width stays 270).
-//! The `rlbot_indococo_v2` pack passes both and plays `weights/v2b`.
+//! The `rlbot_indococo_ppo` pack on this branch passes both and plays `weights/v2b`.
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};

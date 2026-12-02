@@ -693,10 +693,10 @@ ST20r did not do its job.
 | **TM10 final (previous team_best)** | `exp_TM10/checkpoints/1795503212` | 57957.2M | user-approved 2026-11-24 9:18 AM ET; superseded 2026-11-28. `checkpoints_to_test/tm10_57957M.bpk`. BT pin for TM12, TM13, and the running TM14 (h2h stays vs TM10). |
 | **TM12 final (not promoted)** | `exp_TM12/checkpoints/1795745739` | 62957.3M | official finals 2026-11-26 9:57 PM ET; gate failed (h2h mean 0.5159 < 0.52). `checkpoints_to_test/tm12_62957M.bpk`. |
 | **TM13 last ckpt (not promoted)** | `exp_TM13/checkpoints/1795877497` | 62957.3M | end-of-run mid 2026-11-28: Galactus 0.17/0.145, h2h vs TM10 0.54/0.553, Nexto 0.705/0.62, score 0.4782. `checkpoints_to_test/tm13_62957M.bpk`. Distinct from team_best above. |
-| **V2b final (not promoted)** | `exp_V2/checkpoints/1796211465` | 67386.2M | finished 2026-12-02 6:39 AM ET at the 5B cap (dash macro, wheel obs, chain_dash 40, vel_ball_to_goal 6). Last mid vs TM13 (104 g): 1v1 70.2% (73-31), 2v2 68.3% (71-33), 3v3 67.3% (70-34). `checkpoints_to_test/v2b_67386M.bpk`; play in `rlbot_indococo_v2/`. team_best stays TM13. |
+| **V2b final (not promoted)** | `exp_V2/checkpoints/1796211465` | 67386.2M | finished 2026-12-02 6:39 AM ET at the 5B cap (dash macro, wheel obs, chain_dash 40, vel_ball_to_goal 6). Last mid vs TM13 (104 g): 1v1 70.2% (73-31), 2v2 68.3% (71-33), 3v3 67.3% (70-34). `checkpoints_to_test/v2b_67386M.bpk`; play in `rlbot_indococo_ppo/`. team_best stays TM13. |
 | **TM14 final (not promoted)** | `exp_TM14/checkpoints/1795959693` | 65386.1M | finals 2026-11-29 9:23 AM ET: GCO (TM14b from 63,909.2M: GCO + chain_dash 40, overlap on, c04a547); h2h vs TM10 0.593/0.557, Galactus 0.137/0.098, Nexto 0.688/0.613, gate passed (score 0.4795) but team_best kept at TM13. `checkpoints_to_test/tm14_65386M.bpk`. |
 
-The RLBot pack still ships TM2 as the default 2v2/3v3 model (`weights/tm2`); changing that is a pack decision, not done here.
+The RLBot pack on this branch (`../rlbot_indococo_ppo/`) ships V2b as the default in every mode (`weights/v2b`, dash macro and wheel obs on).
 
 ST25 is the current best (manual promote, user-approved 2026-11-11 12:16 PM ET).
 Selected checkpoint `exp_ST25/checkpoints/1794413355` at 20727.5M, continued from ST24's
@@ -954,12 +954,11 @@ After each run's finals, `st_launch.sh` runs the same tool detached into `~/ippo
 
 `../rlbot_indococo_ppo/` holds `bot.toml`, `loadout.toml`, the binaries
 (`indococo-rlbot` for Linux, `indococo-rlbot.exe` for Windows), and
-`weights/actor.bpk`. To refresh the weights, copy `actor.bpk` from a
-checkpoint into `weights/`. To point at another checkpoint directory instead,
-set `INDOCOCO_WEIGHTS`. The binaries (rebuilt for FR8) read the actor's
-input width at startup: 92-input weights (FR7 and older) run the base obs,
-106-input weights (FR8 checkpoints) the extended obs. It prints
-`indococo-rlbot: actor input N, extended obs B` on startup.
+`weights/v2b/actor.bpk`. `bot.toml` runs V2b in 1v1 / 2v2 / 3v3 with
+`--dash-macro --obs-wheels`. To try another checkpoint, copy `actor.bpk`
+into `weights/<name>/` and pass `--1v1 <name> --team <name>`, or set
+`INDOCOCO_WEIGHTS`. The binaries read the actor's input width at startup
+(92, 106, team-ext 235, team-ext + prediction 270).
 
 ## Not ported or differences
 

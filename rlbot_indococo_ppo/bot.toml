@@ -3,20 +3,19 @@
 name = "Indonesian Coconut (indococo-ppo)"
 loadout_file = "loadout.toml"
 root_dir = ""
-# 1v1 plays ST25 (weights/st25), 2v2/3v3 play TM2 (weights/tm2).
-# To play TM2 in 1v1 too, pick "Indonesian Coconut TM2" (tm2.bot.toml)
-# or add "--1v1 tm2" here.
-run_command = "indococo-rlbot.exe --1v1 st25 --team tm2"
-run_command_linux = "./indococo-rlbot --1v1 st25 --team tm2"
+# V2b (67386.2M): one policy for 1v1 / 2v2 / 3v3 (weights/v2b).
+# Dash macro and wheel-contact obs match training.
+run_command = "indococo-rlbot.exe --1v1 v2b --team v2b --dash-macro --obs-wheels"
+run_command_linux = "./indococo-rlbot --1v1 v2b --team v2b --dash-macro --obs-wheels"
 agent_id = "indonesian_coconut/indococo_ppo"
 
 [details]
 description = """
 PPO bot on the indococo-ppo Rust framework (RocketSim + Burn).
-1v1: ST25 (20.7B steps). 2v2/3v3: TM2 team model (26.1B steps).
+V2b (67,386.2M steps): one policy for 1v1, 2v2 and 3v3, with the ts8 dash macro and wheel-contact obs.
 Native binary with Burn CPU inference; no Python. See README.md for the model flags.
 """
-source_link = "https://github.com/SentientPlatypus/indonesian_coconut/tree/indococo-ppo"
+source_link = "https://github.com/SentientPlatypus/indonesian_coconut/tree/indococo-ppo-V2"
 developer = "SentientPlatypus"
 language = "Rust"
 tags = ["1v1", "teamplay"]

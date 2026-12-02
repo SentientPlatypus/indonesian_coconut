@@ -41,6 +41,7 @@ done
 if [[ -n "$bin" ]]; then
   echo "built $bin"
   ls -l "$bin"
+  echo "copy into ../rlbot_indococo_ppo/ to refresh the pack"
 else
   echo "build finished but the binary was not found under $CARGO_TARGET_DIR" >&2
   exit 1
