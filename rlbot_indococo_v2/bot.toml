@@ -1,0 +1,20 @@
+#:schema https://rlbot.org/schemas/agent.json
+[settings]
+name = "Indonesian Coconut V2b"
+loadout_file = "loadout.toml"
+root_dir = ""
+# V2b (67386.1M): 270-wide team-ext + prediction obs, wheel-contact on_ground column, ts8 dash macro.
+run_command = "indococo-rlbot.exe --1v1 v2b --team v2b --dash-macro --obs-wheels"
+run_command_linux = "./indococo-rlbot --1v1 v2b --team v2b --dash-macro --obs-wheels"
+agent_id = "indonesian_coconut/indococo_v2b"
+
+[details]
+description = """
+V2b final (67,386.1M steps, branch indococo-ppo-V2). One policy for 1v1 / 2v2 / 3v3.
+Native Burn CPU binary; no Python or GPU. See README.md: this pack enables the dash macro
+and wheel-contact obs the policy was trained with. The older rlbot_indococo_ppo pack does not.
+"""
+source_link = "https://github.com/SentientPlatypus/indonesian_coconut/tree/indococo-ppo-V2"
+developer = "SentientPlatypus"
+language = "Rust"
+tags = ["1v1", "teamplay"]

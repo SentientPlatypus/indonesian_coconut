@@ -18,6 +18,11 @@
 //! `--selftest <1|2|3>` runs the same model choice offline for that many
 //! cars per team: a RocketSim match where every car is driven by the
 //! policy, printing the model, obs width and an action summary.
+//!
+//! `--dash-macro` sets `RLGYMPPO_DASH_MACRO=1` (ts8 1-tick jump release, same
+//! trigger as the V2 trainer). `--obs-wheels` sets `INDOCOCO_OBS_WHEELS=1`
+//! (partial wheel contact in the on_ground column; obs width stays 270).
+//! The `rlbot_indococo_v2` pack passes both and plays `weights/v2b`.
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -131,12 +136,16 @@ struct Choice {
     one: String,
     team: String,
     selftest: Option<usize>,
+    dash_macro: bool,
+    obs_wheels: bool,
 }
 
 fn usage() -> ! {
     eprintln!(
-        "usage: indococo-rlbot [--1v1 st25|tm2|<dir>] [--team tm2|<dir>] [--selftest 1|2|3]\n\
-         env: INDOCOCO_1V1_MODEL, INDOCOCO_TEAM_MODEL, INDOCOCO_WEIGHTS (overrides both)\n\
+        "usage: indococo-rlbot [--1v1 st25|tm2|v2b|<dir>] [--team tm2|v2b|<dir>] [--selftest 1|2|3]\n\
+         [--dash-macro] [--obs-wheels]\n\
+         env: INDOCOCO_1V1_MODEL, INDOCOCO_TEAM_MODEL, INDOCOCO_WEIGHTS (overrides both),\n\
+         RLGYMPPO_DASH_MACRO=1, INDOCOCO_OBS_WHEELS=1\n\
          defaults: --1v1 {DEFAULT_1V1} --team {DEFAULT_TEAM}"
     );
     std::process::exit(2)
@@ -148,6 +157,8 @@ fn parse_args() -> Choice {
         one: env("INDOCOCO_1V1_MODEL", DEFAULT_1V1),
         team: env("INDOCOCO_TEAM_MODEL", DEFAULT_TEAM),
         selftest: None,
+        dash_macro: std::env::var("RLGYMPPO_DASH_MACRO").is_ok_and(|v| v == "1"),
+        obs_wheels: std::env::var("INDOCOCO_OBS_WHEELS").is_ok_and(|v| v == "1"),
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -162,6 +173,8 @@ fn parse_args() -> Choice {
             "--selftest" => {
                 c.selftest = Some(val().parse().ok().filter(|n| (1..=3).contains(n)).unwrap_or_else(|| usage()));
             }
+            "--dash-macro" => c.dash_macro = true,
+            "--obs-wheels" => c.obs_wheels = true,
             "-h" | "--help" => usage(),
             _ => eprintln!("indococo-rlbot: ignoring unknown argument {a:?}"),
         }
@@ -245,8 +258,10 @@ fn choose_model(per_team: usize) -> usize {
     assert!(fixed == &dir, "model already fixed to {} (wanted {})", fixed.display(), dir.display());
     if first {
         eprintln!(
-            "indococo-rlbot: {per_team}v{per_team} -> {} (actor input {width}, extended obs {ext}, team obs {team}, prediction obs {pred})",
-            dir.display()
+            "indococo-rlbot: {per_team}v{per_team} -> {} (actor input {width}, extended obs {ext}, team obs {team}, prediction obs {pred}, obs_wheels {}, dash_macro {})",
+            dir.display(),
+            obs::obs_wheels(),
+            std::env::var("RLGYMPPO_DASH_MACRO").is_ok_and(|v| v == "1")
         );
     }
     width
@@ -299,6 +314,7 @@ fn selftest(per_team: usize) {
     let lookup = LookupNoMask::default();
     let obs_width = V2DefaultObs::default().get_obs_space(&si);
     assert_eq!(obs_width, width, "obs builder width differs from the model");
+    v2_selfcheck(width);
     let n_actions = lookup.get_action_space(&si);
     let device = Device::flex();
     let policy = IndococoConfig::load_policy(width, n_actions, &device);
@@ -318,7 +334,7 @@ fn selftest(per_team: usize) {
             hist[a] += 1;
         }
         decisions += actions.len();
-        let res = env.step(&state, &actions);
+        let res = indococo_bot::env::step_env(&mut env, &state, &actions);
         let done = res.is_terminal || res.truncated;
         (state, o) = (res.state, res.obs);
         if done {
@@ -339,8 +355,46 @@ fn selftest(per_team: usize) {
     );
 }
 
+
+/// Width + wheel-obs parity vs the trainer's `obs::wheel_fraction` / `on_ground` column
+/// (same `V2DefaultObs` the PPO run used). Does not change obs width.
+fn v2_selfcheck(width: usize) {
+    use rlgymppo_utils::rlgym::rocketsim::CarState;
+    use rlgymppo_utils::rlgym::Obs as _;
+    assert_eq!(
+        [obs::wheel_fraction(0), obs::wheel_fraction(1), obs::wheel_fraction(2), obs::wheel_fraction(3), obs::wheel_fraction(4)],
+        [0.0, 0.25, 0.5, 1.0, 1.0]
+    );
+    if !obs::obs_wheels() {
+        return;
+    }
+    assert_eq!(width, obs::PRED_OBS_SIZE, "V2b is a 270-wide pred-obs net; got {width}");
+    // Build one ego obs from a fixed car and check the on_ground column (index 1 in car_obs / flags after
+    // invert? car_obs starts with ... look at obs.rs). We compare flags-derived value through the public helper.
+    let mut grounded = CarState::default();
+    grounded.set_contact_flags(true, [true; 4]);
+    assert_eq!(obs::on_ground_value(&grounded, true), 1.0);
+    let mut partial = CarState::default();
+    partial.set_contact_flags(false, [true, true, false, false]);
+    assert_eq!(obs::on_ground_value(&partial, false), 0.5);
+    let mut air = CarState::default();
+    air.set_contact_flags(false, [false; 4]);
+    air.phys.pos.z = 200.0;
+    assert_eq!(obs::on_ground_value(&air, false), 0.0);
+    // The pack and the trainer share V2DefaultObs: a 270-wide build_obs on an empty SharedInfo must match width.
+    let si = SharedInfo::default();
+    assert_eq!(V2DefaultObs::default().get_obs_space(&si), width);
+}
+
 fn main() {
     let choice = parse_args();
+    // SAFETY: before any thread or the OnceLock flags in obs_wheels / dash_macro are read.
+    if choice.dash_macro {
+        unsafe { std::env::set_var("RLGYMPPO_DASH_MACRO", "1") };
+    }
+    if choice.obs_wheels {
+        unsafe { std::env::set_var("INDOCOCO_OBS_WHEELS", "1") };
+    }
     let selftest_n = choice.selftest;
     assert!(CHOICE.set(choice).is_ok());
     if let Some(n) = selftest_n {

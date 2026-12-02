@@ -816,7 +816,7 @@ pub fn obs_wheels() -> bool {
     *ON.get_or_init(|| std::env::var("INDOCOCO_OBS_WHEELS").is_ok_and(|v| v == "1"))
 }
 
-fn on_ground_value(c: &CarState, on_ground: bool) -> f32 {
+pub fn on_ground_value(c: &CarState, on_ground: bool) -> f32 {
     if on_ground || !obs_wheels() {
         return f32::from(on_ground);
     }

@@ -11,6 +11,179 @@ index 0f48e18..49551bf 100644
  rustc-hash = "2.1.1"
  thiserror = "2.0.18"
  
+diff --git a/rlgymppo-rlbot/src/agent.rs b/rlgymppo-rlbot/src/agent.rs
+index 165ec26..ace1df3 100644
+--- a/rlgymppo-rlbot/src/agent.rs
++++ b/rlgymppo-rlbot/src/agent.rs
+@@ -92,6 +92,9 @@ pub struct ConfigurablePpoBot<OBS, ACT, SI, CFG: PpoBotConfig = DefaultConfig> {
+     device: Device,
+     held_controls: CarControls,
+     next_decision_frame: Option<u32>,
++    /// When the V2 ts8 dash macro releases jump for one tick, the dodge controls to restore on `dash_restore_frame`.
++    dash_restore: Option<CarControls>,
++    dash_restore_frame: Option<u32>,
+     _config: std::marker::PhantomData<CFG>,
+ }
+ 
+@@ -134,6 +137,8 @@ where
+             device,
+             held_controls: CarControls::default(),
+             next_decision_frame: None,
++            dash_restore: None,
++            dash_restore_frame: None,
+             _config: std::marker::PhantomData,
+         }
+     }
+@@ -141,6 +146,13 @@ where
+     fn tick(&mut self, packet: &GamePacket, packet_queue: &mut PacketQueue) {
+         let frame = packet.match_info.frame_num;
+         let enriched = self.enricher.update(packet).is_ok();
++        // Restore the dodge after the 1-tick jump release (must run before a new infer on this frame).
++        if self.dash_restore_frame.is_some_and(|f| frame >= f) {
++            if let Some(controls) = self.dash_restore.take() {
++                self.held_controls = controls;
++            }
++            self.dash_restore_frame = None;
++        }
+         if enriched
+             && matches!(
+                 packet.match_info.match_phase,
+@@ -151,7 +163,20 @@ where
+                 .next_decision_frame
+                 .is_none_or(|next_frame| frame >= next_frame)
+         {
++            let prev = self.held_controls;
+             self.infer(frame);
++            // V2 dash macro (`RLGYMPPO_DASH_MACRO=1`): same trigger as rlgymppo::dash_macro.
++            // At tick skip 8 a held jump then "jump + dodge" is one long press; releasing jump for one
++            // physics tick (1/120 s) gives Rocket League the press edge the trainer used.
++            if crate::dash_macro::enabled() {
++                if let Some(st) = self.enricher.car_state(self.player_index) {
++                    if crate::dash_macro::wants_release(&prev, &self.held_controls, st) {
++                        self.dash_restore = Some(self.held_controls);
++                        self.held_controls.jump = false;
++                        self.dash_restore_frame = Some(frame.saturating_add(1));
++                    }
++                }
++            }
+         }
+ 
+         packet_queue.push(PlayerInput {
+diff --git a/rlgymppo-rlbot/src/dash_macro.rs b/rlgymppo-rlbot/src/dash_macro.rs
+new file mode 100644
+index 0000000..b1748ca
+--- /dev/null
++++ b/rlgymppo-rlbot/src/dash_macro.rs
+@@ -0,0 +1,97 @@
++//! V2 ts8 dash macro (`RLGYMPPO_DASH_MACRO=1`). Keep the trigger in sync with
++//! `rlgymppo::environment::dash_macro` (same constants and conditions).
++use std::sync::OnceLock;
++
++use rlgymppo_utils::rocketsim::{Arena, CarControls, CarState};
++
++/// Floor dashes only (car rest height 17; a ts8 ground jump is ~40-70 uu up after 8 ticks).
++/// shortcut: fixed height gate, not fit to replays; walls / ceiling dashes do not trigger.
++pub const MAX_Z: f32 = 150.0;
++/// RocketSim dodge deadzone on |pitch| + |yaw| + |roll|.
++pub const DODGE_DEADZONE: f32 = 0.5;
++/// RocketSim `DOUBLEJUMP_MAX_DELAY` (flip window after a jump).
++const FLIP_WINDOW: f32 = 1.25;
++
++pub fn enabled() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| std::env::var("RLGYMPPO_DASH_MACRO").is_ok_and(|v| v == "1"))
++}
++
++/// True when this car's new controls `now` should get a 1-tick jump release before they apply.
++#[must_use]
++pub fn wants_release(prev: &CarControls, now: &CarControls, st: &CarState) -> bool {
++    let flip_left = !st.has_flipped && !st.has_double_jumped && (!st.has_jumped || st.air_time_since_jump < FLIP_WINDOW);
++    now.jump
++        && prev.jump
++        && !st.is_on_ground()
++        && !st.is_demoed
++        && flip_left
++        && st.phys.pos.z < MAX_Z
++        && now.pitch <= 0.0
++        && now.pitch.abs() + now.yaw.abs() + now.roll.abs() >= DODGE_DEADZONE
++}
++
++
++/// Releases jump on every car that [`wants_release`]; returns `(car, controls)` to restore after one tick.
++/// Call after the step's controls are set (`Env::pre_step`) and before any physics tick.
++/// Used by `indococo_bot::env::step_env` in `--selftest` (the live RLBot tick path uses `agent.rs`).
++pub fn release(arena: &mut Arena) -> Vec<(usize, CarControls)> {
++    let mut out = Vec::new();
++    for i in 0..arena.num_cars() {
++        let st = arena.get_car_state(i);
++        let now = *arena.get_car_controls(i);
++        if wants_release(st.prev_controls(), &now, st) {
++            out.push((i, now));
++        }
++    }
++    for &(i, now) in &out {
++        arena.set_car_controls(i, CarControls { jump: false, ..now });
++    }
++    out
++}
++
++/// Puts back the controls [`release`] changed (after the first tick).
++pub fn restore(arena: &mut Arena, released: &[(usize, CarControls)]) {
++    for &(i, c) in released {
++        arena.set_car_controls(i, c);
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn airborne() -> CarState {
++        let mut s = CarState::default();
++        s.phys.pos.z = 60.0;
++        s.has_jumped = true;
++        s.air_time_since_jump = 0.07;
++        s.set_contact_flags(false, [false; 4]);
++        s
++    }
++    fn dodge() -> CarControls {
++        CarControls { jump: true, pitch: -1.0, ..CarControls::DEFAULT }
++    }
++    fn held() -> CarControls {
++        CarControls { jump: true, ..CarControls::DEFAULT }
++    }
++
++    #[test]
++    fn trigger_rules() {
++        let st = airborne();
++        assert!(wants_release(&held(), &dodge(), &st), "jump held, then forward dodge low: release");
++        assert!(!wants_release(&CarControls::DEFAULT, &dodge(), &st), "jump not held: the press edge exists already");
++        assert!(!wants_release(&held(), &CarControls { pitch: 1.0, ..dodge() }, &st), "nose-up (aerial) never");
++        assert!(!wants_release(&held(), &held(), &st), "no direction = double jump / hold, not a dodge");
++        assert!(wants_release(&held(), &CarControls { pitch: 0.0, yaw: 1.0, ..dodge() }, &st), "side dash");
++        let mut high = st;
++        high.phys.pos.z = 400.0;
++        assert!(!wants_release(&held(), &dodge(), &high), "above MAX_Z");
++        let mut used = st;
++        used.has_flipped = true;
++        assert!(!wants_release(&held(), &dodge(), &used), "flip used");
++        let mut late = st;
++        late.air_time_since_jump = 1.3;
++        assert!(!wants_release(&held(), &dodge(), &late), "flip window over");
++    }
++}
+diff --git a/rlgymppo-rlbot/src/lib.rs b/rlgymppo-rlbot/src/lib.rs
+index d0d8f50..e33ccd4 100644
+--- a/rlgymppo-rlbot/src/lib.rs
++++ b/rlgymppo-rlbot/src/lib.rs
+@@ -2,6 +2,7 @@ mod agent;
+ mod controls;
+ 
+ mod state;
++pub mod dash_macro;
+ 
+ pub use agent::{
+     ConfigurablePpoBot, DefaultConfig, PpoBot, PpoBotConfig, RlbotAction, default_checkpoint_path,
 diff --git a/rlgymppo-utils/src/kwi48_dump.rs b/rlgymppo-utils/src/kwi48_dump.rs
 new file mode 100644
 index 0000000..3e49e31
@@ -136,7 +309,7 @@ index e66aac4..42bcc6d 100644
  burn = { version = "0.22.0", features = ["autodiff"] }
  crossterm = { workspace = true, optional = true }
 diff --git a/rlgymppo/src/agent/mod.rs b/rlgymppo/src/agent/mod.rs
-index 470ba74..a09919b 100644
+index 470ba74..c2bfe69 100644
 --- a/rlgymppo/src/agent/mod.rs
 +++ b/rlgymppo/src/agent/mod.rs
 @@ -68,6 +68,26 @@ pub struct Ppo {
@@ -245,15 +418,6 @@ index 470ba74..a09919b 100644
          let PPOOutput {
              log_probs: log_prob,
              values: value_batch,
-@@ -1176,7 +1226,7 @@ impl Ppo {
-             kl: kl_mean,
-             clip_fraction,
-         } = clipped_policy_loss(
--            log_prob,
-+            log_prob.clone(), // refcounted handle; the KL anchor below reads it too
-             action_batch,
-             old_log_probs_batch,
-             advantage_batch,
 @@ -1184,7 +1234,14 @@ impl Ppo {
              self.config.normalize_entropy,
          );

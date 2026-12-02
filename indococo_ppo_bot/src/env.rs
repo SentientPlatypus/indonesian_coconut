@@ -342,21 +342,57 @@ pub type BotEnv = Env<
 /// `BotEnv::step` with the V2 dash macro (`RLGYMPPO_DASH_MACRO=1`: a 1-tick jump release before a low dodge, see
 /// `rlgymppo::environment::dash_macro`), so evals step exactly like the trainer. Macro off = `env.step`.
 pub fn step_env(env: &mut BotEnv, state: &GameState, actions: &[usize]) -> rlgymppo_utils::rlgym::StepResult {
-    use rlgymppo::dash_macro;
-    if !dash_macro::enabled() {
+    if !step_dash_enabled() {
         return env.step(state, actions);
     }
     env.pre_step(state, actions);
-    let released = dash_macro::release(&mut env.arena);
+    let released = step_dash_release(&mut env.arena);
     if released.is_empty() {
         env.step_physics(crate::consts::TICK_SKIP);
     } else {
         env.step_physics(1);
-        dash_macro::restore(&mut env.arena, &released);
+        step_dash_restore(&mut env.arena, &released);
         env.step_physics(crate::consts::TICK_SKIP - 1);
     }
     env.post_step()
 }
+
+#[cfg(feature = "train")]
+fn step_dash_enabled() -> bool {
+    rlgymppo::dash_macro::enabled()
+}
+#[cfg(feature = "train")]
+fn step_dash_release(arena: &mut Arena) -> Vec<(usize, rlgymppo_utils::rlgym::rocketsim::CarControls)> {
+    rlgymppo::dash_macro::release(arena)
+}
+#[cfg(feature = "train")]
+fn step_dash_restore(arena: &mut Arena, released: &[(usize, rlgymppo_utils::rlgym::rocketsim::CarControls)]) {
+    rlgymppo::dash_macro::restore(arena, released)
+}
+
+#[cfg(all(feature = "rlbot", not(feature = "train")))]
+fn step_dash_enabled() -> bool {
+    rlgymppo_rlbot::dash_macro::enabled()
+}
+#[cfg(all(feature = "rlbot", not(feature = "train")))]
+fn step_dash_release(arena: &mut Arena) -> Vec<(usize, rlgymppo_utils::rlgym::rocketsim::CarControls)> {
+    rlgymppo_rlbot::dash_macro::release(arena)
+}
+#[cfg(all(feature = "rlbot", not(feature = "train")))]
+fn step_dash_restore(arena: &mut Arena, released: &[(usize, rlgymppo_utils::rlgym::rocketsim::CarControls)]) {
+    rlgymppo_rlbot::dash_macro::restore(arena, released)
+}
+
+#[cfg(not(any(feature = "train", feature = "rlbot")))]
+fn step_dash_enabled() -> bool {
+    false
+}
+#[cfg(not(any(feature = "train", feature = "rlbot")))]
+fn step_dash_release(_arena: &mut Arena) -> Vec<(usize, rlgymppo_utils::rlgym::rocketsim::CarControls)> {
+    Vec::new()
+}
+#[cfg(not(any(feature = "train", feature = "rlbot")))]
+fn step_dash_restore(_arena: &mut Arena, _released: &[(usize, rlgymppo_utils::rlgym::rocketsim::CarControls)]) {}
 
 pub fn create_env(rewards: &RewardConfig, setters: &[WeightedSetter]) -> BotEnv {
     create_env_sized(rewards, setters, crate::obs::team_size())
@@ -439,6 +475,7 @@ mod tests {
     use crate::rewards::RewardConfig;
     use crate::setters::default_mix;
 
+    #[cfg(feature = "train")]
     mod dash_rules {
         use rlgymppo::dash_macro::wants_release;
         use rlgymppo_utils::rlgym::rocketsim::{CarControls, CarState};
@@ -481,6 +518,7 @@ mod tests {
 
     /// V2 dash macro on a real arena: jump held for one 8-tick step, then "jump + forward" for the next. Without the
     /// macro the hold continues and the car never dodges; with it (1 released tick, 7 pressed) it front-flips.
+    #[cfg(feature = "train")]
     #[test]
     fn dash_macro_turns_held_jump_into_a_dodge() {
         use rlgymppo::dash_macro;

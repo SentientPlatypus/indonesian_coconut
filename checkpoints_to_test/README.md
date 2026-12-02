@@ -14,7 +14,16 @@ Policy weights worth testing, one `<name>.bpk` per checkpoint. New candidates ge
 
 Headless evals use seed 424242, the air-time clamp on (as deployed), a fresh engine per game and mirrored seeds. Pool = 400 games per opponent, win %.
 
-**Current references:** 1v1 BEST is ST25 (`st25_20728M.bpk` below). **team_best** is the TM13 official-finals checkpoint (`tm13_62386M.bpk`, `exp_TM13/checkpoints/1795863914`, 62386.1M, user-approved 2026-11-28 12:28 PM ET, America/New_York). TM11, TM12, the TM13 last checkpoint (`tm13_62957M.bpk`), and the TM14 final (`tm14_65386M.bpk`) were exported and not promoted. The RLBot pack still ships the TM2 final (27275M) as the default 2v2/3v3 model (`weights/tm2`); changing that is a separate pack decision. Every `*.bpk` in this folder should have a heading in this file.
+**Current references:** 1v1 BEST is ST25 (`st25_20728M.bpk` below). **team_best** is the TM13 official-finals checkpoint (`tm13_62386M.bpk`, `exp_TM13/checkpoints/1795863914`, 62386.1M, user-approved 2026-11-28 12:28 PM ET, America/New_York). TM11, TM12, the TM13 last checkpoint (`tm13_62957M.bpk`), the TM14 final (`tm14_65386M.bpk`), and the V2b final (`v2b_67386M.bpk`) were exported and not promoted. The RLBot pack still ships the TM2 final (27275M) as the default 2v2/3v3 model (`weights/tm2`); changing that is a separate pack decision. Every `*.bpk` in this folder should have a heading in this file.
+
+
+### v2b_67386M.bpk
+
+| | |
+|---|---|
+| Lineage | V2b final (PPO from TM13 62386.1M on RocketGPU CUDA, 5B cap; from 63,708.8M: ts8 dash macro, wheel-contact obs, chain_dash reward 40, vel_ball_to_goal 6; 270-wide pred obs), `exp_V2/checkpoints/1796211465` (67386.2M steps). **Not promoted**: team_best stays TM13 62386.1M. Testing notes and flags: [`v2b_67386M.md`](v2b_67386M.md). Play it in-game with [`rlbot_indococo_v2/`](../rlbot_indococo_v2/), not the older pack. |
+| H2H | Last mid-eval vs TM13 (104 g, dash macro + wheels on): 1v1 **70.2%** (73-31), 2v2 **68.3%** (71-33), 3v3 **67.3%** (70-34). V2b-era mid means: 1v1 59.9% (from 65,011.4M), 2v2 61.2%, 3v3 59.8%. One-off 216 g at 64,811.0M: vs TM13 55.6% (120-96), vs Ripple 75.9% (164-52). |
+| md5 / sha256 | `0108578d7775c8da8578708cbc19c4d7` / `4b2e32115f09f8404e667c560a41f541527527badfc6098298ad73f30b29723b` |
 
 ### tm14_65386M.bpk
 

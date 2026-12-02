@@ -75,7 +75,7 @@ Body sections below are in chronological-note order, not run order. This table i
 | TM13 | done; **current team_best** | from TM10, BT=TM10 → last 62957.3M; official finals / promoted 62386.1M | yes (user-approved 2026-11-28 12:28 PM ET); `tm13_62386M.bpk` (promoted), also `tm13_62957M.bpk` (last ckpt, not promoted) | [TM13 results](#tm13-results-team-best--tm13-official-finals-623861m-2026-11-28) |
 | TM14 | training (as of 2026-11-28 12:28 PM ET) | from TM13 `1795863914` (62386.1M), **BT_PIN=TM10** (unchanged by the TM13 promotion; h2h stays vs TM10) | n/a | [TM14 cross-exam](#tm14--cross-exam-note-gco-goal--concede-only-after-a-500m-anneal-staged-2026-11-27) |
 | V2 | training (launched 2026-12-01 3:06 AM ET) | from TM13 `1795863914` (62386.1M) on RocketGPU CUDA; phase-1 BC/DAgger from Ripple lost the gate, not used | n/a | [V2](#v2-rocketgpu-sim-bcdagger-from-ripple-short-reward-set--launched-2026-12-01) |
-| V2b | staged (not cut over) | V2 + chain dashing (ts8 dash macro, wheel obs, chain_dash setter + reward) + vel_ball_to_goal 12 -> 6 at a chunk boundary | n/a | [V2b](#v2b-chain-dashing--vel_ball_to_goal-staged-2026-12-01) |
+| V2b | finished 2026-12-02 6:39 AM ET | V2 + chain dashing (ts8 dash macro, wheel obs, chain_dash setter + reward) + vel_ball_to_goal 6; 5B cap at 67386.2M | n/a (not promoted; team_best stays TM13). Last mid vs TM13 104 g: 1v1 73-31, 2v2 71-33, 3v3 70-34. `checkpoints_to_test/v2b_67386M.bpk`, pack `rlbot_indococo_v2/` | [V2b](#v2b-chain-dashing--vel_ball_to_goal-staged-2026-12-01) |
 | Eval fidelity (E1–E3) | report-only tooling + findings (2026-11-23) | — | n/a (no promotion rule changed) | [Eval fidelity](#eval-fidelity-galactus-headline-metric-diag-fix-rust-vs-c-engine-2026-11-23) |
 
 Three arms, all warm-started from the full 430.8M checkpoint (actor, critic
@@ -5300,4 +5300,11 @@ change; that the macro dodges is shown by the arena test. The RocketGPU CUDA bat
 Cut-over ran 2026-12-01 10:27 AM ET (Gene-approved): tmux `v2b`, binary `exp_V2/indococo-train-v2b`, resume 63,708.8M.
 
 **1v1 mid-evals** (Gene, 2026-12-01 4:31 PM ET: "Yeah lets add 1v1 evals"). `experiments/v2_launch.sh` now plays 1v1, 2v2 and 3v3 vs TM13 after each 100M chunk (same `MID_GAMES` / `EV_THREADS`, CPU, while the trainer is down). `logs/mid.jsonl` gains `vs_tm13_1v1`; older rows without the key stay valid. The running launcher is not edited in place: `exp_V2/v2b_launch_1v1.sh` is swapped in at a chunk boundary, so the first 1v1 mid-eval is the chunk that finishes after the swap. `/workspace/dash/render.py` (via `snap.sh`) plots the 1v1 line next to 2v2/3v3.
+
+**V2b finished** 2026-12-02 6:39 AM ET (America/New_York) at the planned 5B cap, 67,386.2M
+(`exp_V2/checkpoints/1796211465`, `TRAIN_DONE`). No further training was started. Last mid-eval vs
+TM13 (104 games, dash macro + wheel obs on): 1v1 **73–31 (70.2%)**, 2v2 **71–33 (68.3%)**, 3v3
+**70–34 (67.3%)**. V2b-era mid means: 2v2 61.2%, 3v3 59.8%, 1v1 59.9% (1v1 from 65,011.4M). Actor
+exported as `checkpoints_to_test/v2b_67386M.bpk` (not promoted; team_best stays TM13). In-game pack
+with the macro and wheel obs: `rlbot_indococo_v2/`. Testing notes: `checkpoints_to_test/v2b_67386M.md`.
 
