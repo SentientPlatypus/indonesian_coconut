@@ -2536,6 +2536,7 @@ fn nf_worker(
     let mut dumped = 0usize;
     let mut out = [0u64; 6];
     let mut traj = traj_writer(kind.name(), seed);
+    let mut tap = tick_tap_writer(kind.name(), seed);
     let mut started = 0usize;
     struct G {
         env: BotEnv,
@@ -2600,6 +2601,11 @@ fn nf_worker(
                 .iter()
                 .map(|g| g.live.then(|| if tick == 0 { g.state.clone() } else { g.env.current_state() }))
                 .collect();
+            for (k, st) in cur.iter().enumerate() {
+                if let Some(st) = st {
+                    tick_tap_line(&mut tap, gs[k].uid, gs[k].a_team, tick, &StateView::from_game_state(st));
+                }
+            }
             // Decisions due on this tick, batched per entity count.
             let mut reqs: Vec<(usize, usize, nf::NfObs, bool)> = Vec::new();
             for (k, g) in gs.iter_mut().enumerate() {
@@ -2666,7 +2672,12 @@ fn nf_worker(
                         g.env.arena.set_car_controls(i, nf::to_controls(&c));
                     }
                 }
+                // V2 dash macro for the candidate's cars only (as `step_env`): jump released for the first tick of a decision.
+                let rel = if tick == 0 && rlgymppo::dash_macro::enabled() { rlgymppo::dash_macro::release(&mut g.env.arena) } else { Vec::new() };
+                let (ours, theirs): (Vec<_>, Vec<_>) = rel.into_iter().partition(|&(i, _)| g.env.arena.get_car_info_and_state(i).0.team as u8 == g.a_team);
+                rlgymppo::dash_macro::restore(&mut g.env.arena, &theirs);
                 g.env.step_physics(1);
+                rlgymppo::dash_macro::restore(&mut g.env.arena, &ours);
             }
         }
         for k in 0..ENVS {
@@ -2715,6 +2726,23 @@ type TrajW = Option<std::io::BufWriter<std::fs::File>>;
 fn traj_writer(tag: &str, seed: u64) -> TrajW {
     let p = std::env::var("TRAJ_DUMP").ok()?;
     Some(std::io::BufWriter::new(std::fs::File::create(format!("{p}.{tag}.{seed}.jsonl")).expect("traj dump")))
+}
+/// Per-TICK car state tap for detector checks (`chain_truth`): with `TICK_TAP=<prefix>`, `nexto-h2h` /
+/// `necto-h2h` workers write one text line per game tick to `<prefix>.<tag>.<seed>.tick`:
+/// `uid tick_in_decision a_team ticks | per car: team flipped flip_time_ms wheels wheels_on_ball hspeed z boost demoed`.
+/// `tick_in_decision` 0 is the state the trainer's per-step detectors see.
+fn tick_tap_writer(tag: &str, seed: u64) -> TrajW {
+    let p = std::env::var("TICK_TAP").ok()?;
+    Some(std::io::BufWriter::new(std::fs::File::create(format!("{p}.{tag}.{seed}.tick")).expect("tick tap")))
+}
+fn tick_tap_line(w: &mut TrajW, gid: usize, a_team: u8, t: u32, v: &StateView) {
+    use std::io::Write;
+    let Some(f) = w.as_mut() else { return };
+    let cars: Vec<String> = v.cars.iter().map(|c| format!("{},{},{},{},{},{:.0},{:.0},{:.0},{}",
+        c.team, u8::from(c.has_flipped), (c.flip_time * 1000.0).round(),
+        c.wheels_with_contact.iter().filter(|&&w| w).count(), c.wheels_on_ball,
+        c.vel.truncate().length(), c.pos.z, c.boost, u8::from(c.is_demoed()))).collect();
+    writeln!(f, "{gid} {t} {a_team} {} {}", v.tick_count, cars.join(" ")).expect("tick tap write");
 }
 fn traj_line(w: &mut TrajW, gid: usize, a_team: u8, v: &StateView, done: bool) {
     use std::io::Write;

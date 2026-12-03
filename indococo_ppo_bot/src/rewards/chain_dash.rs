@@ -2,9 +2,10 @@
 //! `max_dodge_to_land_s`) by the horizontal speed it gained, with a bonus for
 //! chaining landings (Titan's boostless speed, EXPERIMENTS.md "TM14b").
 //!
-//! * **Dodge**: `has_flipped` turns on, or `flip_time` drops (RocketSim zeroes
+//! * **Dodge**: `has_flipped` turns on, or `flip_time` drops while `has_flipped` was off (RocketSim zeroes
 //!   it on a dodge and clears `has_flipped` on landing, so a dodge that lands
-//!   inside one 8-tick step only shows as the drop). The horizontal speed of
+//!   inside one 8-tick step only shows as the drop; the drop at the end of the 0.65 s flip torque, with
+//!   `has_flipped` still on, is not a dodge). The horizontal speed of
 //!   the step before is the dodge's start speed.
 //! * **Landing**: not on the ground last step, on a world surface now (not the
 //!   ball), with a dodge pending. Pays
@@ -152,7 +153,10 @@ impl ChainDashTracker {
                 if c.is_demoed() {
                     *d = CarDash::default();
                 } else {
-                    let dodged = (c.has_flipped && !d.prev_has_flipped) || c.flip_time + 1e-6 < d.prev_flip_time;
+                    // The `flip_time` drop only counts when the car was not flipping last step: RocketSim also resets
+                    // `flip_time` when the 0.65 s flip torque ends (has_flipped stays true), and that wrap is not a dodge
+                    // (it paid and chained any flip that landed 0.65-0.9 s after its dodge).
+                    let dodged = !d.prev_has_flipped && (c.has_flipped || c.flip_time + 1e-6 < d.prev_flip_time);
                     if dodged {
                         d.dodge = Some((tick, d.prev_hspeed));
                     }
@@ -293,6 +297,28 @@ mod tests {
         };
         assert!(!run(ChainDashTracker::default()));
         assert!(run(ChainDashTracker::new(ChainDashParams::default())));
+    }
+
+    /// `flip_time` also wraps to ~0 when the 0.65 s flip torque ends (has_flipped stays on). A flip that lands 0.65-0.9 s
+    /// after its dodge is not a wavedash and its wrap is not a dodge (found by `chain_truth`: 3% of ts8 landings in
+    /// scripted dashes, and a fake chain link when it lands within 0.5 s of a real landing).
+    #[test]
+    fn flip_torque_wrap_is_not_a_dodge() {
+        let run = || {
+            let mut t = ChainDashTracker::default();
+            t.reset(&st(0, car(300.0, 1000.0, false, true, 0.60)));
+            t.step(&st(8, car(310.0, 1000.0, false, true, 0.66)));
+            // wrap: flip_time 0.66 -> 0.01 with has_flipped still true; then the car lands within 0.25 s.
+            let wrap = t.step(&st(16, car(300.0, 1000.0, false, true, 0.01)));
+            assert!(wrap[0].is_none());
+            let land = t.step(&st(24, car(17.0, 1400.0, true, false, 0.07)));
+            land[0].is_some()
+        };
+        assert!(!run());
+        // a real dodge whose landing shares its step with the dodge (flip_time drop, has_flipped off) still counts.
+        let mut t = ChainDashTracker::default();
+        t.reset(&st(0, car(40.0, 1000.0, false, false, 1.0)));
+        assert!(t.step(&st(8, car(17.0, 1460.0, true, false, 0.03)))[0].is_some());
     }
 
     /// V2d: min_gain, monotone_tol and the low-boost multiplier (defaults leave the V2c behaviour; see the tests above).

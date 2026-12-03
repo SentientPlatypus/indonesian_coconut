@@ -11,10 +11,10 @@ use rlgymppo::rlgym::rocketsim::{
     init_from_default, Arena, CarBodyConfig, CarControls, CarState, GameMode, Team, Vec3A,
 };
 
-const SECONDS: f64 = 30.0;
+pub(crate) const SECONDS: f64 = 30.0;
 const V0: f32 = 1400.0;
 
-fn view(a: &Arena) -> StateView {
+pub(crate) fn view(a: &Arena) -> StateView {
     let gs = GameState {
         game_mode: GameMode::Soccar,
         tick_count: a.tick_count(),
@@ -63,6 +63,11 @@ fn time_to_land_ticks(s: &CarState) -> f32 {
 
 /// Runs `script` (None = plain throttle) for `SECONDS` at `ts` ticks per decision, macro on.
 pub fn run(ts: u32, script: Option<Script>) -> Result {
+    run_with(ts, script, None)
+}
+
+/// [`run`], also pushing the car's `StateView` after every tick into `rec` (ground truth for `chain_truth`).
+pub fn run_with(ts: u32, script: Option<Script>, mut rec: Option<&mut Vec<StateView>>) -> Result {
     init_from_default(true).expect("meshes");
     let table = LookupNoMask::default();
     let throttle = idx(&table, |c| c.throttle == 1.0 && c.steer == 0.0 && !c.boost && !c.handbrake && !c.jump);
@@ -134,12 +139,16 @@ pub fn run(ts: u32, script: Option<Script>) -> Result {
         }
         a.set_car_controls(0, table.controls(act));
         let released = dash_macro::release(&mut a);
-        if released.is_empty() {
-            for _ in 0..ts { a.step_tick(); }
-        } else {
+        let mut tick = |a: &mut Arena| {
             a.step_tick();
+            if let Some(r) = rec.as_deref_mut() { r.push(view(a)); }
+        };
+        if released.is_empty() {
+            for _ in 0..ts { tick(&mut a); }
+        } else {
+            tick(&mut a);
             dash_macro::restore(&mut a, &released);
-            for _ in 1..ts { a.step_tick(); }
+            for _ in 1..ts { tick(&mut a); }
         }
         // shortcut: endless straight line by moving the car back 6000 uu while grounded (state set keeps
         // velocity, rotation and contact flags; RocketGPU re-seeds its wheel contact cache, a small perturbation)

@@ -5542,3 +5542,39 @@ ball_exempt 900`); `demo.victim_punishment 0.75`; `playmaking_demo 60`, `playmak
 boost_waste share > 3% or 3v3 goals against up; 1v1 vs V2c < 45% at 2 mids -> mode_mix 0.25 / 0.35 / 0.40. Disk: nvme
 ~22 GB free at launch and a run dir grows to ~2.4 GB (V2c), so the launcher's 20 GB stop may trigger late in the run unless
 space is freed (Gene's pending deletion list).
+
+### V2d chain / wavedash detector check (Gene t460u, 2026-12-03)
+
+Question: is the trainer's wavedash / chain-dash detector right, given the replay counted 0.21 chain landings per car-min (3 events
+in 2 cars x 7.3 min, Gene's Nexto 2v2) against 0.056 in training? **Detector** (`rewards/chain_dash.rs`, shared by the
+`Events/*` metrics, the h2h `*_per_car_min` counters and the `chain_dash` reward): sampled once per decision (8 ticks); dodge =
+`has_flipped` rising or a `flip_time` drop; landing = >= 3 wheels on a world surface after a step without >= 3; wavedash = landing
+<= 0.25 s (30 ticks) after the dodge (metric) ; chain link = landing <= 0.5 s (60 ticks; reward 0.6 s in V2d) after the previous one,
+both measured in sampled ticks. Metrics are per car-minute of game time over all steps of all cars (kickoffs and short setter
+episodes included; `Chain length` is averaged over wavedash landings, so it is ~1.00x).
+
+**Ground truth** (`src/chain_truth.rs`, `CHAIN_TRUTH=1 cargo test --release --features torch,ripple --lib chain_truth`): scripted
+dash controllers (640 scripts x 30 s at ts8, 640 at ts4, 1360 at ts1), tick-exact truth from the per-tick state vs the tracker
+stepped every ts ticks vs a 30 Hz replay-style counter (flag read per frame, no wheel contact).
+1. **Bug (fixed): `flip_time` wraps to ~0 when the 0.65 s flip torque ends while `has_flipped` is still true.** The old rule read
+   that as a new dodge, so a flip that landed 0.65-0.9 s after its dodge counted as a wavedash (start speed = speed at the wrap, so
+   boosting in the air even paid `chain_dash`) and could link to a real landing. Scripted ts8: 141 false wavedashes in 1373 detected
+   (10%) before, 5 after; ts1 chain links 239 detected vs 61 true before, 64 after. Fix: the `flip_time` drop only counts when the
+   car was not flipping the previous step (test `flip_torque_wrap_is_not_a_dodge`). On real policy play the bug is small (below).
+2. After the fix the tracker matches the truth on scripted dashes: ts8 wavedash TP 1232 / FN 10 / FP 5; ts1 3052 / 13 / 13.
+
+**Policy rollouts** (V2c final 1796316536, dash macro on, kickoff starts, first goal wins, CPU, `nexto-h2h` with `TICK_TAP`, per-tick
+tap in `train.rs`; 400 games per mode; `tools/chain_tap.py`): 2v2 419 candidate car-min, 1v1 95 car-min.
+| 2v2 vs Nexto | wavedash/min | chain links/min (count) |
+|---|---|---|
+| tick-exact truth | 7.19 | 0.041 (17) |
+| trainer, old rule | 7.24 | 0.024 (10) |
+| trainer, fixed | 7.21 | 0.024 (10) |
+| replay-style 30 Hz counter | 5.37 | 0.027 |
+The trainer finds 99.3% of true wavedashes (FN 21, FP 30 fixed, 42 old) and flags no false chain links, but misses ~40% of true
+chain links (a missed first landing, or 64 sampled ticks where the truth gap is <= 60). 1v1: truth 4.44 wd/min and 7 links,
+trainer 4.44 and 6. The replay counter undercounts wavedashes by ~25% (dodge and landing inside one 33 ms frame).
+The sim's chain rate (0.04-0.06 per car-min) is therefore not a detector artefact: the replay's 3 landings (2 chains, in a replay
+chosen because Gene saw chain dashes in it) are about 6% likely under a 0.04 rate, and the Galactus replay had 0.
+`nexto-h2h` now applies the V2 dash macro to the candidate's cars (it ignored it before, so earlier Nexto evals of macro policies
+played without it).
