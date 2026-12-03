@@ -14,8 +14,17 @@ Policy weights worth testing, one `<name>.bpk` per checkpoint. New candidates ge
 
 Headless evals use seed 424242, the air-time clamp on (as deployed), a fresh engine per game and mirrored seeds. Pool = 400 games per opponent, win %.
 
-**Current references:** 1v1 BEST is ST25 (`st25_20728M.bpk` below). **team_best** is the TM13 official-finals checkpoint (`tm13_62386M.bpk`, `exp_TM13/checkpoints/1795863914`, 62386.1M, user-approved 2026-11-28 12:28 PM ET, America/New_York). TM11, TM12, the TM13 last checkpoint (`tm13_62957M.bpk`), the TM14 final (`tm14_65386M.bpk`), and the V2b final (`v2b_67386M.bpk`) were exported and not promoted. The RLBot pack on this branch (`rlbot_indococo_ppo/`) ships the V2b final as `weights/v2b` (dash macro and wheel obs on) in every mode. Every `*.bpk` in this folder should have a heading in this file.
+**Current references:** 1v1 BEST is ST25 (`st25_20728M.bpk` below). **team_best** is the TM13 official-finals checkpoint (`tm13_62386M.bpk`, `exp_TM13/checkpoints/1795863914`, 62386.1M, user-approved 2026-11-28 12:28 PM ET, America/New_York). TM11, TM12, the TM13 last checkpoint (`tm13_62957M.bpk`), the TM14 final (`tm14_65386M.bpk`), the V2b final (`v2b_67386M.bpk`), and the V2c mid-checkpoint (`v2c_70712M.bpk`) were exported and not promoted. The RLBot pack on this branch (`rlbot_indococo_ppo/`) ships the V2b final as `weights/v2b` (dash macro and wheel obs on) in every mode. Every `*.bpk` in this folder should have a heading in this file.
 
+
+
+### v2c_70712M.bpk
+
+| | |
+|---|---|
+| Lineage | V2c mid-checkpoint of the still-running run (PPO from V2b final 67386.2M on RocketGPU CUDA; role terms back, Titan-style demos, angled / recovery / demo-chase starts, wavedash metric 0.25 s; same ts8 dash macro, wheel-contact obs, chain_dash 40, vel_ball_to_goal 6 as V2b; 270-wide pred obs), `exp_V2c/checkpoints/1796310396` (70712.9M steps). **Not promoted** (not a final): team_best stays TM13 62386.1M. Testing notes: [`v2c_70712M.md`](v2c_70712M.md). Play it in-game by copying over the V2b-capable [`rlbot_indococo_ppo/`](../rlbot_indococo_ppo/) binaries (do not replace the pack default). |
+| H2H | Mid-eval at 70,712.9M vs TM13 (104 g, dash macro + wheels on): 1v1 **69.2%** (72-32), 2v2 **70.2%** (73-31), 3v3 **63.5%** (66-38). vs V2b final (56 g): 1v1 / 2v2 / 3v3 all **50.0%** (28-28). |
+| md5 / sha256 | `31a1d040ec330726dea486a8327f5a1a` / `e63ee3b5375a8727a67f49265bf8681efceeb884f01be7576c02ef89c4fdf5a0` |
 
 ### v2b_67386M.bpk
 

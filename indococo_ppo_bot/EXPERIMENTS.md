@@ -76,7 +76,7 @@ Body sections below are in chronological-note order, not run order. This table i
 | TM14 | training (as of 2026-11-28 12:28 PM ET) | from TM13 `1795863914` (62386.1M), **BT_PIN=TM10** (unchanged by the TM13 promotion; h2h stays vs TM10) | n/a | [TM14 cross-exam](#tm14--cross-exam-note-gco-goal--concede-only-after-a-500m-anneal-staged-2026-11-27) |
 | V2 | training (launched 2026-12-01 3:06 AM ET) | from TM13 `1795863914` (62386.1M) on RocketGPU CUDA; phase-1 BC/DAgger from Ripple lost the gate, not used | n/a | [V2](#v2-rocketgpu-sim-bcdagger-from-ripple-short-reward-set--launched-2026-12-01) |
 | V2b | finished 2026-12-02 6:39 AM ET | V2 + chain dashing (ts8 dash macro, wheel obs, chain_dash setter + reward) + vel_ball_to_goal 6; 5B cap at 67386.2M | n/a (not promoted; team_best stays TM13). Last mid vs TM13 104 g: 1v1 73-31, 2v2 71-33, 3v3 70-34. `checkpoints_to_test/v2b_67386M.bpk`, pack `rlbot_indococo_ppo/` | [V2b](#v2b-chain-dashing--vel_ball_to_goal-staged-2026-12-01) |
-| V2c | training (launched 2026-12-02 3:05 PM ET, tmux `v2c`) | from V2b final `exp_V2/checkpoints/1796211465` (67386.2M); role terms back, Titan-style demos, angled / recovery / demo-chase starts; 5B cap | n/a | [V2c launch](#v2c-launch-2026-12-02) |
+| V2c | training (launched 2026-12-02 3:05 PM ET, tmux `v2c`) | from V2b final `exp_V2/checkpoints/1796211465` (67386.2M); role terms back, Titan-style demos, angled / recovery / demo-chase starts; 5B cap. Mid export 70712.9M for Gene's manual test: `checkpoints_to_test/v2c_70712M.bpk` | n/a (not promoted; team_best stays TM13). Mid vs TM13 104 g: 1v1 72-32, 2v2 73-31, 3v3 66-38; vs V2b 56 g: 28-28 in all three. | [V2c launch](#v2c-launch-2026-12-02) |
 | Eval fidelity (E1–E3) | report-only tooling + findings (2026-11-23) | — | n/a (no promotion rule changed) | [Eval fidelity](#eval-fidelity-galactus-headline-metric-diag-fix-rust-vs-c-engine-2026-11-23) |
 
 Three arms, all warm-started from the full 430.8M checkpoint (actor, critic
@@ -5488,3 +5488,12 @@ aerial_defense 0.05, breakaway 0.03, goalie_shot 0.03, mechanics 0.07 in total. 
 touching the live binary); no V2b clip yet. Risks: root at ~21G (the launcher stops under 20G; the run writes to nvme,
 26G free); the mid-eval now runs 6 h2h jobs per chunk (CPU, trainer down), ~+50% eval time.
 
+## V2c mid-checkpoint 70712.9M, pushed for Gene's test (2026-12-03)
+
+Gene (t454u, 10:29 AM ET): "Nice. Push that ill test it," after the 70,712.9M mid-eval. Actor-only export
+of live ckpt `exp_V2c/checkpoints/1796310396` (`cumulative_timesteps = 70712900000`) as
+`checkpoints_to_test/v2c_70712M.bpk` (31,966,568 bytes, md5 `31a1d040ec330726dea486a8327f5a1a`).
+**Not promoted**; team_best stays TM13. The RLBot pack is unchanged; testing notes:
+`checkpoints_to_test/v2c_70712M.md`. Mid-eval (CPU, dash macro + wheels on): vs TM13 (104 g)
+1v1 72-32 (69.2%), 2v2 73-31 (70.2%), 3v3 66-38 (63.5%); vs V2b final (56 g) 28-28 in 1v1, 2v2
+and 3v3. The V2c trainer was not touched (read-only copy to a scratch dir first, KEEP 3).
