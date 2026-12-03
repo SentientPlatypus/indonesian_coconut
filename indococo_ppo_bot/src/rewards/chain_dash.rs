@@ -32,13 +32,31 @@ pub struct ChainDashParams {
     /// Multiplier is `min(chain_cap, 1 + chain_bonus * chain)`.
     pub chain_bonus: f64,
     pub chain_cap: f64,
+    /// V2d: a landing that gains less horizontal speed than this (uu/s) pays 0 and ends the chain. 0 = off.
+    pub min_gain: f64,
+    /// V2d: a chain link whose landing speed is more than this (uu/s) below the previous landing's restarts the chain
+    /// (stops brake-and-redash farming). The default is large = off.
+    pub monotone_tol: f64,
+    /// V2d: a landing with boost (0-100) below this pays `low_boost_mult` times (boostless speed is the point of a
+    /// chain). 0 = off.
+    pub low_boost_below: f64,
+    pub low_boost_mult: f64,
 }
 
 impl Default for ChainDashParams {
     fn default() -> Self {
         // shortcut: window values reasoned from a ts8 jump/release/dodge cycle
         // (~24 ticks + fall), not fit to replays; tune from Events/Chain length.
-        Self { max_dodge_to_land_s: 0.5, chain_window_s: 0.5, chain_bonus: 0.5, chain_cap: 3.0 }
+        Self {
+            max_dodge_to_land_s: 0.5,
+            chain_window_s: 0.5,
+            chain_bonus: 0.5,
+            chain_cap: 3.0,
+            min_gain: 0.0,
+            monotone_tol: 1e9,
+            low_boost_below: 0.0,
+            low_boost_mult: 1.0,
+        }
     }
 }
 
@@ -51,6 +69,10 @@ pub struct Landing {
     pub chain: u32,
     /// Forward speed or speed toward the ball is positive.
     pub toward_play: bool,
+    /// Horizontal speed gained over the dodge's start speed (uu/s, unclipped).
+    pub gain_uu: f64,
+    /// Boost (0-100) at the landing.
+    pub boost: f64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -62,6 +84,8 @@ struct CarDash {
     /// (tick, start speed) of the dodge awaiting a landing.
     dodge: Option<(u64, f64)>,
     last_land: Option<u64>,
+    /// Horizontal speed at the previous landing (V2d monotone gate).
+    last_speed: f64,
     chain: u32,
 }
 
@@ -136,16 +160,19 @@ impl ChainDashTracker {
                         if tick.saturating_sub(t0) > max_age {
                             d.dodge = None;
                         } else if !d.prev_on_ground && c.on_world_surface() {
-                            d.chain = match d.last_land {
-                                Some(t) if tick.saturating_sub(t) <= window => d.chain + 1,
-                                _ => 0,
-                            };
-                            d.last_land = Some(tick);
+                            let gain_uu = (hs - start).max(0.0);
+                            let linked = matches!(d.last_land, Some(t) if tick.saturating_sub(t) <= window);
+                            // V2d gates (defaults = off): a link must not land slower than the last one, and a landing
+                            // that gains < min_gain does not extend or restart a chain.
+                            let monotone = hs + p.monotone_tol >= d.last_speed;
+                            d.chain = if linked && monotone && gain_uu >= p.min_gain { d.chain + 1 } else { 0 };
+                            d.last_land = if gain_uu >= p.min_gain { Some(tick) } else { None };
+                            d.last_speed = hs;
                             d.dodge = None;
                             let to_ball = (state.ball.pos - c.pos).truncate().normalize_or_zero();
                             let toward_play = c.vel.dot(c.forward) > 0.0 || c.vel.truncate().dot(to_ball) > 0.0;
-                            let gain = ((hs - start).max(0.0) / CAR_MAX_SPEED).min(1.0);
-                            out = Some(Landing { gain, chain: d.chain, toward_play });
+                            let gain = (gain_uu / CAR_MAX_SPEED).min(1.0);
+                            out = Some(Landing { gain, chain: d.chain, toward_play, gain_uu, boost: c.boost });
                         }
                     }
                 }
@@ -171,11 +198,12 @@ impl ChainDash {
     }
 
     fn pay(&self, l: &Landing) -> f64 {
-        if !l.toward_play {
+        let p = &self.tracker.params;
+        if !l.toward_play || l.gain_uu < p.min_gain {
             return 0.0;
         }
-        let p = &self.tracker.params;
-        l.gain * (1.0 + p.chain_bonus * f64::from(l.chain)).min(p.chain_cap)
+        let low = if l.boost < p.low_boost_below { p.low_boost_mult } else { 1.0 };
+        l.gain * (1.0 + p.chain_bonus * f64::from(l.chain)).min(p.chain_cap) * low
     }
 }
 
@@ -265,5 +293,34 @@ mod tests {
         };
         assert!(!run(ChainDashTracker::default()));
         assert!(run(ChainDashTracker::new(ChainDashParams::default())));
+    }
+
+    /// V2d: min_gain, monotone_tol and the low-boost multiplier (defaults leave the V2c behaviour; see the tests above).
+    #[test]
+    fn v2d_gates_and_low_boost_bonus() {
+        let params = ChainDashParams { min_gain: 100.0, monotone_tol: 50.0, low_boost_below: 15.0, low_boost_mult: 2.0, chain_bonus: 1.0, chain_cap: 4.0, ..ChainDashParams::default() };
+        let mut r = ChainDash::new(params);
+        r.reset(&st(0, car(17.0, 1000.0, true, false, 1.0)));
+        // boost 0 (CarView default): first dash +460 pays gain x 2 (low boost).
+        let first = dash(&mut r, 100, 1460.0);
+        assert!((first - 2.0 * 460.0 / CAR_MAX_SPEED).abs() < 1e-9, "first {first}");
+        // chain link 1, faster landing: x(1 + 1.0) x 2.
+        let second = dash(&mut r, 124, 1900.0);
+        assert!((second - 2.0 * 2.0 * 900.0 / CAR_MAX_SPEED).abs() < 1e-9, "second {second}");
+        // a link landing > tol slower than the last (brake and redash) restarts the chain: x1.
+        let slow = dash(&mut r, 148, 1700.0);
+        assert!((slow - 2.0 * 700.0 / CAR_MAX_SPEED).abs() < 1e-9, "slow {slow}");
+    }
+
+    #[test]
+    fn v2d_min_gain_pays_zero_and_ends_chain() {
+        let mut r = ChainDash::new(ChainDashParams { min_gain: 100.0, ..ChainDashParams::default() });
+        r.reset(&st(0, car(17.0, 1000.0, true, false, 1.0)));
+        assert!(dash(&mut r, 100, 1460.0) > 0.0);
+        // +50 uu/s is below min_gain: pays 0 ...
+        assert_eq!(dash(&mut r, 124, 1050.0), 0.0);
+        // ... and the next dash (inside the window) starts a fresh chain at x1, not x1.5.
+        let next = dash(&mut r, 140, 1460.0);
+        assert!((next - 460.0 / CAR_MAX_SPEED).abs() < 1e-9, "next {next}");
     }
 }

@@ -24,6 +24,7 @@ pub mod ball_travel;
 pub mod chain_dash;
 pub mod boost_change;
 pub mod boost_keep;
+pub mod boost_waste;
 pub mod clear_path_finish;
 pub mod contact_quality;
 pub mod contest_high_ball;

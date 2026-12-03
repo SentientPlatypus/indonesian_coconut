@@ -1,8 +1,77 @@
-# Design notes (proposals; nothing here is wired into a running config)
+# Design notes (proposals; "as built" sections say what was wired in)
+
+## V2d as built (2026-12-03, ET): Gene's 1v1 notes folded in; supersedes the proposal below where they differ
+
+Trigger: Gene t457u (1v1 about even with Galactus; mistakes where chain dashing would help: (1) boost burned accelerating,
+then pad trips that cost possession, (2) easily demoed, (3) live balls where nobody has boost and we flip/speed-flip
+instead of chaining). t458u: start V2d from V2c's current checkpoint, do not wait for V2c to finish.
+
+### A. Gene's 1v1 replay vs GalactusV2 (`galactusToday`, 2026-12-03, Galactus won 5-3, 3:21 of game clock)
+
+Parsed locally (boxcars 0.13.1, `/workspace/replay_v2d`, nothing uploaded). Times are game-clock m:ss (this offline match
+counts up). One match, so treat the numbers as anecdotes with direction, not rates.
+
+| | us (V2c 70712M) | GalactusV2 |
+|---|---|---|
+| goals | 1:56, 2:17, 2:53 | 0:30, 1:04, 1:15, 1:36, 3:22 |
+| boost used | 2086 (622/min) | 2115 (631/min) |
+| ... on ground < 1400 uu/s | 291 (14%) | 271 (13%) |
+| ... on ground 1400-2200 | 491 (24%) | 553 (26%) |
+| ... on ground supersonic | 167 (8%) | 320 (15%) |
+| ... in the air | 1138 (55%) | 971 (46%) |
+| pad pickups | 61 (18.2/min) | 57 (17.0/min) |
+| pad pickup <= 5 s after own touch, then the opponent touched next | 9 of 16 | 5 of 16 |
+| wavedashes (dodge -> land <= 0.25 s) | 10 (3.0/min, mean gain +348 uu/s) | 16 (4.8/min, +404) |
+| chain dashes | 0 | 0 |
+| full dodges / flips | 42 (12.5/min) | 45 (13.4/min) |
+| demoed | 4 (0:24, 1:02, 1:29, 1:35) | 3 (1:55, 2:12, 2:52) |
+
+Point 1 (boost to accelerate, pads, possession): subsonic ground boost is about the same as Galactus (38% vs 39% of all
+boost); the gap is where it goes after: we spend more in the air (55% vs 46%) and less staying supersonic (8% vs 15%), and
+our pad trips after our own touch handed the ball over 9/16 times vs Galactus 5/16 (0:20, 0:23, 0:34, 0:35, 1:29, 1:41,
+1:58, 2:18, 2:19). So the lever is "accelerate without boost, keep the tank, skip the pad", not "boost less overall".
+
+Point 2 (demos): all 4 demos on us happened at 880-1610 uu/s (subsonic), turning 52-126 deg in the second before,
+on the ground (max z <= 240), 240-480 uu from the ball, with no dodge in the last 1.2 s; the attacker was supersonic and
+boosting every time. Two were right before goals against (demo 1:02 -> goal 1:04, demo 1:35 -> goal 1:36). A slow car
+turning near the ball is the demo target; a dash out of the turn changes both speed and line.
+
+Point 3 (no-boost live balls): 8 windows where both cars had < 15 boost with the ball within 3000 uu, 32 s total (16% of
+the game): 0:04, 0:32, 0:41-0:48, 1:04, 1:16, 1:37, 2:27-2:36, 2:54. Galactus got the first touch in 6 of 8. In those
+windows we did 3 wavedashes and 6 full flips, Galactus 4 and 10; nobody chained. Our flips were at 1430-2130 uu/s.
+
+### B. Changes (all in `experiments/v2d.toml` + `train_v2d.toml`; every new key defaults to the V2c behaviour)
+
+| change | V2c | V2d | targets | guard / kill switch |
+|---|---|---|---|---|
+| `chain_bonus` / `chain_cap` | 0.25 / 1.5 | **1.0 / 4.0** (link k pays 1+k) | chains | `RewardAbs/chain_dash` share > 8% or `Events/Chain length` > 1.2 while goals/min and h2h vs V2c drop for 2 mids -> back to 0.25 / 1.5 |
+| `chain_window_s` (reward only) | 0.5 | **0.6** | ts8 slack | metric tracker keeps 0.5 / 0.25 s (`ChainDashTracker::default`) |
+| new `min_gain` | - | **100 uu/s** | no farming in place | a landing with < 100 uu/s gain pays 0, does not extend and cannot start a chain |
+| new `monotone_tol` | - | **50 uu/s** | brake-and-redash | a link landing > 50 uu/s slower than the last restarts the chain at x1 |
+| new `low_boost_below` / `low_boost_mult` | - | **15 / x1.5** | point 1, 3 | multiplies the landing pay only; boost is not paid for anything |
+| new term `boost_waste` | - | **6** (individual): `-(boost used) / 100` per step on the ground below **1800 uu/s**, ball > **900 uu** away, no kickoff pending, not demoed | point 1 | air, >= 1800 uu/s (supersonic upkeep) and near-ball boost are free, so aerials, challenges and kickoffs are not taxed; a full tank burned slowly away from play = -6 (half a percent of a goal). Kill: share > 3% or 3v3 goals against up 2 mids -> 0 |
+| `demo.victim_punishment` | 0.5 | **0.75** (victim -90) | point 2 | flat; the attacker side is unchanged |
+| `playmaking_demo` / `playmaking_bump` | 0 / 0 | **60 / 10** (TM10 params, individual) | Gene t456u cooperation | team-only (1v1 no-op), cap 2 per episode, victim gate; kill: demos/min > 2x with goals/min down and h2h vs V2c < 50% for 2 mids -> 0 |
+| setter `low_air_turn` (new) | - | **0.12** | Gene t452u + point 3 | `team_setters::LowAirTurn`: car 50-200 uu up, flip kept, 300-1500 uu/s along its nose, ball bearing 90 deg 35% / 135-180 deg 35% / 60 deg 30%, +-10 deg, pitch +-20, roll +-25, 60% zero boost else 10-50; ball 1200-3500 uu away, rolling 0-400, 20% bouncing; opponent races 60% (+-300 uu) else 3500-5000 uu away |
+| setter `low_boost_live` (new) | - | **0.05** | point 3 | `team_setters::LowBoostLive`: both cars 0-20 boost, 300-1800 uu/s toward the ball +-60 deg, 1500-3500 uu from it (opponent within +-400 uu: a race), ball loose 0-1200 uu/s on the ground |
+| setter `demo_threat` | 0.04 | **0.06** | point 2 | existing setter (supersonic attacker 1800-3000 uu away) |
+| setter `chain_dash` | 0.04 | **0.05** | chains | existing (70% zero boost already); the proposal's ground variant is covered by `low_boost_live` |
+| shares taken from | | angled_slow_start 0.16 -> 0.09, recovery 0.06 -> 0.04, demo_chase 0.05 -> 0.04, random 0.03 -> 0.01, team_play 0.07 -> 0.05, pre-goal replay 0.10 -> 0.08, defend_carry 0.07 -> 0.06, aerial_defense 0.05 -> 0.03, breakaway / goalie_shot 0.03 -> 0.025 | | sum stays 1.0 (`v2d_train_template_parses`); fr7 1v1 replay 0.06 and the mechanics block 0.07 unchanged |
+| `mode_mix` 1/2/3 | 0.15 / 0.35 / 0.50 | **0.20 / 0.35 / 0.45** | 1v1 even with Galactus | watch 3v3 vs V2c; if 1v1 vs V2c < 45% at 2 mids -> 0.25 / 0.35 / 0.40 |
+
+Dropped from the proposal: the `demo_support` setter (the playmaking terms plus V2c's team starts already create the
+situation; one fewer new setter), and the `chain_dash` setter ground variant (replaced by `low_boost_live`, which is the
+same task with an opponent racing). Unchanged locks: RocketGPU CUDA sim, obs / rewards on the CPU, ts8, one policy,
+MLP obs270 + wheels, dash macro, no centralized critic, 1 epoch, no bf16, KL to the init actor 0.1 halving every 200M,
+critic-only warmup 20M (`WARM_REL`, the reward shifted).
+
+Budget check: a 3-link chain from 1250 uu/s at gains +390 / +480 / +320 with no boost pays 40 x 1.5 x (0.17 + 2 x 0.21 + 3 x 0.14)
+= 61, vs 3 isolated V2c dashes ~24; one such chain per car-minute is still < 10% of the ~560 per car-minute goal mass.
+`boost_waste` at the replay's rate (~100 charged units per car-minute) is ~ -6 per car-minute.
 
 ## V2d proposal: more chain dashes, low-air direction-change starts, demo support (2026-12-03, ET)
 
-Status: **design only.** No config, binary, branch or GPU job was touched. The live V2c run (tmux `v2c`, `v2c.toml`,
+Status: **superseded by "V2d as built" above** (kept for the reasoning). At the time: design only; no config, binary, branch or GPU job was touched. The live V2c run (tmux `v2c`, `v2c.toml`,
 `train_v2c.toml`) is unchanged. Every number below is a proposal for the next run, which resumes from a V2c checkpoint
 via the usual `v2_launch.sh` path. Locks kept: ts8, one policy 1v1/2v2/3v3, MLP obs270 + wheels, dash macro, no default
 centralized critic, branch `indococo-ppo-V2`.

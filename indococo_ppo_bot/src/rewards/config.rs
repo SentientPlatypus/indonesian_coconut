@@ -17,6 +17,7 @@ use super::ang_vel::AngVel;
 use super::ball_travel::BallTravel;
 use super::boost_change::BoostChange;
 use super::boost_keep::BoostKeep;
+use super::boost_waste::{BoostWaste, BoostWasteParams};
 use super::clear_path_finish::ClearPathFinish;
 use super::tm8::{CoverParams, KickoffSamePad, KickoffTaker, OpenNetGate, OpenNetParams, PhaseScale, ShadowCover, TermRamp};
 use super::contact_quality::ContactQuality;
@@ -173,6 +174,8 @@ pub struct RewardWeights {
     pub kickoff_outcome: f64,
     /// TM14b: wavedash landing x speed gain, chain bonus (`[chain_dash]`; individual).
     pub chain_dash: f64,
+    /// V2d: boost burned on the ground below `[boost_waste] max_speed` away from the ball (individual penalty).
+    pub boost_waste: f64,
 }
 
 /// `[team]`: TM1 team-mode settings. All empty / unused by default, so
@@ -415,6 +418,8 @@ pub struct RewardConfig {
     pub musty: MustyParams,
     /// TM14b `chain_dash` parameters.
     pub chain_dash: ChainDashParams,
+    /// V2d `boost_waste` parameters.
+    pub boost_waste: BoostWasteParams,
     /// TM8 open-net gate on air-dribble shaping (`[open_net]`; empty = off).
     pub open_net: OpenNetParams,
     /// TM10 `playmaking_demo` / `playmaking_bump` parameters.
@@ -649,7 +654,7 @@ impl RewardConfig {
             ),
             ("ang_vel", w.ang_vel, Box::new(AngVel::default())),
         ];
-        let experiment: [(&'static str, f64, Box<dyn StepReward>); 28] = [
+        let experiment: [(&'static str, f64, Box<dyn StepReward>); 29] = [
             (
                 "flip_reset_gated",
                 w.flip_reset_gated,
@@ -715,6 +720,7 @@ impl RewardConfig {
             ),
             ("musty", w.musty, Box::new(Musty::new(self.musty.clone()))),
             ("chain_dash", w.chain_dash, Box::new(ChainDash::new(self.chain_dash.clone()))),
+            ("boost_waste", w.boost_waste, Box::new(BoostWaste::new(self.boost_waste.clone()))),
             ("teammate_spacing", w.teammate_spacing, Box::new(TeammateSpacing::new(spacing.clone()).with_roles(tracker()))),
             ("last_man_goalside", w.last_man_goalside, Box::new(LastManGoalside::new(last_p.clone()).with_roles(tracker()))),
             ("support_band", w.support_band, Box::new(SupportBand::new(roles.clone()))),
@@ -739,7 +745,7 @@ impl RewardConfig {
             assert!(tm.individual.iter().any(|k| k == "concede_role"), "concede_role must be individual (post-mix)");
             assert!(!self.zero_sum.contains_key("concede_role"), "concede_role is a penalty, not zero-sum");
         }
-        for (name, weight) in [("defend_carry", w.defend_carry), ("carry_break", w.carry_break), ("kickoff_outcome", w.kickoff_outcome), ("chain_dash", w.chain_dash)] {
+        for (name, weight) in [("defend_carry", w.defend_carry), ("carry_break", w.carry_break), ("kickoff_outcome", w.kickoff_outcome), ("chain_dash", w.chain_dash), ("boost_waste", w.boost_waste)] {
             if weight != 0.0 {
                 assert!(tm.individual.iter().any(|k| k == name), "{name} must be in team.individual");
                 assert!(!self.zero_sum.contains_key(name), "{name} must not be in any zero-sum list");
@@ -1476,6 +1482,25 @@ mod extends_tests {
         }
         let built = c.build();
         for k in ["goal", "demo", "double_commit", "teammate_spacing", "support_role", "speed_to_ball", "last_man_goalside", "chain_dash"] {
+            assert!(built.terms.iter().any(|t| t.name == k), "{k} built");
+        }
+    }
+
+    /// V2d: V2c plus the steeper chain bonus + gates, boost_waste, demo victim 0.75 and the TM10 playmaking terms; builds.
+    #[test]
+    fn v2d_chain_boost_playmaking() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("experiments");
+        let c = RewardConfig::from_file(&dir.join("v2d.toml")).unwrap();
+        let v2c = RewardConfig::from_file(&dir.join("v2c.toml")).unwrap();
+        let (w, cd) = (&c.weights, &c.chain_dash);
+        assert_eq!((w.goal, w.touch, w.possession, w.demo, w.chain_dash), (1200.0, 7.0, 68.0, 120.0, 40.0));
+        assert_eq!((cd.max_dodge_to_land_s, cd.chain_window_s, cd.chain_bonus, cd.chain_cap), (0.25, 0.6, 1.0, 4.0));
+        assert_eq!((cd.min_gain, cd.monotone_tol, cd.low_boost_below, cd.low_boost_mult), (100.0, 50.0, 15.0, 1.5));
+        assert_eq!((w.boost_waste, w.playmaking_demo, w.playmaking_bump, c.demo.victim_punishment), (6.0, 60.0, 10.0, 0.75));
+        assert_eq!((v2c.weights.boost_waste, v2c.weights.playmaking_demo), (0.0, 0.0), "V2c unchanged");
+        assert!(c.team.term_ramp.is_empty());
+        let built = c.build();
+        for k in ["chain_dash", "boost_waste", "playmaking_demo", "playmaking_bump", "demo"] {
             assert!(built.terms.iter().any(|t| t.name == k), "{k} built");
         }
     }

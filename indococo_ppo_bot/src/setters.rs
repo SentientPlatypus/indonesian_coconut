@@ -198,6 +198,10 @@ pub enum SetterKind {
     Recovery(crate::team_setters::Recovery),
     /// V2c: slow car vs a fast (often ball-carrying) opponent to demo (`team_setters::DemoChase`).
     DemoChase(crate::team_setters::DemoChase),
+    /// V2d: low air, facing away from the ball (`team_setters::LowAirTurn`).
+    LowAirTurn(crate::team_setters::LowAirTurn),
+    /// V2d: two low-boost cars racing for a loose ball (`team_setters::LowBoostLive`).
+    LowBoostLive(crate::team_setters::LowBoostLive),
 }
 
 impl SetterKind {
@@ -229,6 +233,8 @@ impl SetterKind {
             Self::AngledSlowStart(_) => "angled_slow_start",
             Self::Recovery(_) => "recovery",
             Self::DemoChase(_) => "demo_chase",
+            Self::LowAirTurn(_) => "low_air_turn",
+            Self::LowBoostLive(_) => "low_boost_live",
         }
     }
 
@@ -245,7 +251,9 @@ impl SetterKind {
             | Self::AirDribbleWallChallenge(_)
             | Self::AngledSlowStart(_)
             | Self::Recovery(_)
-            | Self::DemoChase(_) => true,
+            | Self::DemoChase(_)
+            | Self::LowAirTurn(_)
+            | Self::LowBoostLive(_) => true,
             _ => false,
         }
     }
@@ -511,6 +519,8 @@ impl SetterKind {
             Self::AngledSlowStart(ref s) => Box::new(s.clone()),
             Self::Recovery(ref s) => Box::new(s.clone()),
             Self::DemoChase(ref s) => Box::new(s.clone()),
+            Self::LowAirTurn(ref s) => Box::new(s.clone()),
+            Self::LowBoostLive(ref s) => Box::new(s.clone()),
         }
     }
 }

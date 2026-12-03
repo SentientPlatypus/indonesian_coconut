@@ -16,8 +16,11 @@ START_CK=${START_CK:-$R/exp_TM13/checkpoints/1795863914}
 TM13=${TM13:-$R/exp_TM13/checkpoints/1795863914}
 TM3=${TM3:-$R/exp_TM13/opponents/TM3_final}
 # V2c: optional second mid-eval opponent (V2B=<ckpt dir>, e.g. exp_V2/checkpoints/1796211465). Its actor is copied to
-# $X/opponents/V2b_eval at init and evaluated alongside TM13 (keys vs_v2b_1v1/2v2/3v3); unset = V2/V2b behaviour.
+# $X/opponents/${OPP2_NAME}_eval at init and evaluated alongside TM13 (keys vs_v2b_1v1/2v2/3v3); unset = V2/V2b behaviour.
 V2B=${V2B:-}   # V2B_GAMES (default MID_GAMES) games per mode
+# V2d: OPP2_NAME labels that second opponent (dir $X/opponents/<OPP2_NAME>_eval, keys vs_<lowercase>_1v1/2v2/3v3).
+# Default V2b = the V2c layout; V2d runs OPP2_NAME=V2c with V2B=<V2c ckpt at launch>.
+OPP2_NAME=${OPP2_NAME:-V2b}; OPP2_KEY=$(echo "$OPP2_NAME" | tr 'A-Z' 'a-z')
 ENV_SH=${ENV_SH:-/opt/dlami/nvme/kwi45/src/env.sh}
 CUDA=${CUDA:-/opt/dlami/nvme/kwi37/cuda128}
 MESH_REPO=${MESH_REPO:-/home/ubuntu/indonesian_coconut}
@@ -51,7 +54,7 @@ if ! ls $X/checkpoints 2>/dev/null | grep -qE '^[0-9]+$'; then
   mkdir -p $X/checkpoints/$INIT; cp $START_CK/actor.bpk $START_CK/critic.bpk $X/checkpoints/$INIT/
   sed -E "s/^cumulative_timesteps = .*/cumulative_timesteps = $START/" $START_CK/stats.toml > $X/checkpoints/$INIT/stats.toml
   cp $START_CK/actor.bpk $X/anchor/; cp $TM13/actor.bpk $X/opponents/TM13/; cp $TM3/actor.bpk $X/opponents/TM3_final/
-  if [[ -n $V2B ]]; then mkdir -p $X/opponents/V2b_eval; cp $V2B/actor.bpk $V2B/stats.toml $X/opponents/V2b_eval/; fi
+  if [[ -n $V2B ]]; then mkdir -p $X/opponents/${OPP2_NAME}_eval; cp $V2B/actor.bpk $V2B/stats.toml $X/opponents/${OPP2_NAME}_eval/; fi
   echo "$START_CK $START" > $X/START
   log "V2 start from $START_CK ($START); anchor = its actor; opponents TM13 + TM3_final"
 fi
@@ -103,9 +106,9 @@ PY
   # 1v1 / 2v2 / 3v3 vs TM13, sequential, CPU (unset rgpu), while the trainer is down. New key vs_tm13_1v1; older rows stay valid without it.
   r1=$(h2h 1 "$ck" "$TM13" "$MID_GAMES"); r2=$(h2h 2 "$ck" "$TM13" "$MID_GAMES"); r3=$(h2h 3 "$ck" "$TM13" "$MID_GAMES")
   vb=""
-  if [[ -n $V2B && -s $X/opponents/V2b_eval/actor.bpk ]]; then
-    b1=$(h2h 1 "$ck" "$X/opponents/V2b_eval" "${V2B_GAMES:-$MID_GAMES}"); b2=$(h2h 2 "$ck" "$X/opponents/V2b_eval" "${V2B_GAMES:-$MID_GAMES}"); b3=$(h2h 3 "$ck" "$X/opponents/V2b_eval" "${V2B_GAMES:-$MID_GAMES}")
-    vb=",\"vs_v2b_1v1\":${b1:-null},\"vs_v2b_2v2\":${b2:-null},\"vs_v2b_3v3\":${b3:-null}"
+  if [[ -n $V2B && -s $X/opponents/${OPP2_NAME}_eval/actor.bpk ]]; then
+    b1=$(h2h 1 "$ck" "$X/opponents/${OPP2_NAME}_eval" "${V2B_GAMES:-$MID_GAMES}"); b2=$(h2h 2 "$ck" "$X/opponents/${OPP2_NAME}_eval" "${V2B_GAMES:-$MID_GAMES}"); b3=$(h2h 3 "$ck" "$X/opponents/${OPP2_NAME}_eval" "${V2B_GAMES:-$MID_GAMES}")
+    vb=",\"vs_${OPP2_KEY}_1v1\":${b1:-null},\"vs_${OPP2_KEY}_2v2\":${b2:-null},\"vs_${OPP2_KEY}_3v3\":${b3:-null}"
   fi
   echo "{\"steps\":$now,\"ckpt\":\"$ck\",\"vs_tm13_1v1\":${r1:-null},\"vs_tm13_2v2\":${r2:-null},\"vs_tm13_3v3\":${r3:-null}$vb}" >> $X/logs/mid.jsonl
   log "V2 chunk done at $now"

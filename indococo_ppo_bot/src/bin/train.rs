@@ -3220,6 +3220,21 @@ mod tests {
         let _mix = indococo_bot::setters::build_mix::<indococo_bot::env::SharedInfo>(&c.state_setters);
     }
 
+    /// V2d train template: V2c's locks, the V2d start states and mode mix; total 1.0; the mix builds.
+    #[test]
+    fn v2d_train_template_parses() {
+        let text = fill_train_placeholders(include_str!("../../experiments/train_v2d.toml"));
+        assert!(!text.contains('@'), "unfilled placeholder");
+        let c: TrainConfig = toml::from_str(&text).expect("train_v2d.toml");
+        assert!(c.dash_macro && c.obs_wheels);
+        let total: f32 = c.state_setters.iter().map(|s| s.weight).sum();
+        assert!((total - 1.0).abs() < 1e-5, "{total}");
+        let w = |l: &str| c.state_setters.iter().filter(|s| s.kind.label() == l).map(|s| s.weight).sum::<f32>();
+        assert!((w("low_air_turn") - 0.12).abs() < 1e-6 && (w("low_boost_live") - 0.05).abs() < 1e-6);
+        assert!(w("low_air_turn") >= 2.0 * w("recovery") - 1e-6, "low_air_turn is at least 2x recovery");
+        let _mix = indococo_bot::setters::build_mix::<indococo_bot::env::SharedInfo>(&c.state_setters);
+    }
+
     /// TM11 train template: per-mode shares match the §2 table; replay is
     /// exactly 0 in 2v2/3v3; defend_carry is in the mix.
     #[test]

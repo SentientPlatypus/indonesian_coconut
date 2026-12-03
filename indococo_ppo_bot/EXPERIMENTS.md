@@ -5497,3 +5497,48 @@ of live ckpt `exp_V2c/checkpoints/1796310396` (`cumulative_timesteps = 707129000
 `checkpoints_to_test/v2c_70712M.md`. Mid-eval (CPU, dash macro + wheels on): vs TM13 (104 g)
 1v1 72-32 (69.2%), 2v2 73-31 (70.2%), 3v3 66-38 (63.5%); vs V2b final (56 g) 28-28 in 1v1, 2v2
 and 3v3. The V2c trainer was not touched (read-only copy to a scratch dir first, KEEP 3).
+
+## V2d: chain-dash pay, boost_waste, low-air / low-boost starts, demo support; V2c stopped at 71,013.5M (2026-12-03)
+
+Gene t456u / t457u (his 2v2 vs Nexto and 1v1 vs Galactus replays) and t458u ("nah just start it from current checkpoint").
+Design, 1v1 replay numbers and kill switches: `DESIGN.md` "V2d as built".
+
+**V2c final.** Stopped at 11:56 AM ET by exact PID (launcher 2183574; its trainer 2604107 had restarted at 11:52 AM ET from
+71,013.5M and exited with it, so only ~4 min of unsaved collection was lost). Final checkpoint
+**`exp_V2c/checkpoints/1796316536` = 71,013,500,000 steps** (3,627.3M V2c steps; the run's 72,386.2M target was not reached). Last
+mid-eval (71,013.5M): vs TM13 (104 g) 71-33 / 67-37 / 72-32 in 1v1 / 2v2 / 3v3; vs V2b final (56 g) 25-31 / 26-30 / 29-27.
+Not promoted; team_best stays TM13.
+
+**V2d run.** tmux `v2d` -> `~/v2d_work/launch_v2d.sh` -> `experiments/v2_launch.sh` under `nice -n 19`, started 11:56 AM ET.
+`X=/home/ubuntu/ippo_runs/exp_V2d` -> `/opt/dlami/nvme/v2/exp_V2d`. Init and KL anchor = **V2c `1796316536` (71,013.5M)**;
+STEPS 5B (to 76,013.5M), CHUNK 100M, KEEP 3, critic-only warmup 20M (67 iterations, policy lr 0), KL 0.1 halving every
+200M, 1 epoch, no bf16, ts8, obs270 + wheels, dash macro, MLP, no centralized critic, RocketGPU CUDA. Mid-evals per chunk:
+vs TM13 (100 games per mode) and vs V2c at launch (`OPP2_NAME=V2c`, 50 per mode, keys `vs_v2c_*`). Binaries (staged on nvme,
+`/opt/dlami/nvme/v2/v2d_bin`, copied into the run dir): CUDA `44f184e3…`, CPU eval `5202611b…`. Built in the existing
+`/home/ubuntu/v2b` target dirs, because fresh target dirs (~8 GB) would take root below the 20 GB floor; V2c ran its own
+copies in `exp_V2c`, so no binary changed under a running trainer.
+
+**Changes** (`experiments/v2d.toml`, `train_v2d.toml`): `[chain_dash] chain_bonus 1.0, chain_cap 4.0, chain_window_s 0.6
+(reward only), min_gain 100, monotone_tol 50, low_boost_below 15, low_boost_mult 1.5`; new `boost_waste = 6` (`max_speed 1800,
+ball_exempt 900`); `demo.victim_punishment 0.75`; `playmaking_demo 60`, `playmaking_bump 10` (TM10 params); setters
+`low_air_turn 0.12`, `low_boost_live 0.05` (new), `demo_threat 0.06`, `chain_dash 0.05`, others trimmed (sum 1.0);
+`mode_mix 0.20 / 0.35 / 0.45`. Code: `rewards/chain_dash.rs` (gates, defaults off), `rewards/boost_waste.rs` (new),
+`rewards/config.rs`, `team_setters.rs` (`LowAirTurn`, `LowBoostLive`), `setters.rs`, `v2_launch.sh` (`OPP2_NAME`).
+
+**Checks.**
+- Lib tests (CPU build): **249/250**; new `v2d_gates_and_low_boost_bonus`, `v2d_min_gain_pays_zero_and_ends_chain`,
+  `charges_only_slow_ground_boost_away_from_ball`, `v2d_chain_boost_playmaking`, `low_air_turn_low_airborne_facing_away`,
+  `low_boost_live_both_cars_low_boost_and_loose_ball` pass; the 1 failure is the pre-existing Ripple forecast test. Bin tests
+  28/28 (incl. `v2d_train_template_parses`: sum 1.0, `low_air_turn >= 2 x recovery`).
+- `sim-parity`: SIM_PARITY OK on the CPU eval build and on the CUDA build (GPU, after V2c stopped).
+- CPU smoke (4 x 20k steps from V2c 71,013.5M, new setters forced to 0.6 each, `/opt/dlami/nvme/v2/v2d_smoke`): no non-finite
+  metric; `RewardAbs/chain_dash` 0.046-0.068 (1.0-1.5% of |reward|), `boost_waste` 0.007-0.009 (~0.2%), `playmaking_bump`
+  0.0005 once, `playmaking_demo` 0 (rare by design); setter shares low_air_turn 0.25, low_boost_live 0.20; EV 0.84-0.87.
+- First V2d iterations (warmup): SPS 45-72k (same dip-and-recover as V2c's start), EV 0.82-0.85, `kl_anchor` 0 (policy lr 0
+  during warmup), `RewardAbs/chain_dash` 0.041-0.065, `boost_waste` 0.008-0.009, `playmaking_demo` 0.0001-0.0004,
+  `playmaking_bump` 0.0002, wavedashes 4.9-7.6 / chain 0.046-0.065 per car-min.
+
+**Watch / kill switches** (DESIGN.md table): chain_dash share > 8% or chain length > 1.2 with goals and h2h down 2 mids;
+boost_waste share > 3% or 3v3 goals against up; 1v1 vs V2c < 45% at 2 mids -> mode_mix 0.25 / 0.35 / 0.40. Disk: nvme
+~22 GB free at launch and a run dir grows to ~2.4 GB (V2c), so the launcher's 20 GB stop may trigger late in the run unless
+space is freed (Gene's pending deletion list).

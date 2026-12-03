@@ -1016,6 +1016,136 @@ impl<SI: SharedInfoRng> StateSetter<SI> for DemoChase {
     }
 }
 
+/// V2d `low_air_turn` (Gene t452u / t456u): the contest car 50-200 uu up with its flip kept, nose facing away from or
+/// across where it must go (ball bearing from the nose: 35% 90 deg, 35% 135-180 deg, 30% 60 deg, +-10 deg, either side),
+/// 300-1500 uu/s along the nose, pitch +-20 deg, roll +-25 deg, boost 0 for 60% else 10-50; the ball 1200-3500 uu away,
+/// rolling 0-400 (20% bouncing). The other car races (own angled ground start within +-300 uu) 60%, else starts 3500-5000 uu
+/// away. A wavedash chain out of the landing is the fastest way to redirect.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct LowAirTurn {
+    pub ball_dist: [f32; 2],
+    pub height: [f32; 2],
+    pub speed: [f32; 2],
+    pub race: f32,
+}
+
+impl Default for LowAirTurn {
+    fn default() -> Self {
+        Self { ball_dist: [1200.0, 3500.0], height: [50.0, 200.0], speed: [300.0, 1500.0], race: 0.6 }
+    }
+}
+
+/// Ball bearing for `low_air_turn`: 35% side (90 deg), 35% behind (135-180 deg), 30% 60 deg; either side, +-10 deg.
+fn turn_bearing(rng: &mut impl RngExt) -> f32 {
+    let u = rng.random_range(0.0f32..1.0);
+    let deg = if u < 0.35 { 90.0 } else if u < 0.70 { rng.random_range(135.0f32..180.0) } else { 60.0 };
+    let side = if rng.random_range(0.0f32..1.0) < 0.5 { 1.0 } else { -1.0 };
+    (side * deg + rng.random_range(-10.0f32..10.0)).to_radians()
+}
+
+impl<SI: SharedInfoRng> StateSetter<SI> for LowAirTurn {
+    fn apply(&mut self, arena: &mut Arena, shared_info: &mut SI) {
+        arena.reset_to_random_kickoff(None);
+        let rng = shared_info.rng();
+        let bounce = rng.random_range(0.0f32..1.0) < 0.2;
+        let ball = Vec3A::new(
+            rng.random_range(-2500.0..2500.0),
+            rng.random_range(-3200.0..3200.0),
+            if bounce { rng.random_range(150.0..400.0) } else { 93.0 },
+        );
+        let roll = yaw_dir(rng.random_range(0.0..std::f32::consts::TAU)) * rng.random_range(0.0..400.0);
+        arena.set_ball_state(ball_at(ball, roll));
+        let d0 = range(rng, self.ball_dist);
+        let race = rng.random_range(0.0f32..1.0) < self.race;
+        let mut placed = Vec::new();
+        for idx in 0..arena.num_cars().min(2) {
+            if idx == 0 {
+                let mut pos = free_spot(rng, &placed, ball, 600.0, |u| {
+                    let a = u() * std::f32::consts::TAU;
+                    Vec3A::new(ball.x + d0 * a.cos(), ball.y + d0 * a.sin(), CAR_REST_HEIGHT)
+                });
+                pos.z = range(rng, self.height);
+                let to_ball = (ball - pos).truncate();
+                let nose = to_ball.y.atan2(to_ball.x) - turn_bearing(rng);
+                let dir = yaw_dir(nose);
+                let rot = Mat3A::from_rotation_z(nose)
+                    * Mat3A::from_rotation_y(rng.random_range(-20.0f32..20.0).to_radians())
+                    * Mat3A::from_rotation_x(rng.random_range(-25.0f32..25.0).to_radians());
+                let mut car = grounded(pos, dir, 0.0);
+                car.boost = if rng.random_range(0.0f32..1.0) < 0.6 { 0.0 } else { rng.random_range(10.0f32..50.0) };
+                car.phys.pos = pos;
+                car.phys.rot_mat = rot;
+                car.phys.vel = dir * range(rng, self.speed);
+                car.set_contact_flags(false, [false; 4]);
+                arena.set_car_state(idx, car.core());
+                placed.push(pos);
+            } else {
+                let (lo, hi, far) = if race {
+                    let d = (d0 + rng.random_range(-300.0..300.0)).clamp(self.ball_dist[0], self.ball_dist[1]);
+                    (d, d, false)
+                } else {
+                    (3500.0, 5000.0, true)
+                };
+                let pos = free_spot(rng, &placed, ball, 600.0, |u| {
+                    let a = u() * std::f32::consts::TAU;
+                    let d = lo + (hi - lo) * u();
+                    Vec3A::new(ball.x + d * a.cos(), ball.y + d * a.sin(), CAR_REST_HEIGHT)
+                });
+                let to_ball = (ball - pos).truncate();
+                let nose = if far { rng.random_range(0.0..std::f32::consts::TAU) } else { to_ball.y.atan2(to_ball.x) - clock_bearing(rng) };
+                let mut car = grounded(pos, yaw_dir(nose), slow_boost(rng));
+                car.phys.vel = yaw_dir(nose) * rng.random_range(0.0f32..500.0);
+                arena.set_car_state(idx, car.core());
+                placed.push(pos);
+            }
+        }
+    }
+}
+
+/// V2d `low_boost_live` (Gene t457u point 3): a live ball nobody can boost for. Both cars on the ground with 0-20 boost,
+/// 300-1800 uu/s toward the ball (+-60 deg), 1500-3500 uu from it (the second car within +-400 uu of the first's distance, so
+/// it is a race), ball loose at 0-1200 uu/s on the ground. Wavedash chains and flips decide who gets there.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct LowBoostLive {
+    pub dist: [f32; 2],
+    pub speed: [f32; 2],
+    pub ball_speed: [f32; 2],
+    pub boost: [f32; 2],
+}
+
+impl Default for LowBoostLive {
+    fn default() -> Self {
+        Self { dist: [1500.0, 3500.0], speed: [300.0, 1800.0], ball_speed: [0.0, 1200.0], boost: [0.0, 20.0] }
+    }
+}
+
+impl<SI: SharedInfoRng> StateSetter<SI> for LowBoostLive {
+    fn apply(&mut self, arena: &mut Arena, shared_info: &mut SI) {
+        arena.reset_to_random_kickoff(None);
+        let rng = shared_info.rng();
+        let ball = Vec3A::new(rng.random_range(-2500.0..2500.0), rng.random_range(-3500.0..3500.0), 93.0);
+        let bvel = yaw_dir(rng.random_range(0.0..std::f32::consts::TAU)) * range(rng, self.ball_speed);
+        arena.set_ball_state(ball_at(ball, bvel));
+        let d0 = range(rng, self.dist);
+        let mut placed = Vec::new();
+        for idx in 0..arena.num_cars().min(2) {
+            let d = if idx == 0 { d0 } else { (d0 + rng.random_range(-400.0..400.0)).clamp(self.dist[0], self.dist[1]) };
+            let pos = free_spot(rng, &placed, ball, 600.0, |u| {
+                let a = u() * std::f32::consts::TAU;
+                Vec3A::new(ball.x + d * a.cos(), ball.y + d * a.sin(), CAR_REST_HEIGHT)
+            });
+            let to_ball = (ball - pos).truncate();
+            let nose = to_ball.y.atan2(to_ball.x) + rng.random_range(-60.0f32..60.0).to_radians();
+            let mut car = grounded(pos, yaw_dir(nose), range(rng, self.boost));
+            car.phys.vel = yaw_dir(nose) * range(rng, self.speed);
+            arena.set_car_state(idx, car.core());
+            placed.push(pos);
+        }
+    }
+}
+
 #[cfg(test)]
 mod v2c_setter_tests {
     use super::*;
@@ -1119,3 +1249,82 @@ mod v2c_setter_tests {
         assert!((140..=260).contains(&carries), "carry share {carries}/400");
     }
 }
+
+#[cfg(test)]
+mod v2d_setter_tests {
+    use super::*;
+    use rand::SeedableRng;
+    use rand::rngs::SmallRng;
+    use rlgymppo_utils::rlgym::rocketsim::{CarBodyConfig, GameMode, Team, init_from_default};
+
+    struct Si(SmallRng);
+    impl SharedInfoRng for Si {
+        type Rng = SmallRng;
+        fn rng(&mut self) -> &mut SmallRng {
+            &mut self.0
+        }
+    }
+
+    fn arena(per_team: usize) -> Arena {
+        init_from_default(true).unwrap();
+        let mut a = Arena::new(GameMode::Soccar);
+        for _ in 0..per_team {
+            a.add_car(Team::Blue, CarBodyConfig::OCTANE);
+            a.add_car(Team::Orange, CarBodyConfig::OCTANE);
+        }
+        a
+    }
+
+    #[test]
+    fn low_air_turn_low_airborne_facing_away() {
+        let mut si = Si(SmallRng::seed_from_u64(31));
+        let mut a = arena(1);
+        let (mut away, mut zero_boost) = (0, 0);
+        for _ in 0..600 {
+            LowAirTurn::default().apply(&mut a, &mut si);
+            let c = a.get_car_state(0);
+            assert!((49.9..=200.1).contains(&c.phys.pos.z), "{:?}", c.phys.pos);
+            assert!(!c.is_on_ground());
+            let sp = c.phys.vel.length();
+            assert!((299.0..=1500.5).contains(&sp), "{sp}");
+            assert!((c.phys.rot_mat.determinant() - 1.0).abs() < 1e-3);
+            let ball = a.get_ball_state().phys.pos;
+            let d = (ball - c.phys.pos).truncate();
+            assert!(d.length() >= 590.0, "{}", d.length());
+            let fwd = c.phys.vel.truncate().normalize_or_zero();
+            // nose is the velocity direction: the ball is never straight ahead (>= 50 deg off the heading).
+            let ang = fwd.dot(d.normalize_or_zero()).clamp(-1.0, 1.0).acos().to_degrees();
+            assert!(ang >= 49.0, "bearing {ang}");
+            if ang >= 85.0 {
+                away += 1;
+            }
+            if c.boost == 0.0 {
+                zero_boost += 1;
+            }
+        }
+        // expected: 70% of draws are 90 deg or 135-180 deg; boost 0 about 60%.
+        assert!((away as f32 / 600.0 - 0.7).abs() < 0.08, "away {away}");
+        assert!((zero_boost as f32 / 600.0 - 0.6).abs() < 0.08, "zero boost {zero_boost}");
+    }
+
+    #[test]
+    fn low_boost_live_both_cars_low_boost_and_loose_ball() {
+        let mut si = Si(SmallRng::seed_from_u64(32));
+        for per_team in 1..=3 {
+            let mut a = arena(per_team);
+            for _ in 0..200 {
+                LowBoostLive::default().apply(&mut a, &mut si);
+                let ball = a.get_ball_state();
+                assert!(ball.phys.vel.length() <= 1200.5);
+                for i in 0..2 {
+                    let c = a.get_car_state(i);
+                    assert!(c.boost <= 20.0, "{}", c.boost);
+                    assert!(c.phys.vel.length() <= 1800.5);
+                    let d = c.phys.pos.distance(ball.phys.pos);
+                    assert!((590.0..=3600.0).contains(&d), "{d}");
+                }
+            }
+        }
+    }
+}
+

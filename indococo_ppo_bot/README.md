@@ -197,7 +197,21 @@ KWI-48 full-GPU obs kernel do not apply the macro / wheel obs.
   `tools/rlviser/replay_rotation.py` (Unreal quat → RocketSim: X-flip, then 180° about car up — without that last step
   cars face backward).
 
-**V2d (proposal only, `DESIGN.md` "V2d proposal").** Design notes for the next run after V2c (chain-dash reward and starts, low-air direction-change start, demo support); nothing is built or configured yet.
+**V2d (EXPERIMENTS.md "V2d", DESIGN.md "V2d as built").** `experiments/v2d.toml` + `train_v2d.toml`, from V2c's latest
+checkpoint at the switch, via `v2_launch.sh` (`OPP2_NAME=V2c V2B=<V2c ckpt>`: the second mid-eval opponent is V2c at launch,
+keys `vs_v2c_1v1/2v2/3v3`, dir `opponents/V2c_eval`). Data path per step, unchanged in shape: setter mix (`setters::build_mix`,
+now with `low_air_turn` / `low_boost_live`) -> RocketGPU CUDA batch sim (ts8, dash macro) -> CPU `StateView` -> obs270 + wheels
+and the reward terms below (individual terms after team spirit) -> PPO (1 epoch, KL to the init actor) -> metrics.jsonl
+(`RewardAbs/boost_waste`, `RewardAbs/playmaking_*` appear by prefix; `Events/*` chain metrics still use the 0.5 s / 0.25 s
+tracker, not the reward's 0.6 s window) -> per-chunk CPU h2h (`h2h_counters`). New pieces:
+
+| piece | where | config (default = V2c behaviour) |
+|---|---|---|
+| chain gates: `min_gain` (uu/s; below pays 0 and does not link), `monotone_tol` (uu/s; a slower link restarts the chain), `low_boost_below` / `low_boost_mult` (landing pay multiplier at low boost); `Landing` carries `gain_uu` and `boost` | `rewards/chain_dash.rs` | `[chain_dash]` (off: 0 / 1e9 / 0 / 1.0) |
+| `boost_waste`: `-(boost used)/100` per step on the ground below `max_speed` with the ball farther than `ball_exempt`, no kickoff, not demoed; individual only (asserted) | `rewards/boost_waste.rs`, `rewards/config.rs` | `[weights] boost_waste`, `[boost_waste] max_speed ball_exempt` (weight 0 = off) |
+| start `low_air_turn`: car 50-200 uu up facing away from / across the ball, flip kept, mostly 0 boost; opponent races or is far | `team_setters::LowAirTurn` | `[[state_setters]] kind = "low_air_turn"` |
+| start `low_boost_live`: both cars 0-20 boost racing for a loose ground ball | `team_setters::LowBoostLive` | `kind = "low_boost_live"` |
+| second mid-eval opponent label | `experiments/v2_launch.sh` | `OPP2_NAME` (default `V2b`) |
 
 **V2c (EXPERIMENTS.md "V2c launch").** `experiments/v2c.toml` + `train_v2c.toml`, from V2b final, via `v2_launch.sh`
 (`START_CK`, `V2B` = extra mid-eval opponent, `V2B_GAMES`). New pieces:
