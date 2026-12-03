@@ -197,6 +197,8 @@ KWI-48 full-GPU obs kernel do not apply the macro / wheel obs.
   `tools/rlviser/replay_rotation.py` (Unreal quat → RocketSim: X-flip, then 180° about car up — without that last step
   cars face backward).
 
+**V2d (proposal only, `DESIGN.md` "V2d proposal").** Design notes for the next run after V2c (chain-dash reward and starts, low-air direction-change start, demo support); nothing is built or configured yet.
+
 **V2c (EXPERIMENTS.md "V2c launch").** `experiments/v2c.toml` + `train_v2c.toml`, from V2b final, via `v2_launch.sh`
 (`START_CK`, `V2B` = extra mid-eval opponent, `V2B_GAMES`). New pieces:
 
