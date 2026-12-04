@@ -202,6 +202,8 @@ pub enum SetterKind {
     LowAirTurn(crate::team_setters::LowAirTurn),
     /// V2d: two low-boost cars racing for a loose ball (`team_setters::LowBoostLive`).
     LowBoostLive(crate::team_setters::LowBoostLive),
+    /// V2e: a 2v1 attack: two attackers vs one defender near the opponents' goal (`team_setters::TwoVOne`).
+    TwoVOne(crate::team_setters::TwoVOne),
 }
 
 impl SetterKind {
@@ -235,6 +237,7 @@ impl SetterKind {
             Self::DemoChase(_) => "demo_chase",
             Self::LowAirTurn(_) => "low_air_turn",
             Self::LowBoostLive(_) => "low_boost_live",
+            Self::TwoVOne(_) => "two_v_one",
         }
     }
 
@@ -253,7 +256,8 @@ impl SetterKind {
             | Self::Recovery(_)
             | Self::DemoChase(_)
             | Self::LowAirTurn(_)
-            | Self::LowBoostLive(_) => true,
+            | Self::LowBoostLive(_)
+            | Self::TwoVOne(_) => true,
             _ => false,
         }
     }
@@ -521,6 +525,7 @@ impl SetterKind {
             Self::DemoChase(ref s) => Box::new(s.clone()),
             Self::LowAirTurn(ref s) => Box::new(s.clone()),
             Self::LowBoostLive(ref s) => Box::new(s.clone()),
+            Self::TwoVOne(ref s) => Box::new(s.clone()),
         }
     }
 }

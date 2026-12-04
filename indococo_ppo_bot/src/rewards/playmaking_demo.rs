@@ -57,6 +57,10 @@ pub struct PlaymakingParams {
     pub hard_power: f64,
     pub min_bump_dv: f64,
     pub victim_gate: bool,
+    /// V2e clearing credit (only read with `INDOCOCO_V2E_CHAIN=1`, bump instance): any living car (not only support)
+    /// that bumps or demos an opponent pays when that opponent's velocity changed by at least `v2e_clear_min_dv`
+    /// (a demo counts). The victim is never paid. Set the `playmaking_bump` weight to 50-60% of the goal weight.
+    pub v2e_clear_min_dv: f64,
 }
 
 impl Default for PlaymakingParams {
@@ -73,6 +77,7 @@ impl Default for PlaymakingParams {
             hard_power: 1.5,
             min_bump_dv: 400.0,
             victim_gate: true,
+            v2e_clear_min_dv: 300.0,
         }
     }
 }
@@ -94,12 +99,14 @@ pub struct Playmaking {
     prev: Option<StateView>,
     last_toucher: Option<usize>,
     paid: Vec<u32>,
+    /// V2e clearing credit (`INDOCOCO_V2E_CHAIN=1` at construction).
+    clearing: bool,
 }
 
 impl Playmaking {
     #[must_use]
     pub fn new(p: PlaymakingParams, roles: RoleParams, kind: PlayKind) -> Self {
-        Self { p, kind, roles: RoleTracker::new(roles), prev: None, last_toucher: None, paid: Vec::new() }
+        Self { p, kind, roles: RoleTracker::new(roles), prev: None, last_toucher: None, paid: Vec::new(), clearing: crate::v2e::v2e_chain() }
     }
 
     /// Role scale of `agent` (0 = not a paid support car).
@@ -200,6 +207,7 @@ impl StepReward for Playmaking {
         if kickoff_pending(state) {
             self.last_toucher = None;
         }
+        let v2e_clear = self.kind == PlayKind::Bump && self.clearing;
         for agent in 0..n {
             let car = &state.cars[agent];
             let Some(victim) = car.bump_victim else { continue };
@@ -211,12 +219,20 @@ impl StepReward for Playmaking {
             if !demo && !new_bump {
                 continue;
             }
-            let scale = self.role_scale(state, agent, roles[agent]);
-            if scale <= 0.0 || !self.qualifies(&prev, state, &roles, agent, victim) {
+            let scale = if v2e_clear {
+                // Clearing: no support-role restriction, but the victim must be an opponent.
+                f64::from(u8::from(victim < n && state.cars[victim].team != car.team))
+            } else {
+                self.role_scale(state, agent, roles[agent])
+            };
+            if scale <= 0.0 || (!v2e_clear && !self.qualifies(&prev, state, &roles, agent, victim)) {
                 continue;
             }
             let value = if demo {
                 1.0
+            } else if v2e_clear {
+                let dv = (state.cars[victim].vel - prev.cars[victim].vel).length();
+                if dv < self.p.v2e_clear_min_dv { 0.0 } else { (dv / self.p.hard_target.max(1.0)).min(1.0) }
             } else {
                 let dv = (state.cars[victim].vel - prev.cars[victim].vel).length();
                 let own = (car.vel - prev.cars[agent].vel).length();
@@ -339,6 +355,10 @@ mod tests {
 
     #[test]
     fn bumps_need_the_nose_and_impact_and_the_cap_holds() {
+        // V2d formula; with INDOCOCO_V2E_CHAIN=1 the term is the V2e net-chain / clearing path (own tests).
+        if crate::v2e::v2e_chain() {
+            return;
+        }
         let s0 = attack_2v2();
         let mut s1 = s0.clone();
         s1.cars[1].bump_victim = Some(2);
@@ -385,5 +405,31 @@ mod tests {
         let mut one = StateView { cars: vec![car(0, 0.0, 1200.0), car(1, 0.0, 3600.0)], ..StateView::default() };
         one.ball.pos = DVec3::new(0.0, 2500.0, 93.0);
         assert!(run(PlayKind::Demo, &one, &demo_of(&one, 0, 1), false).iter().all(|x| *x == 0.0));
+    }
+
+    /// V2e clearing credit: with the clearing flag, the first man's bump of the defender pays when the defender's
+    /// velocity changed (>= 300 uu/s), a light touch does not, and the victim is never paid; support-role gates are off.
+    #[test]
+    fn v2e_clearing_pays_any_bumper_only_when_victim_velocity_changes() {
+        let s0 = attack_2v2();
+        let bump = |victim_dv: f64, agent: usize| {
+            let mut s1 = s0.clone();
+            s1.cars[agent].bump_victim = Some(2);
+            s1.cars[2].vel = DVec3::new(victim_dv, 0.0, 0.0);
+            s1
+        };
+        let run_clear = |s1: &StateView| {
+            let mut t = Playmaking::new(PlaymakingParams::default(), RoleParams::default(), PlayKind::Bump);
+            t.clearing = true;
+            t.reset(&s0);
+            t.get_rewards(s1)
+        };
+        if !crate::v2e::v2e_chain() {
+            assert_eq!(run(PlayKind::Bump, &s0, &bump(900.0, 0), true)[0], 0.0, "V2d: first man is not a support car");
+        }
+        let r = run_clear(&bump(900.0, 0));
+        assert!((r[0] - 1.0).abs() < 1e-9 && r[2] == 0.0, "first man clears the defender, victim unpaid: {r:?}");
+        assert_eq!(run_clear(&bump(200.0, 0))[0], 0.0, "victim velocity barely changed");
+        assert_eq!(run_clear(&bump(900.0, 1))[1], 1.0, "support car too");
     }
 }

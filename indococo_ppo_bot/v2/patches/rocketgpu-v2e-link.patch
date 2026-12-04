@@ -1,0 +1,64 @@
+diff -ruN a/include/rocketgpu/detail/step/env_step.hpp b/include/rocketgpu/detail/step/env_step.hpp
+--- a/include/rocketgpu/detail/step/env_step.hpp	2026-12-04 13:32:45.429099526 -0500
++++ b/include/rocketgpu/detail/step/env_step.hpp	2026-12-04 13:13:37.000000000 -0500
+@@ -6882,6 +6882,18 @@
+     const bool respawned =
+         StepEnvPreTickCarStart(env_idx, i, cfg, teams, cars, env, respawn_slot_overrides, seed, car_cfg, spawn_rot);
+     CalTickStartLimitAndQuantizeCar(cars[env_idx * cfg.max_cars_per_env + i], cfg.mutator);
++    // V2e in-step link trigger: for a jump + dodge-direction choice, hold jump released until the first tick where the
++    // car has < 3 wheels in contact, has_jumped == false and the flip is available (low, z < 150), then press it, so the
++    // jump rising edge lands inside the 8-tick step. Any pitch sign (backward / sideways links).
++    if (cfg.v2e_link_trigger && controls.jump &&
++        (controls.pitch < 0.0f ? -controls.pitch : controls.pitch) + (controls.yaw < 0.0f ? -controls.yaw : controls.yaw) + (controls.roll < 0.0f ? -controls.roll : controls.roll) >= 0.5f) {
++        CarRefT lc = cars[env_idx * cfg.max_cars_per_env + i];
++        const int lw = static_cast<int>(lc.wheels_with_contact[0] != 0) + static_cast<int>(lc.wheels_with_contact[1] != 0) +
++                       static_cast<int>(lc.wheels_with_contact[2] != 0) + static_cast<int>(lc.wheels_with_contact[3] != 0);
++        const bool link_ready = lw < 3 && !lc.has_jumped && !lc.has_flipped && !lc.has_double_jumped &&
++                                !lc.is_demoed && lc.pos.z < 150.0f;
++        controls.jump = (link_ready && !lc.last_controls.jump) ? 1 : 0;
++    }
+     StepEnvPreTickCarFinish(env_idx, i, cfg, cars, tc, controls, car_cfg, wheel_runtime_state, respawned,
+                             spawn_rot);
+ }
+diff -ruN a/include/rocketgpu/rocketgpu.h b/include/rocketgpu/rocketgpu.h
+--- a/include/rocketgpu/rocketgpu.h	2026-12-04 13:32:45.433099564 -0500
++++ b/include/rocketgpu/rocketgpu.h	2026-12-04 13:13:27.000000000 -0500
+@@ -906,6 +906,8 @@
+     // Set by BatchSim from an ArenaLayout whose goals or spawns differ from the official arena's; null: official.
+     // BatchSim rejects a config that has it set: pass the layout again instead of a config() copy alone.
+     const detail::ArenaRules* arena_rules = nullptr;
++    // V2e in-step link trigger (INDOCOCO_V2E_LINK_TRIGGER=1): see StepEnvPreTickCar.
++    uint8_t v2e_link_trigger = 0;
+ };
+ 
+ // A custom arena for BatchSim(config, layout) in Mode::Soccar. Positions are in uu; teams index the arrays. A default
+diff -ruN a/src/rocketgpu.cpp b/src/rocketgpu.cpp
+--- a/src/rocketgpu.cpp	2026-12-04 13:32:45.433099564 -0500
++++ b/src/rocketgpu.cpp	2026-12-04 13:28:31.000000000 -0500
+@@ -917,9 +917,9 @@
+     static constexpr size_t kMaxRowBytes = size_t{1} << 20;
+ 
+ #if !defined(ROCKETGPU_USE_CUDA)
+-    static_assert(sizeof(SimConfig) == 2032 && sizeof(MutatorConfig) == 848,
++    static_assert(sizeof(SimConfig) == 2040 && sizeof(MutatorConfig) == 848,
+ #else
+-    static_assert(sizeof(SimConfig) == 2064 && sizeof(MutatorConfig) == 848,
++    static_assert(sizeof(SimConfig) == 2072 && sizeof(MutatorConfig) == 848,
+ #endif
+                   "SimConfig or MutatorConfig changed: add any new pointer member to KickoffSettledCache::Cacheable");
+ 
+diff -ruN a/src/rocketsim_compat.cpp b/src/rocketsim_compat.cpp
+--- a/src/rocketsim_compat.cpp	2026-12-04 13:32:45.433099564 -0500
++++ b/src/rocketsim_compat.cpp	2026-12-04 13:13:27.000000000 -0500
+@@ -111,6 +111,11 @@
+     }
+     cfg.enable_demos = 1;
+     cfg.enable_car_car_collisions = 1;
++    {
++        // V2e link trigger: read once per process.
++        static const bool v2e_link = [] { const char* v = std::getenv("INDOCOCO_V2E_LINK_TRIGGER"); return v && v[0] == '1'; }();
++        cfg.v2e_link_trigger = v2e_link ? 1 : 0;
++    }
+ #if defined(ROCKETGPU_USE_CUDA)
+     // KWI-45 scratch: KWI45_SHARE_MESH=1 points every compat Arena's BatchSim at one process-wide device copy of
+     // the arena mesh (BVH, leaf grid, broadphase mask, sweep statics) instead of uploading its own (~24 MB each).

@@ -236,18 +236,39 @@ pub struct DoubleCommit {
     /// TM5r: charge the second committers by commit order (the first
     /// starter is exempt, not the closest car); replaces `exempt_closest`.
     order: Option<CommitOrder>,
+    /// V2e: extra multiplier on the penalty while the penalised team attacks into exactly one living opponent
+    /// (a 2v1: both attackers committing). 1 = off.
+    two_v_one_mult: f64,
+}
+
+/// V2e 2v1: `i`'s team is in its attacking half (ball `attack_sign * y > 0`) and exactly one living opponent is in that
+/// half (goal-side of midfield from `i`'s view).
+#[must_use]
+pub fn attacking_two_v_one(state: &StateView, i: usize) -> bool {
+    let car = &state.cars[i];
+    let sign = car.attack_sign();
+    if sign * state.ball.pos.y <= 0.0 {
+        return false;
+    }
+    (0..state.cars.len()).filter(|&j| state.cars[j].team != car.team && !state.cars[j].is_demoed() && sign * state.cars[j].pos.y > 0.0).count() == 1
 }
 
 impl DoubleCommit {
     #[must_use]
     pub fn new(p: DoubleCommitParams) -> Self {
-        Self { p, exempt_closest: false, ramp: Vec::new(), order: None }
+        Self { p, exempt_closest: false, ramp: Vec::new(), order: None, two_v_one_mult: 1.0 }
     }
 
     /// TM5r: see [`CommitOrder`]. Only the current step counts (no hold).
     #[must_use]
     pub fn with_commit_order(mut self, order: Option<CommitOrder>) -> Self {
         self.order = order;
+        self
+    }
+
+    #[must_use]
+    pub fn with_two_v_one_mult(mut self, m: f64) -> Self {
+        self.two_v_one_mult = m;
         self
     }
 
@@ -281,6 +302,13 @@ impl StepReward for DoubleCommit {
                 .map(|(d, c)| if d && !c { -k } else { 0.0 })
                 .collect()
         };
+        if self.two_v_one_mult != 1.0 {
+            for (i, v) in r.iter_mut().enumerate() {
+                if *v < 0.0 && attacking_two_v_one(state, i) {
+                    *v *= self.two_v_one_mult;
+                }
+            }
+        }
         if self.p.save_exempt {
             let em = [crate::team::save_emergency(state, 0), crate::team::save_emergency(state, 1)];
             for (v, c) in r.iter_mut().zip(&state.cars) {
@@ -1082,6 +1110,24 @@ mod tests {
         let r = DoubleCommit::new(DoubleCommitParams::default()).get_rewards(&s);
         assert_eq!(r, vec![-1.0, 0.0, -1.0]);
     }
+    /// V2e 2v1 double-commit: two blue attackers committing on a ball in their attacking half against one orange
+    /// defender there pay the multiplier; with two defenders in that half the penalty is unchanged.
+    #[test]
+    fn v2e_two_v_one_double_commit_multiplier() {
+        let mk = |orange2_y: f64| {
+            let mut s = st(2000.0, vec![car(0, 1700.0), car(1, 2500.0), car(0, 1600.0), car(1, orange2_y)]);
+            s.cars[1].vel = DVec3::new(0.0, -300.0, 0.0);
+            s.cars[3].vel = DVec3::ZERO;
+            s
+        };
+        let base = DoubleCommit::new(DoubleCommitParams::default()).get_rewards(&mk(-3000.0));
+        assert!(base[0] < 0.0 && base[2] < 0.0, "{base:?}");
+        let two_v_one = DoubleCommit::new(DoubleCommitParams::default()).with_two_v_one_mult(2.0).get_rewards(&mk(-3000.0));
+        assert_eq!((two_v_one[0], two_v_one[2]), (base[0] * 2.0, base[2] * 2.0), "{two_v_one:?}");
+        let two_v_two = DoubleCommit::new(DoubleCommitParams::default()).with_two_v_one_mult(2.0).get_rewards(&mk(3000.0));
+        assert_eq!((two_v_two[0], two_v_two[2]), (base[0], base[2]), "{two_v_two:?}");
+    }
+
     struct Fixed(Vec<f64>);
     impl StepReward for Fixed {
         fn reset(&mut self, _initial: &StateView) {}

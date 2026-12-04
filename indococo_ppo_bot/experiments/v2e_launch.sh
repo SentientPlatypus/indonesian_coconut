@@ -39,6 +39,8 @@ MID_GAMES=${MID_GAMES:-100}; EV_THREADS=${EV_THREADS:-8}; MIN_FREE_GB=${MIN_FREE
 TRAIN_TMPL=${TRAIN_TMPL:-train_v2e.toml}; REWARD_TMPL=${REWARD_TMPL:-v2e.toml}
 # V2e toggles (default on for this launcher; set to 0 to fall back to V2d behaviour).
 export INDOCOCO_V2E_OBS=${INDOCOCO_V2E_OBS:-1} INDOCOCO_V2E_CHAIN=${INDOCOCO_V2E_CHAIN:-1}
+# V2e in-step link trigger (RocketGPU kernel override for jump + dodge-direction choices).
+export INDOCOCO_V2E_LINK_TRIGGER=${INDOCOCO_V2E_LINK_TRIGGER:-1}
 mkdir -p $X/logs $X/checkpoints $X/opponents
 log() { echo "$(date '+%F %T %Z') $*" | tee -a $X/logs/train.log; }
 die() { log "FATAL: $*"; exit 1; }

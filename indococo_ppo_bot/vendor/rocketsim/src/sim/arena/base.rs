@@ -79,6 +79,13 @@ pub trait Vis: Send + Sync + Any {
 /// arena.reset_to_random_kickoff(Some(0));
 /// let events = arena.step_tick();
 /// ```
+/// V2e RLBot wheel obs side data of one car (see [`Arena::v2e_wheel_sample`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct V2eWheelSample {
+    pub susp_comp_uu: [f32; 4],
+    pub contact_normal: [f32; 3],
+}
+
 pub struct Arena {
     pub(crate) bullet_world: DiscreteDynamicsWorld,
     config: ArenaConfig,
@@ -1107,6 +1114,37 @@ impl Arena {
     /// Immutable car info (team, hitbox preset). Panics if `car_idx` is OOB.
     pub fn get_car_info(&self, car_idx: usize) -> &CarInfo {
         &self.cars[car_idx].info
+    }
+
+    /// V2e (RLBot pack wheel obs): per-wheel suspension compression (uu, v3 wheel order = native ^ 1; 0 unless the
+    /// wheel ray hit something) and the contact normal, computed like RocketGPU `V2eRecordTick`: mean of the wheel
+    /// normals whose hit is static arena geometry, else the body world-contact normal, else 0 (normalized).
+    pub fn v2e_wheel_sample(&self, car_idx: usize) -> V2eWheelSample {
+        let car = &self.cars[car_idx];
+        let mut out = V2eWheelSample::default();
+        let mut nsum = Vec3A::ZERO;
+        let mut nworld = 0;
+        for (native, wheel) in car.bullet_vehicle.wheels.iter().enumerate() {
+            let Some(info) = wheel.raycast_info.as_ref() else { continue };
+            let comp = (wheel.suspension_rest_length_1 - info.suspension_length) * BT_TO_UU;
+            out.susp_comp_uu[native ^ 1] = comp.max(0.0);
+            if self.bullet_world.bodies()[info.ground_body_idx].user_idx == UserInfoType::None {
+                nsum += info.contact_normal;
+                nworld += 1;
+            }
+        }
+        if nworld == 0 {
+            if let Some(n) = car.state.world_contact_normal() {
+                nsum = n;
+                nworld = 1;
+            }
+        }
+        let len = nsum.length();
+        if nworld > 0 && len > 1e-6 {
+            let n = nsum / len;
+            out.contact_normal = [n.x, n.y, n.z];
+        }
+        out
     }
 
     /// Current car state (updated after every [`Arena::step_tick`]).

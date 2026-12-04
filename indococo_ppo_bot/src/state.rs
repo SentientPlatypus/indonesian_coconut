@@ -63,6 +63,9 @@ pub struct CarView {
     pub has_double_jumped: bool,
     pub air_time_since_jump: f64,
     pub flip_time: f64,
+    /// The car's queued controls are jump + a dodge direction (|pitch| + |yaw| + |roll| >= 0.5): the V2e
+    /// "jump+direction choice" (the link trigger's candidate).
+    pub jump_dir_choice: bool,
 }
 
 impl CarView {
@@ -212,6 +215,8 @@ impl StateView {
                     has_double_jumped: car.has_double_jumped,
                     air_time_since_jump: f64::from(car.air_time_since_jump),
                     flip_time: f64::from(car.flip_time),
+                    jump_dir_choice: car.controls.jump
+                        && car.controls.pitch.abs() + car.controls.yaw.abs() + car.controls.roll.abs() >= 0.5,
                 }
             })
             .collect();

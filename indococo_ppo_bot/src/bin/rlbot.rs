@@ -404,21 +404,32 @@ fn choose_model(per_team: usize) -> usize {
     });
     // Auto-picked pack weights are V2 (270). Do not silently drop to a
     // 92/106/235 layout when someone pastes the wrong file.
-    if auto && width != obs::PRED_OBS_SIZE {
+    let v2e_width = obs::PRED_OBS_SIZE + indococo_bot::v2e::V2E_LEN;
+    if auto && width != obs::PRED_OBS_SIZE && width != v2e_width {
         panic!(
             "indococo-rlbot: refused to load {}: actor input width is {width}, \
              but this pack's default obs builder is {}-wide (V2 team-ext + prediction, \
-             obs_wheels {}). This is not a silent fallback. Paste a 270-wide V2 actor, \
-             or pass --1v1/--team to load a net with a different layout.",
+             obs_wheels {}) or {v2e_width}-wide (V2e: + 78 wheel / suspension columns). This is not a silent \
+             fallback. Paste a 270- or {v2e_width}-wide V2 actor, or pass --1v1/--team to load a net with a \
+             different layout.",
             path.display(),
             obs::PRED_OBS_SIZE,
             obs::obs_wheels()
         );
     }
+    // V2e: a 348-wide actor turns on the 78 V2e obs columns (shadow-sim wheel data) and the in-step link trigger,
+    // with no flags (drop-in weights). A 270-wide actor keeps V2d behaviour.
+    let v2e = width == v2e_width;
+    indococo_bot::v2e::set_v2e_obs(v2e);
+    rlgymppo_rlbot::v2e_rlbot::set_enabled(v2e);
+    if v2e && std::env::var_os("INDOCOCO_V2E_LINK_TRIGGER").is_none() {
+        // SAFETY: before the agent threads start and before the OnceLock in dash_macro is read.
+        unsafe { std::env::set_var("INDOCOCO_V2E_LINK_TRIGGER", "1") };
+    }
     // TM1/TM2 team-ext nets (235 inputs) serve 1v1, 2v2 and 3v3; TM3 nets
     // (270) add the ball prediction + nearest big pad, rolled out at runtime
     // on a ball-only arena from the embedded meshes.
-    let pred = width == obs::PRED_OBS_SIZE;
+    let pred = width == obs::PRED_OBS_SIZE || v2e;
     let team = pred || width == obs::TEAM_OBS_SIZE;
     let ext = if team || width == obs::ext_obs_size_for(1) {
         true
@@ -584,10 +595,9 @@ fn v2_selfcheck(width: usize) {
     if !obs::obs_wheels() {
         return;
     }
-    assert_eq!(
-        width,
-        obs::PRED_OBS_SIZE,
-        "V2b is a 270-wide pred-obs net; got {width}"
+    assert!(
+        width == obs::PRED_OBS_SIZE || width == obs::PRED_OBS_SIZE + indococo_bot::v2e::V2E_LEN,
+        "V2b is a 270-wide pred-obs net (348 with the V2e columns); got {width}"
     );
     // Build one ego obs from a fixed car and check the on_ground column (index 1 in car_obs / flags after
     // invert? car_obs starts with ... look at obs.rs). We compare flags-derived value through the public helper.

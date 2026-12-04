@@ -791,12 +791,28 @@ pub struct ChainDash {
     pub zero_boost: f32,
     pub boost: [f32; 2],
     pub ball_dist: [f32; 2],
+    /// V2e: `air` (V2 default: falling 50-350 uu), `ground` (grounded, speed / boost centred by a triangular draw),
+    /// `mixed` (half grounded, half the V2 falling start), `mid_chain` (low, 15-45 uu, tilted onto 2 wheels, flip
+    /// re-armed: `has_jumped = false`).
+    pub variant: String,
 }
 
 impl Default for ChainDash {
     fn default() -> Self {
-        Self { height: [50.0, 350.0], speed: [600.0, 2000.0], zero_boost: 0.7, boost: [10.0, 100.0], ball_dist: [800.0, 4000.0] }
+        Self {
+            height: [50.0, 350.0],
+            speed: [600.0, 2000.0],
+            zero_boost: 0.7,
+            boost: [10.0, 100.0],
+            ball_dist: [800.0, 4000.0],
+            variant: "air".to_string(),
+        }
     }
+}
+
+/// Triangular draw on `[lo, hi]` (two uniform draws averaged): centred, unlike a uniform draw.
+fn triangular(rng: &mut impl RngExt, r: [f32; 2]) -> f32 {
+    0.5 * (rng.random_range(r[0]..=r[1]) + rng.random_range(r[0]..=r[1]))
 }
 
 impl<SI: SharedInfoRng> StateSetter<SI> for ChainDash {
@@ -814,16 +830,46 @@ impl<SI: SharedInfoRng> StateSetter<SI> for ChainDash {
                 let d = lo + (hi - lo) * u();
                 Vec3A::new(ball.x + d * a.cos(), ball.y + d * a.sin(), CAR_REST_HEIGHT)
             });
-            pos.z = range(rng, self.height);
+            let ground = match self.variant.as_str() {
+                "ground" => true,
+                "mixed" => rng.random_range(0.0f32..1.0) < 0.5,
+                _ => false,
+            };
+            let mid = self.variant == "mid_chain";
+            pos.z = if ground {
+                CAR_REST_HEIGHT
+            } else if mid {
+                rng.random_range(15.0f32..45.0)
+            } else {
+                range(rng, self.height)
+            };
             let to_ball = Vec3A::new(ball.x - pos.x, ball.y - pos.y, 0.0).normalize_or_zero();
             let turn = rng.random_range(-25.0f32..25.0).to_radians();
             let dir = Vec3A::new(to_ball.x * turn.cos() - to_ball.y * turn.sin(), to_ball.x * turn.sin() + to_ball.y * turn.cos(), 0.0);
-            let boost = if rng.random_range(0.0f32..1.0) < self.zero_boost { 0.0 } else { range(rng, self.boost) };
+            let boost = if ground || mid {
+                triangular(rng, self.boost)
+            } else if rng.random_range(0.0f32..1.0) < self.zero_boost {
+                0.0
+            } else {
+                range(rng, self.boost)
+            };
             let mut car = grounded(pos, dir, boost);
             car.phys.pos = pos;
-            car.phys.vel = dir * range(rng, self.speed);
-            car.set_contact_flags(false, [false; 4]);
-            arena.set_car_state(idx, car.core());
+            car.phys.vel = dir * if ground || mid { triangular(rng, self.speed) } else { range(rng, self.speed) };
+            if mid {
+                // rocked onto 2 wheels: roll 12-22 deg, flip available
+                let roll = rng.random_range(12.0f32..22.0).to_radians() * if rng.random_range(0.0f32..1.0) < 0.5 { 1.0 } else { -1.0 };
+                car.phys.rot_mat *= Mat3A::from_rotation_x(roll);
+                car.has_jumped = false;
+            }
+            if !ground {
+                car.set_contact_flags(false, [false; 4]);
+            }
+            if mid {
+                arena.set_car_state_full(idx, car);
+            } else {
+                arena.set_car_state(idx, car.core());
+            }
             placed.push(pos);
         }
     }
@@ -1146,6 +1192,68 @@ impl<SI: SharedInfoRng> StateSetter<SI> for LowBoostLive {
     }
 }
 
+/// V2e `two_v_one`: a 2v1 attack in the attacking third. The attacking team (random) has its ball carrier 800-2500 uu
+/// from the opponents' goal at 400-1600 uu/s toward it, its teammate 800-1800 uu beside / behind (a pass option). The
+/// defending team has one defender goal-side of the ball; its second car (2v2 / 3v3) is back in the other half, out of the
+/// play, so it is 2v1 at the net. In 1v1 this is a plain 1v1 attack.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct TwoVOne {
+    pub ball_goal_dist: [f32; 2],
+    pub carrier_speed: [f32; 2],
+    pub boost: [f32; 2],
+}
+
+impl Default for TwoVOne {
+    fn default() -> Self {
+        Self { ball_goal_dist: [1000.0, 2800.0], carrier_speed: [400.0, 1600.0], boost: [0.0, 50.0] }
+    }
+}
+
+impl<SI: SharedInfoRng> StateSetter<SI> for TwoVOne {
+    fn apply(&mut self, arena: &mut Arena, shared_info: &mut SI) {
+        arena.reset_to_random_kickoff(None);
+        let rng = shared_info.rng();
+        let atk_even = rng.random_range(0..2u32) == 0;
+        // attack sign of the attackers: blue (+y) or orange (-y)
+        let s = if atk_even { 1.0 } else { -1.0 };
+        let goal = Vec3A::new(0.0, s * BACK_WALL_Y, 0.0);
+        let bd = range(rng, self.ball_goal_dist);
+        let bx = rng.random_range(-1800.0..1800.0);
+        let ball = clamp_field(Vec3A::new(bx, s * (BACK_WALL_Y - bd), 93.0));
+        let d = goal - ball;
+        let to_goal = Vec3A::new(d.x, d.y, 0.0).normalize_or_zero();
+        arena.set_ball_state(ball_at(ball, to_goal * rng.random_range(0.0..600.0)));
+        let mut placed = Vec::new();
+        let (mut atk_n, mut def_n) = (0, 0);
+        for idx in 0..arena.num_cars() {
+            let is_atk = (idx % 2 == 0) == atk_even;
+            let role = if is_atk { atk_n } else { def_n };
+            if is_atk { atk_n += 1 } else { def_n += 1 };
+            let pos = free_spot(rng, &placed, ball, 500.0, |u| match (is_atk, role) {
+                (true, 0) => ball - to_goal * (250.0 + 500.0 * u()),
+                (true, _) => {
+                    let side = if u() < 0.5 { -1.0 } else { 1.0 };
+                    ball - to_goal * (800.0 + 1000.0 * u()) + Vec3A::new(side * (700.0 + 1100.0 * u()), 0.0, 0.0)
+                }
+                (false, 0) => ball + to_goal * (300.0 + 900.0 * u()) + Vec3A::new((u() - 0.5) * 800.0, 0.0, 0.0),
+                _ => Vec3A::new((u() - 0.5) * 6000.0, -s * (1500.0 + 2500.0 * u()), CAR_REST_HEIGHT),
+            });
+            let speed = if is_atk || role == 0 {
+                triangular(rng, self.carrier_speed)
+            } else {
+                rng.random_range(0.0..600.0)
+            };
+            let boost = triangular(rng, self.boost);
+            let mut car = grounded(pos, ball - pos, boost);
+            let nose = car.phys.rot_mat.col(0);
+            car.phys.vel = nose * speed;
+            arena.set_car_state(idx, car.core());
+            placed.push(pos);
+        }
+    }
+}
+
 #[cfg(test)]
 mod v2c_setter_tests {
     use super::*;
@@ -1325,6 +1433,70 @@ mod v2d_setter_tests {
                 }
             }
         }
+    }
+
+
+    #[test]
+    fn v2e_chain_variants_and_two_v_one() {
+        let mut si = Si(SmallRng::seed_from_u64(7));
+        for per_team in 1..=3 {
+            let mut a = arena(per_team);
+            let mut g = ChainDash { variant: "ground".into(), height: [17.0, 17.0], speed: [400.0, 1600.0], zero_boost: 0.0, boost: [0.0, 50.0], ..ChainDash::default() };
+            let mut speeds = Vec::new();
+            for _ in 0..300 {
+                g.apply(&mut a, &mut si);
+                for i in 0..a.num_cars() {
+                    let c = a.get_car_state(i);
+                    assert!(c.boost <= 50.0 + 1e-3, "boost {}", c.boost);
+                    assert!((399.0..=1600.5).contains(&c.phys.vel.with_z(0.0).length()), "speed");
+                    assert!(c.phys.pos.z < 25.0, "grounded z {}", c.phys.pos.z);
+                    speeds.push(c.phys.vel.with_z(0.0).length());
+                }
+            }
+            let mean = speeds.iter().sum::<f32>() / speeds.len() as f32;
+            assert!((mean - 1000.0).abs() < 60.0, "triangular speed centred on 1000: {mean}");
+            let mut m = ChainDash { variant: "mid_chain".into(), speed: [800.0, 1800.0], boost: [0.0, 50.0], ..ChainDash::default() };
+            for _ in 0..100 {
+                m.apply(&mut a, &mut si);
+                for i in 0..a.num_cars() {
+                    let c = a.get_car_state(i);
+                    assert!((14.0..=46.0).contains(&c.phys.pos.z), "mid z {}", c.phys.pos.z);
+                    assert!(!c.has_jumped, "flip re-armed");
+                    let up = c.phys.rot_mat.z_axis;
+                    let roll = c.phys.rot_mat.y_axis.z.atan2(up.z).to_degrees().abs();
+                    assert!((11.0..=23.0).contains(&roll), "rolled {roll}");
+                }
+            }
+            let mut t = TwoVOne::default();
+            for _ in 0..100 {
+                t.apply(&mut a, &mut si);
+                if per_team == 1 {
+                    continue;
+                }
+                // exactly one team has a car far back in the other half: that is the lone defender's team
+                let ball = a.get_ball_state().phys.pos;
+                let back_blue = (0..a.num_cars()).filter(|&i| i % 2 == 0).filter(|&i| a.get_car_state(i).phys.pos.y * ball.y < 0.0 && (a.get_car_state(i).phys.pos.y - ball.y).abs() > 2500.0).count();
+                let back_orange = (0..a.num_cars()).filter(|&i| i % 2 == 1).filter(|&i| a.get_car_state(i).phys.pos.y * ball.y < 0.0 && (a.get_car_state(i).phys.pos.y - ball.y).abs() > 2500.0).count();
+                assert!(back_blue == 0 || back_orange == 0, "only the defending team is pulled back: {back_blue} {back_orange}");
+            }
+        }
+    }
+
+    /// V2e train template: the V2e chain setter variants (ground / mixed / mid_chain, 0.10) and the 2v1 setter (0.05);
+    /// total 1.0.
+    #[test]
+    fn v2e_train_template_setter_mix() {
+        let mut text = include_str!("../experiments/train_v2e.toml").to_string();
+        for (k, v) in [("@RUN@", "/tmp/x"), ("@ITERATIONS@", "1"), ("@WARM@", "0"), ("@HOLD@", "0"), ("@KEEP@", "3")] {
+            text = text.replace(k, v);
+        }
+        let v: toml::Value = toml::from_str(&text).expect("train_v2e.toml");
+        let list: Vec<crate::setters::WeightedSetter> = v["state_setters"].clone().try_into().expect("state_setters");
+        let total: f32 = list.iter().map(|s| s.weight).sum();
+        assert!((total - 1.0).abs() < 1e-5, "{total}");
+        let w = |l: &str| list.iter().filter(|s| s.kind.label() == l).map(|s| s.weight).sum::<f32>();
+        assert!((w("two_v_one") - 0.05).abs() < 1e-6);
+        assert!((w("chain_dash") - 0.12).abs() < 1e-6, "air 0.02 + ground 0.05 + mixed 0.03 + mid_chain 0.02");
     }
 }
 

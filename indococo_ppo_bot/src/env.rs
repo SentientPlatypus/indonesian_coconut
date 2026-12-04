@@ -619,6 +619,75 @@ mod tests {
         assert_eq!((run(false), run(true)), (false, true));
     }
 
+    /// V2e in-step link trigger, mid-chain at ts8. Setup (exact per-tick inputs, as `/workspace/jumpless_chain`): jump
+    /// 1 tick @0, backward jump+dodge @106, short jump @110, forward jump+dodge @121 (RocketGPU's version of the stock
+    /// burst in `/workspace/jumpless_chain/burst4_120hz.csv`, whose short jump @108 does not rock the car here). From
+    /// tick 122 the ts8 policy (8-tick holds) chooses "jump + forward" for every step. The trigger (applied per tick as the
+    /// RocketGPU kernel `StepEnvPreTickCar` override does, via `dash_macro::link_jump`, because the kernel reads its env
+    /// flag once per process) adds a low link at 133 (z 29.5, 739 -> 1239 uu/s); without it the held jump wastes the
+    /// edge. shortcut: the backward entry itself needs has_jumped = true, so the trigger cannot place it; this test
+    /// covers links after a scripted entry.
+    #[cfg(feature = "train")]
+    #[test]
+    fn v2e_link_trigger_multi_link_burst_at_ts8() {
+        use rlgymppo::dash_macro;
+        use rlgymppo_utils::rlgym::rocketsim::{Arena, CarBodyConfig, CarControls, GameMode, Mat3A, Team, Vec3A};
+        init(concat!(env!("CARGO_MANIFEST_DIR"), "/../collision_meshes"), true).expect("collision meshes");
+        let drive = CarControls { throttle: 1.0, ..CarControls::DEFAULT };
+        let setup: &[(usize, usize, bool, f32)] = &[(0, 1, true, 0.0), (106, 107, true, 1.0), (110, 111, true, 0.0), (121, 122, true, -1.0)];
+        const SETUP_END: usize = 122;
+        let run = |trigger: bool| -> Vec<(usize, f32)> {
+            let mut a = Arena::new(GameMode::Soccar);
+            let c = a.add_car(Team::Blue, CarBodyConfig::OCTANE);
+            a.sleep_ball();
+            a.edit_ball_state(|b| b.phys.pos = Vec3A::new(3000.0, 4000.0, 93.0));
+            a.edit_car_state_full(c, |s| {
+                s.phys.pos = Vec3A::new(0.0, -3000.0, 17.01);
+                s.phys.rot_mat = Mat3A::from_rotation_z(std::f32::consts::FRAC_PI_2);
+                s.phys.vel = Vec3A::new(0.0, 1000.0, 0.0);
+            });
+            for _ in 0..10 {
+                a.set_car_controls(c, drive);
+                a.step_tick();
+            }
+            let mut dodges = Vec::new();
+            let mut prev_flipped = a.get_car_state(c).has_flipped;
+            for t in 0..200 {
+                let mut held = drive;
+                if t < SETUP_END {
+                    for &(f, to, j, p) in setup {
+                        if t >= f && t < to {
+                            held.jump |= j;
+                            held.pitch = p;
+                        }
+                    }
+                } else {
+                    held.jump = true;
+                    held.pitch = -1.0;
+                }
+                let mut applied = held;
+                if trigger && t >= SETUP_END && dash_macro::link_candidate(&held) {
+                    let st = a.get_car_state(c);
+                    applied.jump = dash_macro::link_jump(&held, st, st.prev_controls().jump);
+                }
+                a.set_car_controls(c, applied);
+                a.step_tick();
+                let st = a.get_car_state(c);
+                if st.has_flipped && !prev_flipped {
+                    dodges.push((t, st.phys.pos.z));
+                }
+                prev_flipped = st.has_flipped;
+            }
+            dodges
+        };
+        let on = run(true);
+        let off = run(false);
+        let low_after = |d: &[(usize, f32)]| d.iter().filter(|&&(t, z)| t >= SETUP_END && z < 40.0).count();
+        println!("V2E_BURST ts8 trigger on={on:?} off={off:?}");
+        assert_eq!(low_after(&on), 1, "trigger on: one low link after the setup: {on:?}");
+        assert_eq!(low_after(&off), 0, "trigger off: no low link after the setup: {off:?}");
+    }
+
     /// `create_env_sized` adds cars Blue, Orange, Blue, Orange, … so
     /// `team_setters::attack_sign(idx)` (sign from `idx % 2`) matches the
     /// arena team. A future `add_car` order change would silently put

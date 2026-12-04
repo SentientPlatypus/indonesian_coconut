@@ -5590,3 +5590,17 @@ of live ckpt `exp_V2d/checkpoints/1796398174` (`cumulative_timesteps = 748412000
 1v1 79-25 (76.0%), 2v2 63-41 (60.6%), 3v3 68-36 (65.4%); vs V2c at launch (56 g) 30-26 (53.6%),
 29-27 (51.8%), 24-31 (43.6%, 1 draw). The V2d trainer was not touched (actor.bpk copied off
 the box; no file written on the tight EC2 disks).
+
+## V2e build (2026-12-04): link trigger, net-chain pay, chain setters, roles
+
+Built on `indococo-ppo-V2` on top of bc6e57e (V2e staged). Not launched yet in this note.
+- In-step link trigger (`INDOCOCO_V2E_LINK_TRIGGER=1`): per-tick jump override in the RocketGPU tick and in the RLBot
+  agent. Test `v2e_link_trigger_multi_link_burst_at_ts8`: scripted entry (jump @0, backward dodge @106, short jump @110,
+  forward dodge @121; RocketGPU's version of the stock burst, whose short jump @108 lands flat here), then the ts8 policy
+  holds "jump + forward": trigger on adds a low link at tick 133 (z 29.5, 739 -> 1239 uu/s), trigger off adds none.
+  Limit: the backward entry has `has_jumped = true`, so the written `has_jumped = false` condition never places it.
+- Chain reward: net high-water link pay above the entry speed, links x2, lone wavedash x0.5, no-dodge cost 0.01,
+  regulator cap-only. Test `v2e_net_chain_backward_entry_must_earn_back`.
+- Setters: chain_dash ground 0.05 / mixed 0.03 / mid_chain 0.02 / air 0.02, two_v_one 0.05; low_air_turn 0.12 -> 0.06,
+  angled_slow_start 0.09 -> 0.06, defend_carry 0.06 -> 0.04, recovery 0.04 -> 0.03; sum 1.0.
+- Roles: playmaking_bump 10 -> 660 (clearing credit, 55% of goal), `team.v2e_two_v_one_mult = 2.0`. Team spirit 1.0 -> 1.0.

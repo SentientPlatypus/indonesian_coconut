@@ -72,16 +72,16 @@ weight = 0.14
 mode_weights = { "3" = 0.20 }
 [[state_setters]]
 kind = "angled_slow_start"
-weight = 0.09
+weight = 0.06
 [[state_setters]]
 kind = "low_air_turn"
-weight = 0.12
+weight = 0.06
 [[state_setters]]
 kind = "low_boost_live"
 weight = 0.05
 [[state_setters]]
 kind = "recovery"
-weight = 0.04
+weight = 0.03
 [[state_setters]]
 kind = "demo_chase"
 weight = 0.04
@@ -91,7 +91,7 @@ weight = 0.06
 distance = [1800.0, 3000.0]
 [[state_setters]]
 kind = "chain_dash"
-weight = 0.05
+weight = 0.02
 [[state_setters]]
 kind = "random"
 weight = 0.01
@@ -112,7 +112,7 @@ weight = 0.08
 paths = { "2" = "/home/ubuntu/ippo_runs/exp_TM13/pregoal_2v2.f32", "3" = "/home/ubuntu/ippo_runs/exp_TM13/pregoal_3v3.f32" }
 [[state_setters]]
 kind = "defend_carry"
-weight = 0.06
+weight = 0.04
 [[state_setters]]
 kind = "aerial_defense"
 weight = 0.03
@@ -141,6 +141,36 @@ weight = 0.01
 [[state_setters]]
 kind = "air_near_ball"
 weight = 0.005
+
+# V2e chain setters (~0.15 total with the airborne chain_dash 0.02, low_boost_live 0.05 race and demo_chase 0.04):
+# grounded 400-1600 uu/s, 0-50 boost, both drawn centred (triangular) around 1000 uu/s / 35 boost.
+[[state_setters]]
+kind = "chain_dash"
+variant = "ground"
+weight = 0.05
+height = [17.0, 17.0]
+speed = [400.0, 1600.0]
+zero_boost = 0.0
+boost = [0.0, 50.0]
+# half grounded, half the V2 falling start; speed centred 700-800 uu/s
+[[state_setters]]
+kind = "chain_dash"
+variant = "mixed"
+weight = 0.03
+speed = [700.0, 800.0]
+zero_boost = 0.0
+boost = [0.0, 50.0]
+# mid-chain: low (15-45 uu), rolled onto 2 wheels, flip re-armed (has_jumped = false)
+[[state_setters]]
+kind = "chain_dash"
+variant = "mid_chain"
+weight = 0.02
+speed = [800.0, 1800.0]
+boost = [0.0, 50.0]
+# V2e roles: 2v1 attack (weight 0.05), pairs with the double-commit penalty
+[[state_setters]]
+kind = "two_v_one"
+weight = 0.05
 
 # No TM12 critic extras (start is the TM10 270-wide team/pred checkpoint).
 [critic]

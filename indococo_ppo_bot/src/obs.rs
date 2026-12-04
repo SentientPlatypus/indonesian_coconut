@@ -813,17 +813,41 @@ pub fn append_v2e(
     }
 }
 
-/// Pack / no-`train` build: V2e columns are trainer-only. `v2e_obs()` is false
-/// in the stub, so this is not on the live RLBot path.
+/// Pack / no-`train` build: the 78 V2e columns from the RLBot shadow sim (side channel filled every tick by the RLBot
+/// agent, `rlgymppo_rlbot::v2e_rlbot`). Same slot order and scaling as the trainer version. No shadow data -> the
+/// suspension / normal columns are 0; wheel bits and timers come from the state.
 #[cfg(not(feature = "train"))]
 pub fn append_v2e(
     o: &mut Vec<f32>,
-    _state: &GameState,
-    _i: usize,
-    _perm: Option<&[usize]>,
+    state: &GameState,
+    i: usize,
+    perm: Option<&[usize]>,
     _v2e: Option<&crate::v2e::V2eStep>,
 ) {
-    let _ = o;
+    let shadow = crate::v2e::shadow_step();
+    let info = &state.cars[i].0;
+    let idx: Vec<usize> = match perm {
+        Some(p) if p.len() == state.cars.len() => p.to_vec(),
+        _ => (0..state.cars.len()).collect(),
+    };
+    let allies: Vec<usize> = idx.iter().copied().filter(|&j| j != i && state.cars[j].0.team == info.team).collect();
+    let opps: Vec<usize> = idx.iter().copied().filter(|&j| state.cars[j].0.team != info.team).collect();
+    let mut slots: Vec<Option<usize>> = vec![Some(i)];
+    slots.extend((0..TEAM_ALLY_SLOTS).map(|k| allies.get(k).copied()));
+    slots.extend((0..TEAM_OPP_SLOTS).map(|k| opps.get(k).copied()));
+    let empty = crate::v2e::ShadowCar::default();
+    for j in slots {
+        let cols = match j {
+            Some(j) => {
+                let c = &state.cars[j].1;
+                let wheels = c.wheels_with_contact().map(|w| w.is_some());
+                let v = shadow.cars.get(j).unwrap_or(&empty);
+                crate::v2e::car_cols(Some((v, wheels, c.flip_time, c.auto_flip_timer)))
+            }
+            None => crate::v2e::car_cols(None),
+        };
+        o.extend_from_slice(&cols);
+    }
 }
 
 /// V2e train-time robustness on the new columns of one row: with probability `drop_p` every new column becomes

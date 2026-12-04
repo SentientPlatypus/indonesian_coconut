@@ -50,6 +50,20 @@ pub struct ChainDashParams {
     /// V2e regulator: target share of the step's summed |weighted| reward for chain_dash, and the hard stop.
     pub v2e_reg_target: f64,
     pub v2e_reg_hard: f64,
+    /// V2e final design: link window (s) from the last floor landing to the next floor-pose dodge start.
+    pub v2e_link_window_s: f64,
+    /// V2e: a link whose gap is <= this (s) pays in full; linear taper to 0 at `v2e_link_window_s`.
+    pub v2e_link_full_s: f64,
+    /// V2e: a chain starts only if the speed just before its entry dodge is below this (uu/s); checked once per chain.
+    pub v2e_chain_start_max: f64,
+    /// V2e: pay multiplier of a lone wavedash landing (base cut ~50%).
+    pub v2e_wavedash_scale: f64,
+    /// V2e: pay multiplier of chain links (double the per-link pay vs V2d).
+    pub v2e_link_scale: f64,
+    /// V2e: multiplier when the car moves neither forward nor toward the ball (soft direction bonus: 1 otherwise).
+    pub v2e_away_scale: f64,
+    /// V2e: cost (reward units, before the chain_dash weight) on a step whose jump+direction choice produced no dodge.
+    pub v2e_no_dodge_cost: f64,
 }
 
 /// V2e regulator state (process-wide: all envs share one multiplier). EMA of the chain_dash share of |reward|, and the
@@ -68,19 +82,20 @@ pub fn v2e_reg_mult() -> f64 {
 }
 
 /// V2e regulator step, called once per env-step with the chain_dash share of this step's summed |weighted| reward
-/// (after the multiplier). Multiplicative update toward `target` (gain 0.05 per step on the log ratio), and a faster
-/// cut (x0.9) whenever the EMA is above `hard`. Multiplier clamped to [0.05, 4].
-pub fn v2e_regulate(share: f64, target: f64, hard: f64) {
+/// (after the multiplier). Cap only (V2e final design: no chain-share target): while the EMA is above `hard` the
+/// multiplier is cut x0.9 per step; below `hard` it relaxes back toward 1 (x1.01 per step), never above 1. Clamped to
+/// [0.05, 1]. `target` is ignored (kept for config compatibility). The 8% kill switch stays a manual watch.
+pub fn v2e_regulate(share: f64, _target: f64, hard: f64) {
     use std::sync::atomic::Ordering::Relaxed;
     let ema = load(&V2E_REG_EMA).map_or(share, |e| 0.99 * e + 0.01 * share);
     V2E_REG_EMA.store(ema.to_bits(), Relaxed);
     let mut m = v2e_reg_mult();
     if ema > hard {
         m *= 0.9;
-    } else if ema > 0.0 && target > 0.0 {
-        m *= (target / ema).powf(0.05);
+    } else if m < 1.0 {
+        m = (m * 1.01).min(1.0);
     }
-    V2E_REG_MULT.store(m.clamp(0.05, 4.0).to_bits(), Relaxed);
+    V2E_REG_MULT.store(m.clamp(0.05, 1.0).to_bits(), Relaxed);
 }
 
 impl Default for ChainDashParams {
@@ -100,6 +115,13 @@ impl Default for ChainDashParams {
             v2e_supersonic: 2200.0,
             v2e_reg_target: 0.015,
             v2e_reg_hard: 0.03,
+            v2e_link_window_s: 0.3,
+            v2e_link_full_s: 0.1,
+            v2e_chain_start_max: 1600.0,
+            v2e_wavedash_scale: 0.5,
+            v2e_link_scale: 2.0,
+            v2e_away_scale: 0.5,
+            v2e_no_dodge_cost: 0.01,
         }
     }
 }
@@ -133,6 +155,35 @@ struct CarDash {
     /// Horizontal speed at the previous landing (V2d monotone gate).
     last_speed: f64,
     chain: u32,
+    /// Previous tick: >= 3 floor wheels.
+    prev_floor: bool,
+    /// A chain link whose net gain is not settled yet (V2e).
+    pending_link: bool,
+    /// The pending dodge (awaiting its landing) was a chain link (V2e).
+    dodge_is_link: bool,
+    /// V2e net chain state.
+    v2e: V2eChain,
+}
+
+/// V2e: one chain = an entry dodge (speed before it < `v2e_chain_start_max`, checked once) and the links after it.
+/// Pay is on the chain's NET speed gain: a link pays only for how far it pushes the chain's high-water speed above
+/// the entry speed, so a backward entry's loss must be earned back first.
+#[derive(Clone, Copy, Debug, Default)]
+struct V2eChain {
+    active: bool,
+    /// Horizontal speed just before the entry dodge.
+    start_speed: f64,
+    /// Highest horizontal speed reached since the entry dodge.
+    hwm: f64,
+    /// Part of `hwm - start_speed` already paid (uu/s).
+    credited: f64,
+    /// Tick of the last floor landing (any landing on the floor).
+    last_floor_land: Option<u64>,
+    /// Links in this chain.
+    links: u32,
+    /// Taper / direction factor of the latest link.
+    taper: f64,
+    dir: f64,
 }
 
 fn hspeed(c: &CarView) -> f64 {
@@ -282,6 +333,19 @@ pub struct TickSample {
     pub forward_speed: f64,
     pub boost: f64,
     pub demoed: bool,
+    /// >= 1 wheel on a world surface with an upward normal (floor pose, e.g. rocked onto 2 wheels).
+    pub floor_pose: bool,
+}
+
+/// One car's V2e chain result for a decision.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct V2ePay {
+    /// Lone wavedash landings (dodge -> floor landing), V2d pay formula x `v2e_wavedash_scale`.
+    pub wavedash: f64,
+    /// Chain links (floor-pose dodge starts within the link window of the last floor landing), net high-water pay.
+    pub links: f64,
+    /// A dodge started in this decision.
+    pub dodged: bool,
 }
 
 fn popcount(m: u8) -> usize {
@@ -306,6 +370,7 @@ pub fn samples_from_trace(v2e: &crate::v2e::V2eStep, c: usize, end_tick: u64) ->
             forward_speed: f64::from(s.forward_speed),
             boost: f64::from(s.boost),
             demoed: s.demoed != 0,
+            floor_pose: popcount(s.wheel_floor) >= 1,
         })
         .collect()
 }
@@ -339,6 +404,7 @@ impl ChainDashTracker {
                     forward_speed: c.vel.dot(c.forward),
                     boost: c.boost,
                     demoed: c.is_demoed(),
+                    floor_pose: c.on_world_surface(),
                 }];
                 Self::car_ticks(d, c, state, &one, &p, max_age, window)
             } else {
@@ -401,6 +467,148 @@ impl ChainDashTracker {
     }
 }
 
+impl ChainDashTracker {
+    /// V2e final design, per physics tick (trace) and per car:
+    /// * dodge start: `has_flipped` rises, or `flip_time` drops while `has_flipped` was off (as [`Self::step`]).
+    /// * floor landing: not on the floor last tick, >= 3 floor wheels now.
+    /// * chain: starts at a dodge whose speed just before it is < `v2e_chain_start_max` (checked once). A later
+    ///   floor-pose dodge start (>= 1 floor wheel) within `v2e_link_window_s` of the last floor landing is a link; full
+    ///   pay if that gap is <= `v2e_link_full_s`, linear taper to 0 at the window. The chain ends when the window since
+    ///   the last floor landing has passed without a link.
+    /// * link pay = net high-water gain, settled at every floor landing after a link: max(0, chain hwm - chain start
+    ///   speed) minus what was already credited, / max speed, x the link's taper x direction (1, or `v2e_away_scale` if
+    ///   neither forward nor toward the ball) x `v2e_link_scale`. A backward entry's loss must be earned back first.
+    /// * lone wavedash (a dodge's floor landing within `max_dodge_to_land_s`, dodge not a link) pays the V2d formula x
+    ///   `v2e_wavedash_scale`.
+    /// shortcut: "floor pose" = >= 1 floor wheel in the trace (no z in the ring); a 0-wheel low pose is missed.
+    pub fn step_v2e(&mut self, state: &StateView, samples: &[Vec<TickSample>]) -> Vec<V2ePay> {
+        if self.cars.len() != state.cars.len() {
+            self.reset(state);
+            return vec![V2ePay::default(); state.cars.len()];
+        }
+        let p = self.params.clone();
+        let tps = TICKS_PER_SECOND;
+        let max_age = (p.max_dodge_to_land_s * tps) as u64;
+        let link_window = (p.v2e_link_window_s * tps) as u64;
+        let link_full = (p.v2e_link_full_s * tps) as u64;
+        let mut out = Vec::with_capacity(state.cars.len());
+        for (i, (c, d)) in state.cars.iter().zip(self.cars.iter_mut()).enumerate() {
+            let mut pay = V2ePay::default();
+            let empty = Vec::new();
+            let smp = samples.get(i).unwrap_or(&empty);
+            let one;
+            let smp = if smp.is_empty() {
+                one = vec![TickSample {
+                    tick: state.tick_count,
+                    has_flipped: c.has_flipped,
+                    flip_time: c.flip_time,
+                    on_ground: c.on_ground(),
+                    on_floor: c.on_world_surface(),
+                    hspeed: hspeed(c),
+                    forward_speed: c.vel.dot(c.forward),
+                    boost: c.boost,
+                    demoed: c.is_demoed(),
+                    floor_pose: c.on_world_surface(),
+                }];
+                &one
+            } else {
+                smp
+            };
+            let to_ball = (state.ball.pos - c.pos).truncate().normalize_or_zero();
+            let toward_ball = c.vel.truncate().dot(to_ball) > 0.0;
+            for s in smp {
+                if s.demoed {
+                    *d = CarDash::default();
+                    continue;
+                }
+                let tick = s.tick;
+                let dodged = !d.prev_has_flipped && (s.has_flipped || s.flip_time + 1e-6 < d.prev_flip_time);
+                pay.dodged |= dodged;
+                let landed = !d.prev_floor && s.on_floor;
+                let dir = if s.forward_speed > 0.0 || toward_ball { 1.0 } else { p.v2e_away_scale };
+                // an earlier link is settled when its floor landing comes, or when the next dodge starts
+                let settle_before = d.pending_link && (landed || dodged);
+                if landed {
+                    d.v2e.last_floor_land = Some(tick);
+                }
+                if dodged {
+                    let v = &d.v2e;
+                    let gap = v.last_floor_land.map(|l| tick.saturating_sub(l));
+                    let is_link = v.active && s.floor_pose && matches!(gap, Some(g) if g <= link_window);
+                    d.dodge = Some((tick, d.prev_hspeed));
+                    if is_link {
+                        let g = gap.unwrap_or(0);
+                        let taper = if g <= link_full {
+                            1.0
+                        } else {
+                            (1.0 - (g - link_full) as f64 / link_window.saturating_sub(link_full).max(1) as f64).max(0.0)
+                        };
+                        let v = &mut d.v2e;
+                        v.links += 1;
+                        v.taper = taper;
+                        v.dir = dir;
+                        d.pending_link = true;
+                        d.dodge_is_link = true;
+                    } else {
+                        d.pending_link = false;
+                        d.dodge_is_link = false;
+                        let last = d.v2e.last_floor_land;
+                        if d.prev_hspeed < p.v2e_chain_start_max {
+                            d.v2e = V2eChain {
+                                active: true,
+                                start_speed: d.prev_hspeed,
+                                hwm: d.prev_hspeed,
+                                last_floor_land: last,
+                                ..V2eChain::default()
+                            };
+                        } else {
+                            d.v2e.active = false;
+                        }
+                    }
+                }
+                let v = &mut d.v2e;
+                if v.active {
+                    v.hwm = v.hwm.max(s.hspeed);
+                }
+                if settle_before && v.active {
+                    let net = (v.hwm - v.start_speed).max(0.0);
+                    let inc = (net - v.credited).max(0.0);
+                    v.credited += inc;
+                    pay.links += (inc / CAR_MAX_SPEED).min(1.0) * v.taper * v.dir * p.v2e_link_scale;
+                    if landed {
+                        d.pending_link = false;
+                    }
+                }
+                // lone wavedash: the pending dodge lands on the floor within max_dodge_to_land_s and was not a link
+                if landed {
+                    if let Some((t0, start)) = d.dodge {
+                        if tick > t0 && tick.saturating_sub(t0) <= max_age && !d.dodge_is_link {
+                            let gain_uu = (s.hspeed - start).max(0.0);
+                            let low = if s.boost < p.low_boost_below { p.low_boost_mult } else { 1.0 };
+                            pay.wavedash += (gain_uu / CAR_MAX_SPEED).min(1.0) * low * dir * p.v2e_wavedash_scale;
+                        }
+                        d.dodge = None;
+                    }
+                }
+                // chain timeout: the window since the last floor landing passed without a new link
+                if v.active && !dodged && !d.pending_link {
+                    if let Some(l) = v.last_floor_land {
+                        if tick.saturating_sub(l) > link_window {
+                            v.active = false;
+                        }
+                    }
+                }
+                d.prev_hspeed = s.hspeed;
+                d.prev_floor = s.on_floor;
+                d.prev_has_flipped = s.has_flipped;
+                d.prev_flip_time = s.flip_time;
+            }
+            out.push(pay);
+        }
+        out
+    }
+}
+
 impl StepReward for ChainDash {
     fn reset(&mut self, initial: &StateView) {
         self.tracker.reset(initial);
@@ -421,11 +629,16 @@ impl StepReward for ChainDash {
             };
             let p = self.tracker.params.clone();
             let scale = p.v2e_pay_scale * v2e_reg_mult();
-            return self
-                .tracker
-                .step_ticks(state, &samples)
+            let pays = self.tracker.step_v2e(state, &samples);
+            return pays
                 .iter()
-                .map(|ls| ls.iter().map(|l| self.pay(l) * self.v2e_headroom(l) * scale).sum())
+                .zip(&state.cars)
+                .map(|(x, c)| {
+                    // small boost_waste-style cost: a jump+direction choice that produced no dodge in this step
+                    let dodged = x.dodged;
+                    let cost = if c.jump_dir_choice && !dodged { p.v2e_no_dodge_cost } else { 0.0 };
+                    (x.wavedash + x.links) * scale - cost
+                })
                 .collect();
         }
         self.tracker.step(state).iter().map(|l| l.as_ref().map_or(0.0, |l| self.pay(l))).collect()
@@ -470,6 +683,10 @@ mod tests {
 
     #[test]
     fn landing_with_gain_pays_without_gain_does_not_and_chains_multiply() {
+        // V2d formula; with INDOCOCO_V2E_CHAIN=1 the term is the V2e net-chain / clearing path (own tests).
+        if crate::v2e::v2e_chain() {
+            return;
+        }
         let mut r = ChainDash::new(ChainDashParams::default());
         r.reset(&st(0, car(17.0, 1000.0, true, false, 1.0)));
         let first = dash(&mut r, 100, 1460.0);
@@ -535,6 +752,10 @@ mod tests {
     /// V2d: min_gain, monotone_tol and the low-boost multiplier (defaults leave the V2c behaviour; see the tests above).
     #[test]
     fn v2d_gates_and_low_boost_bonus() {
+        // V2d formula; with INDOCOCO_V2E_CHAIN=1 the term is the V2e net-chain / clearing path (own tests).
+        if crate::v2e::v2e_chain() {
+            return;
+        }
         let params = ChainDashParams { min_gain: 100.0, monotone_tol: 50.0, low_boost_below: 15.0, low_boost_mult: 2.0, chain_bonus: 1.0, chain_cap: 4.0, ..ChainDashParams::default() };
         let mut r = ChainDash::new(params);
         r.reset(&st(0, car(17.0, 1000.0, true, false, 1.0)));
@@ -551,6 +772,10 @@ mod tests {
 
     #[test]
     fn v2d_min_gain_pays_zero_and_ends_chain() {
+        // V2d formula; with INDOCOCO_V2E_CHAIN=1 the term is the V2e net-chain / clearing path (own tests).
+        if crate::v2e::v2e_chain() {
+            return;
+        }
         let mut r = ChainDash::new(ChainDashParams { min_gain: 100.0, ..ChainDashParams::default() });
         r.reset(&st(0, car(17.0, 1000.0, true, false, 1.0)));
         assert!(dash(&mut r, 100, 1460.0) > 0.0);
@@ -572,6 +797,7 @@ mod tests {
             forward_speed: speed,
             boost: 0.0,
             demoed: false,
+            floor_pose: floor,
         }
     }
 
@@ -609,7 +835,7 @@ mod tests {
         assert!(wall[0].is_empty(), "wall landing counted: {wall:?}");
     }
 
-    /// V2e regulator: share above the 3% hard stop cuts x0.9 per step; below target it rises; clamped to [0.05, 4].
+    /// V2e regulator (cap only): share above the 3% hard stop cuts x0.9 per step; below it relaxes back to 1, never above.
     #[test]
     fn v2e_regulator_hard_stop_and_target() {
         use std::sync::atomic::Ordering::Relaxed;
@@ -626,8 +852,35 @@ mod tests {
             v2e_regulate(0.005, 0.015, 0.03);
         }
         let up = v2e_reg_mult();
-        assert!(up > 1.0 && up <= 4.0, "below target should raise: {up}");
+        assert!((up - 1.0).abs() < 1e-9, "below the cap the multiplier stays 1: {up}");
         V2E_REG_MULT.store(0, Relaxed);
         V2E_REG_EMA.store(0, Relaxed);
+    }
+
+    /// V2e net chain pay: a backward entry (1000 -> 600 uu/s) earns nothing; the first link that only gets back to the
+    /// entry speed (950) pays 0; the link that pushes the chain above it (1300) pays the net gain 300 / max speed x
+    /// `v2e_link_scale`.
+    #[test]
+    fn v2e_net_chain_backward_entry_must_earn_back() {
+        let ground = |k: u64, sp: f64| TickSample { on_ground: true, ..ts(k, false, false, 1.0, sp, true) };
+        let dodge = |k: u64, sp: f64| TickSample { on_ground: true, floor_pose: true, ..ts(k, true, true, 0.0, sp, true) };
+        let air = |k: u64, sp: f64| TickSample { has_flipped: true, flip_time: 0.02, ..ts(k, true, true, 0.02, sp, false) };
+        let mut t = ChainDashTracker::new(ChainDashParams::default());
+        t.reset(&st(0, car(17.0, 1000.0, true, false, 1.0)));
+        let p = ChainDashParams::default();
+        let run = |t: &mut ChainDashTracker, ticks: Vec<TickSample>| -> f64 {
+            let last = ticks.last().unwrap().tick;
+            t.step_v2e(&st(last, car(17.0, 0.0, true, false, 1.0)), &[ticks]).iter().map(|x| x.links).sum()
+        };
+        // entry dodge at 1 from 1000, lands at 3 at 600
+        let entry = run(&mut t, vec![ground(1, 1000.0), dodge(2, 950.0), air(3, 800.0), ground(4, 600.0)]);
+        assert_eq!(entry, 0.0, "entry pay");
+        // link at 6 (2 ticks after landing), lands at 8 at 950: below the entry speed
+        let l1 = run(&mut t, vec![ground(5, 600.0), dodge(6, 600.0), air(7, 800.0), ground(8, 950.0)]);
+        assert_eq!(l1, 0.0, "link below entry speed paid {l1}");
+        // link at 10, lands at 12 at 1300: net 300 above the entry speed
+        let l2 = run(&mut t, vec![ground(9, 950.0), dodge(10, 950.0), air(11, 1200.0), ground(12, 1300.0)]);
+        let want = (300.0 / CAR_MAX_SPEED) * p.v2e_link_scale;
+        assert!((l2 - want).abs() < 1e-9, "net link pay {l2} want {want}");
     }
 }

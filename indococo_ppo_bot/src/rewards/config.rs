@@ -218,6 +218,9 @@ pub struct TeamRewardConfig {
     /// `double_commit`), and charge only the non-closest committers.
     pub double_commit_term: Option<DoubleCommitParams>,
     pub double_commit_second_only: bool,
+    /// V2e (only with `INDOCOCO_V2E_CHAIN=1`): multiplier on the `double_commit` penalty while the penalised team
+    /// attacks into exactly one living opponent in its half (2v1). 1 = off.
+    pub v2e_two_v_one_mult: f64,
     /// TM5 `teammate_spacing` / `last_man_goalside` / `support_band`.
     pub spacing: SpacingParams,
     /// TM5r: when set, `double_commit` (second only) and the
@@ -305,6 +308,7 @@ impl Default for TeamRewardConfig {
             no_second_commit_gate: Vec::new(),
             double_commit_term: None,
             double_commit_second_only: false,
+            v2e_two_v_one_mult: 1.0,
             spacing: SpacingParams::default(),
             commit_order: None,
             roles: None,
@@ -710,7 +714,8 @@ impl RewardConfig {
                 Box::new(
                     DoubleCommit::new(tm.double_commit_term.clone().unwrap_or_else(|| tm.double_commit.clone()))
                         .second_only(tm.double_commit_second_only, spacing_ramp.clone())
-                        .with_commit_order(order()),
+                        .with_commit_order(order())
+                        .with_two_v_one_mult(if crate::v2e::v2e_chain() { tm.v2e_two_v_one_mult } else { 1.0 }),
                 ),
             ),
             (
@@ -1551,5 +1556,13 @@ mod extends_tests {
         for k in anneal {
             assert!(names.contains(&k), "{k} missing from built terms");
         }
+    }
+
+    #[test]
+    fn v2e_reward_template_roles() {
+        let c = RewardConfig::from_file(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/experiments/v2e.toml"))).expect("v2e.toml");
+        assert_eq!(c.weights.playmaking_bump, 660.0, "clearing credit 55% of goal 1200");
+        assert_eq!(c.team.v2e_two_v_one_mult, 2.0);
+        assert_eq!(c.team.spirit, vec![[0.0, 1.0]], "team spirit stays 1.0");
     }
 }

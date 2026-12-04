@@ -122,6 +122,33 @@ Warm start from a V2d checkpoint: `INDOCOCO_OBS_TEAM=1 INDOCOCO_OBS_PRED=1 INDOC
 (init + KL anchor = `START_CK`, second mid-eval opponent `V2B=<V2d ckpt> OPP2_NAME=V2d`). `src/v2e.rs` holds the
 toggles and scales.
 
+**V2e final design (built 2026-12-04, launch pending).** Third toggle `INDOCOCO_V2E_LINK_TRIGGER=1` (exported by
+`v2e_launch.sh`): an in-step link trigger, no new action. For a jump + dodge-direction choice the physics holds jump
+released until the first tick where the car has < 3 wheels in contact, `has_jumped = false` and its flip is available
+(z < 150), then presses it, so the jump rising edge lands inside the 8-tick step; any pitch sign (backward / sideways).
+It lives inside the RocketGPU per-tick car step (`StepEnvPreTickCar`, CUDA and CPU block paths;
+`v2/patches/rocketgpu-v2e-link.patch`) and, per tick, in the RLBot agent (`rlgymppo-rlbot/src/agent.rs`, fork patch
+`v2/patches/indococo-ppo-v2e-link.patch`). The host V2 dash macro skips its 1-tick release for those cars when the
+trigger is on. Known limit: the backward entry of the reference burst is a dodge with `has_jumped = true`, so the
+trigger does not place it; it places later links (test `v2e_link_trigger_multi_link_burst_at_ts8`: mid-chain at ts8,
+trigger on 1 low link, off 0).
+Chain reward (`INDOCOCO_V2E_CHAIN=1`, `src/rewards/chain_dash.rs` `step_v2e`): a chain starts at a dodge whose speed just
+before it is < `v2e_chain_start_max` (1600); a later floor-pose dodge (>= 1 floor wheel) within `v2e_link_window_s` 0.3 s
+of the last floor landing is a link (full pay <= 0.1 s, linear taper to 0.3 s). Links pay on the chain's NET speed gain
+above the entry speed (running high-water mark), x2 (`v2e_link_scale`); lone wavedashes pay the V2d formula x0.5
+(`v2e_wavedash_scale`); a jump + direction choice with no dodge costs `v2e_no_dodge_cost` 0.01. The regulator is cap-only
+(cuts x0.9 per step above the 3% hard stop, relaxes back to 1).
+Setters (`train_v2e.toml`, sum 1.0): `chain_dash` variants `ground` 0.05 (grounded 400-1600 uu/s, 0-50 boost, centred
+triangular draws), `mixed` 0.03 (half grounded, speed centred 700-800), `mid_chain` 0.02 (15-45 uu, rolled 12-22 deg onto
+2 wheels, flip re-armed), airborne `chain_dash` 0.02; `two_v_one` 0.05 (2 attackers vs one defender at the net).
+Roles: `playmaking_bump` becomes the clearing credit (weight 660 = 55% of goal 1200): any car that bumps or demos an
+opponent pays when the opponent's velocity changed by >= `v2e_clear_min_dv` 300; the victim is never paid. The
+`double_commit` penalty is multiplied by `team.v2e_two_v_one_mult` 2 while the penalised team attacks into exactly one
+living opponent in its half. Team spirit stays 1.0.
+RLBot pack: the pack obs appends the V2e columns from the shadow sim (`vendor/rocketsim` `Arena::v2e_wheel_sample`,
+side channel `rlgymppo-rlbot/src/v2e_rlbot.rs`); auto-loaded weights of width 348 turn on the V2e obs and the link
+trigger; trigger fires and wheel contacts are logged to `v2e_link_trigger.log` (`INDOCOCO_V2E_LINK_LOG`).
+
 V2 is one policy for 1v1 / 2v2 / 3v3 (obs270 = team-ext + prediction obs, the 90-action table, tick skip 8,
 the same 2048-2048-1024-1024 MLP and plain critic as TM13), trained on the RocketGPU simulator. EXPERIMENTS.md "V2" has
 the run notes and numbers.
@@ -171,6 +198,12 @@ phase 2 (experiments/v2_launch.sh, tmux `v2`; START_CK default TM13)
   collect: RocketGPU CUDA batch step -> CPU obs270 / rewards -> GPU policy (fp32, f16 upload)
   learn: PPO + KL(phase-1 actor || pi) (RLGYMPPO_KL_ANCHOR*, coef halves every KL_HALF steps)
   every 100M: checkpoint -> h2h vs TM13 1v1/2v2/3v3 -> logs/mid.jsonl; logs/run_config.jsonl = env + toml hashes per chunk
+
+V2e (experiments/v2e_launch.sh): same phase-2 pipeline. Differences in the data path: the RocketGPU tick applies the
+in-step link trigger before each physics tick (`INDOCOCO_V2E_LINK_TRIGGER=1`); the 8-tick per-car trace (wheel contacts,
+flip flags) feeds the V2e chain reward on the CPU; obs rows are 348 wide (270 + 78 V2e columns); init = a V2d checkpoint
+widened 270 -> 348 (`widen-v2e`, actor + critic + KL anchor). Deploy path (RLBot pack): RLBot packet -> shadow sim
+(`vendor/rocketsim` enricher) -> V2e wheel columns + per-tick link trigger in the agent -> policy.
   metrics.jsonl: Reward/*, RewardWeight/* (weight x ramp), RewardRawAbs/*, RewardShare/*, PPO/kl_anchor, explained var
 ```
 
