@@ -111,6 +111,17 @@ binary embeds the meshes.
 
 ## V2 architecture (branch `indococo-ppo-V2`)
 
+**V2e (staged, not launched; DESIGN.md "V2e staged").** V2d plus, behind env toggles that default off:
+`INDOCOCO_V2E_OBS=1` appends 78 obs columns after the 270 block (per car x 6 slots: 4 wheel contact bits, 4 suspension
+compressions / 20 uu, world contact normal, flip_time, auto_flip_timer; width 348), and `INDOCOCO_V2E_CHAIN=1` switches
+chain_dash to per-tick, floor-only links from an 8-tick RocketGPU trace, with a supersonic headroom factor and a
+reward-share regulator (target 1.5%, hard stop 3%). Both read RocketGPU wheel-runtime fields added by
+`v2/patches/rocketgpu-v2e.patch` (applied by `v2/setup_third_party.sh` on top of `rocketgpu.patch`, `V2E_PATCH=0` skips).
+Warm start from a V2d checkpoint: `INDOCOCO_OBS_TEAM=1 INDOCOCO_OBS_PRED=1 INDOCOCO_V2E_OBS=1 indococo-train widen-v2e
+<V2d ckpt> <dst>` (zero new input rows, parity printed as `WIDEN_V2E {...}`). Launcher `experiments/v2e_launch.sh`
+(init + KL anchor = `START_CK`, second mid-eval opponent `V2B=<V2d ckpt> OPP2_NAME=V2d`). `src/v2e.rs` holds the
+toggles and scales.
+
 V2 is one policy for 1v1 / 2v2 / 3v3 (obs270 = team-ext + prediction obs, the 90-action table, tick skip 8,
 the same 2048-2048-1024-1024 MLP and plain critic as TM13), trained on the RocketGPU simulator. EXPERIMENTS.md "V2" has
 the run notes and numbers.

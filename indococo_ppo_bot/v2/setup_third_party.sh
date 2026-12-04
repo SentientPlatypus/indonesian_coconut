@@ -22,6 +22,14 @@ get() {  # dir url rev patch
 }
 get indococo-ppo "$FORK_URL" 6e5866a1de51111d82dea27f92165b5e15a076b8 "$P/indococo-ppo.patch"
 get RocketGPU "$RGPU_URL" 506bb8ab02909beedaab4cf6e510e1b59254e197 "$P/rocketgpu.patch"
+# V2e (staged): per-wheel suspension compression, contact normal and an 8-tick per-car trace, exposed through
+# rg_v2e_cars only when INDOCOCO_V2E_OBS=1 / INDOCOCO_V2E_CHAIN=1. Applied on top of an already patched tree too
+# (marker .v2e_patched); V2E_PATCH=0 skips it (V2d trees).
+if [[ ${V2E_PATCH:-1} == 1 && ! -e $T/RocketGPU/.v2e_patched ]]; then
+  git -C "$T/RocketGPU" apply --whitespace=nowarn "$P/rocketgpu-v2e.patch"
+  echo "rocketgpu-v2e.patch $(sha256sum "$P/rocketgpu-v2e.patch" | cut -c1-12)" > "$T/RocketGPU/.v2e_patched"
+  echo "applied rocketgpu-v2e.patch"
+fi
 if [[ ! -e $T/rocketsim_cpu/Cargo.toml ]]; then
   cp -r "$B/vendor/rocketsim" "$T/rocketsim_cpu"
   python3 - "$T/rocketsim_cpu/Cargo.toml" <<'PY'

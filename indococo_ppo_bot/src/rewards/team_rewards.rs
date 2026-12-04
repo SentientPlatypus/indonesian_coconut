@@ -715,6 +715,10 @@ impl KickoffMask {
 }
 
 impl StepReward for KickoffMask {
+    fn set_v2e(&mut self, v2e: Option<&crate::v2e::V2eStep>) {
+        self.inner.set_v2e(v2e);
+    }
+
     fn reset(&mut self, initial: &StateView) {
         self.inner.reset(initial);
         self.phase.reset(initial);
@@ -849,6 +853,10 @@ impl TeamGate {
 }
 
 impl StepReward for TeamGate {
+    fn set_v2e(&mut self, v2e: Option<&crate::v2e::V2eStep>) {
+        self.inner.set_v2e(v2e);
+    }
+
     fn reset(&mut self, initial: &StateView) {
         self.inner.reset(initial);
         if let Some(o) = &mut self.order {

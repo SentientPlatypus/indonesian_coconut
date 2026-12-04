@@ -48,6 +48,10 @@ pub struct SharedInfo {
     /// KWI-48 full-GPU, `KWI48_PRED=cpu`: the obs builder's rolling ball prediction, kept here because the GPU
     /// path never calls the obs builder per step (unused otherwise).
     kwi48_pred: crate::obs::PredCache,
+    /// V2e: suspension / contact normal / per-tick trace of the last decision (empty unless a V2e toggle is on).
+    v2e: crate::v2e::V2eStep,
+    /// V2e: separate tick-by-tick detector for the `Events/* (tick)` metrics.
+    v2e_events: crate::rewards::chain_dash::ChainDashTracker,
 }
 
 impl Default for SharedInfo {
@@ -70,6 +74,8 @@ impl From<u64> for SharedInfo {
             prev_view: None,
             critic_extra: crate::critic_extras::ExtraState::default(),
             kwi48_pred: crate::obs::PredCache::default(),
+            v2e: crate::v2e::V2eStep::default(),
+            v2e_events: crate::rewards::chain_dash::ChainDashTracker::default(),
         }
     }
 }
@@ -79,6 +85,7 @@ impl SharedInfoProvider for SharedInfo {
         self.resets.reset(state);
         self.events.reset(StateView::from_game_state(state));
         self.prev_view = None;
+        self.v2e_events.reset(&StateView::from_game_state(state));
         self.kwi48_pred.clear();
         self.critic_extra.reset(&StateView::from_game_state(state));
         if state.cars.len() > 2 {
@@ -91,6 +98,10 @@ impl SharedInfoProvider for SharedInfo {
 
     fn on_tick(&mut self, arena: &Arena, _tick_events: &[ArenaEvent]) {
         self.resets.on_tick(arena);
+        if crate::v2e::v2e_obs() || crate::v2e::v2e_chain() {
+            // shortcut: one extra host download of the wheel runtime per decision (shim, gated by the same env vars).
+            self.v2e = crate::v2e::V2eStep::from_arena(arena);
+        }
     }
 
     /// Runs before the rewards of the step (rlgym_rs `post_step` order).
@@ -162,6 +173,57 @@ impl SharedInfo {
         }
         if let Some(v) = team_view {
             self.count_team(&v);
+        }
+        if crate::v2e::v2e_obs() || crate::v2e::v2e_chain() {
+            self.count_v2e(gs);
+        }
+    }
+
+    /// V2e logging, split by mode (`@1v1`, `@2v2`, `@3v3`): wavedash / chain rate, boost, speed, boost_waste share is in
+    /// `RewardShare/<term> @nvn` (combined reward), and mean / variance of every new obs column (before dropout).
+    fn count_v2e(&mut self, gs: &GameState) {
+        let view = self.view(gs);
+        let mode = format!("@{0}v{0}", view.cars.len() / 2);
+        let per_min = |n: usize| n as f64 * STEPS_PER_MINUTE;
+        for (info, car) in &gs.cars {
+            self.metrics[format!("Player/Boost {mode}").as_str()] += AvgTracker::from(car.boost);
+            self.metrics[format!("Player/Speed {mode}").as_str()] += AvgTracker::from(car.phys.vel.length());
+            let _ = info;
+        }
+        // Tick-by-tick floor-only wavedash / chain counts when the chain toggle is on and a trace exists.
+        if crate::v2e::v2e_chain() && self.v2e.cars.len() == view.cars.len() {
+            let samples: Vec<Vec<crate::rewards::chain_dash::TickSample>> = (0..view.cars.len())
+                .map(|c| crate::rewards::chain_dash::samples_from_trace(&self.v2e, c, view.tick_count))
+                .collect();
+            let lands = self.v2e_events.step_ticks(&view, &samples);
+            let n_land: usize = lands.iter().map(Vec::len).sum();
+            let n_chain: usize = lands.iter().flatten().filter(|l| l.chain > 0).count();
+            self.metrics[format!("Events/Wavedashes (tick) per min {mode}").as_str()] += AvgTracker::from(per_min(n_land));
+            self.metrics[format!("Events/Chain dashes (tick) per min {mode}").as_str()] += AvgTracker::from(per_min(n_chain));
+            for l in lands.iter().flatten() {
+                self.metrics[format!("Events/Chain length (tick) {mode}").as_str()] += AvgTracker::from(f64::from(l.chain + 1));
+            }
+        }
+        if crate::v2e::v2e_obs() {
+            // Per new obs column over the own-car block of every car's row (slot 0), unaugmented.
+            let n = view.cars.len();
+            let mut cols = vec![(0.0f64, 0.0f64); crate::v2e::V2E_CAR_COLS];
+            for i in 0..n {
+                let mut row = Vec::new();
+                crate::obs::append_v2e(&mut row, gs, i, None, Some(&self.v2e));
+                for k in 0..crate::v2e::V2E_CAR_COLS {
+                    let x = f64::from(row[k]);
+                    cols[k].0 += x;
+                    cols[k].1 += x * x;
+                }
+            }
+            let c = n.max(1) as f64;
+            for (k, (s1, s2)) in cols.iter().enumerate() {
+                let mean = s1 / c;
+                let var = (s2 / c - mean * mean).max(0.0);
+                self.metrics[format!("V2eObs/{:02} {} mean", k, crate::v2e::col_name(k)).as_str()] += AvgTracker::from(mean as f32);
+                self.metrics[format!("V2eObs/{:02} {} var", k, crate::v2e::col_name(k)).as_str()] += AvgTracker::from(var as f32);
+            }
         }
     }
 
@@ -271,6 +333,10 @@ pub trait TickResets {
     fn tick_resets(&self) -> &[bool];
     /// Setter kind that started the current episode.
     fn setter_kind(&self) -> &'static str;
+    /// V2e side data of the last decision (default: none).
+    fn v2e(&self) -> Option<&crate::v2e::V2eStep> {
+        None
+    }
 }
 
 impl TickResets for SharedInfo {
@@ -280,6 +346,10 @@ impl TickResets for SharedInfo {
 
     fn setter_kind(&self) -> &'static str {
         self.setter
+    }
+
+    fn v2e(&self) -> Option<&crate::v2e::V2eStep> {
+        Some(&self.v2e)
     }
 }
 

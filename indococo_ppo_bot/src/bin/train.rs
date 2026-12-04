@@ -1190,6 +1190,18 @@ fn load_net_any(path: &Path, kind: NetKind, dev: &Device) -> Result<Net, String>
     }
     // TM1: a 106-wide 1v1 net in a team-ext process (league opponents,
     // warm starts): columns mapped onto the team layout, zero elsewhere.
+    // V2e: a 270-wide V2d net in a V2e-obs process (warm start, KL anchor, h2h opponents): zero rows for the 78
+    // V2e inputs appended after its columns, so it computes exactly what it computed on the 270 obs.
+    if indococo_bot::v2e::v2e_obs() && width == indococo_bot::obs::PRED_OBS_SIZE {
+        let legacy = pick(model_with_input(width, dev)).try_load_file(path).map_err(|e| format!("{e:?}"))?;
+        let mut st = SafetensorsStore::from_bytes(None);
+        legacy.save_into(&mut st).map_err(|e| format!("{e:?}"))?;
+        let bytes = widen_safetensors(&st.get_bytes().map_err(|e| format!("{e:?}"))?, width, obs_size());
+        let mut st = SafetensorsStore::from_bytes(Some(bytes));
+        let mut net = pick(new_model(dev));
+        net.load_from(&mut st).map_err(|e| format!("{e:?}"))?;
+        return Ok(net);
+    }
     let one = indococo_bot::obs::ext_obs_size_for(1);
     if indococo_bot::obs::obs_team() && width == one {
         let legacy = pick(model_with_input(one, dev)).try_load_file(path).map_err(|e| format!("{e:?}"))?;
@@ -1473,6 +1485,80 @@ fn widen_pred(src: &Path, dst: &Path) {
     }
     report.insert("dst".into(), serde_json::json!(dst));
     println!("WIDEN_PRED {}", serde_json::Value::Object(report));
+}
+
+/// `widen-v2e <src_ck> <dst_ck>` (INDOCOCO_OBS_TEAM=1 INDOCOCO_OBS_PRED=1 INDOCOCO_V2E_OBS=1): a 348-wide V2e
+/// checkpoint from a 270-wide V2d one. Actor AND critic first layers get 78 zero rows at the end (the V2e columns),
+/// stats.toml copied. Verifies the first-layer rows are the source's bit for bit with exact zeros after them and
+/// reports the max |logit| / |value| difference on real env obs (first 270 columns) and with the new columns set to
+/// arbitrary nonzero values (zero weights: still identical).
+fn widen_v2e(src: &Path, dst: &Path) {
+    use indococo_bot::obs::{PRED_OBS_SIZE, obs_pred, obs_team};
+    assert!(obs_team() && obs_pred() && indococo_bot::v2e::v2e_obs(), "widen-v2e needs INDOCOCO_OBS_TEAM=1 INDOCOCO_OBS_PRED=1 INDOCOCO_V2E_OBS=1");
+    let to = obs_size();
+    assert_eq!(to, PRED_OBS_SIZE + indococo_bot::v2e::V2E_LEN);
+    init_from_default(true).expect("load collision meshes");
+    let dev = Device::flex();
+    std::fs::create_dir_all(dst).expect("create dst");
+    let width = bpk_input_width(&src.join("actor.bpk")).expect("actor width");
+    let cwidth = bpk_input_width(&src.join("critic.bpk")).expect("critic width");
+    assert_eq!(width, cwidth, "actor / critic input widths differ");
+    assert_eq!(width, PRED_OBS_SIZE, "widen-v2e needs a {PRED_OBS_SIZE}-wide source, got {width}");
+    let actor = load_net_any(&src.join("actor.bpk"), NetKind::Actor, &dev).expect("actor");
+    let critic = load_net_any(&src.join("critic.bpk"), NetKind::Critic, &dev).expect("critic");
+    actor.clone().save_file(dst.join("actor.bpk")).expect("save actor");
+    critic.clone().save_file(dst.join("critic.bpk")).expect("save critic");
+    std::fs::copy(src.join("stats.toml"), dst.join("stats.toml")).expect("copy stats");
+    let base_actor = model_with_input(width, &dev).actor.try_load_file(src.join("actor.bpk")).expect("src actor");
+    let base_critic = model_with_input(width, &dev).critic.try_load_file(src.join("critic.bpk")).expect("src critic");
+    let re_actor = model_with_input(to, &dev).actor.try_load_file(dst.join("actor.bpk")).expect("dst actor");
+    let re_critic = model_with_input(to, &dev).critic.try_load_file(dst.join("critic.bpk")).expect("dst critic");
+    let mut report = serde_json::Map::new();
+    report.insert("from".into(), serde_json::json!(width));
+    report.insert("to".into(), serde_json::json!(to));
+    report.insert("actor_first_layer_exact".into(), serde_json::json!(first_layer_extends(&base_actor, &re_actor, width)));
+    report.insert("critic_first_layer_exact".into(), serde_json::json!(first_layer_extends(&base_critic, &re_critic, width)));
+    for per_team in 1..=3usize {
+        let mut env = indococo_bot::env::create_env_sized(&RewardConfig::default(), &default_mix(), per_team);
+        let mut rng = SmallRng::seed_from_u64(41 + per_team as u64);
+        let (mut state, mut obs, _) = env.reset();
+        let (mut rows, mut base_rows, mut noisy_rows) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..128 {
+            for o in &obs {
+                assert_eq!(o.len(), to, "obs width");
+                rows.extend_from_slice(o);
+                base_rows.extend_from_slice(&o[..width]);
+                noisy_rows.extend_from_slice(&o[..width]);
+                noisy_rows.extend((width..to).map(|k| ((k as f32) * 0.61).sin() * 3.0 - 1.0));
+            }
+            let actions: Vec<usize> = obs.iter().map(|_| rng.random_range(0..N_ACTIONS)).collect();
+            let res = env.step(&state, &actions);
+            (state, obs) = (res.state, res.obs);
+            if res.is_terminal || res.truncated {
+                let (s, o, _) = env.reset();
+                (state, obs) = (s, o);
+            }
+        }
+        let n = rows.len() / to;
+        let x = Tensor::<2>::from_data(TensorData::new(rows, [n, to]), &dev);
+        let xn = Tensor::<2>::from_data(TensorData::new(noisy_rows, [n, to]), &dev);
+        let xb = Tensor::<2>::from_data(TensorData::new(base_rows, [n, width]), &dev);
+        let maxdiff = |a: Tensor<2>, b: Tensor<2>| -> f32 {
+            (a - b).abs().max().into_data().try_to_vec::<f32>().expect("diff")[0]
+        };
+        report.insert(
+            format!("{per_team}v{per_team}"),
+            serde_json::json!({
+                "rows": n,
+                "actor_max_abs_logit_diff": maxdiff(re_actor.forward(x.clone()), base_actor.forward(xb.clone())),
+                "actor_max_abs_logit_diff_nonzero_new_cols": maxdiff(re_actor.forward(xn.clone()), base_actor.forward(xb.clone())),
+                "critic_max_abs_value_diff": maxdiff(re_critic.forward(x), base_critic.forward(xb.clone())),
+                "critic_max_abs_value_diff_nonzero_new_cols": maxdiff(re_critic.forward(xn), base_critic.forward(xb)),
+            }),
+        );
+    }
+    report.insert("dst".into(), serde_json::json!(dst));
+    println!("WIDEN_V2E {}", serde_json::Value::Object(report));
 }
 
 /// True if `wide`'s first-layer weight (`[in, out]`) is `narrow`'s rows bit
@@ -2121,6 +2207,7 @@ fn main() {
         "widen" => widen(Path::new(arg(1)), Path::new(arg(2))),
         "widen-team" => widen_team(Path::new(arg(1)), Path::new(arg(2))),
         "widen-pred" => widen_pred(Path::new(arg(1)), Path::new(arg(2))),
+        "widen-v2e" => widen_v2e(Path::new(arg(1)), Path::new(arg(2))),
         "widen-critic-extras" => widen_critic_extras(Path::new(arg(1)), Path::new(arg(2))),
         "export" => export(Path::new(arg(1)), Path::new(arg(2))),
         "record" => record(

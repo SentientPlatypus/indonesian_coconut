@@ -309,6 +309,12 @@ impl<SI: SharedInfoReport + TickResets> Reward<SI> for CombinedReward {
 
     fn get_rewards(&mut self, state: &GameState, shared_info: &mut SI) -> Vec<f32> {
         let view = StateView::from_game_state(state).with_tick_resets(shared_info.tick_resets());
+        if crate::v2e::v2e_chain() {
+            let v2e = shared_info.v2e();
+            for t in &mut self.terms {
+                t.reward.set_v2e(v2e);
+            }
+        }
         let total = self.step_view_for(&view, shared_info.setter_kind());
         if rlgymppo_utils::kwi48_dump::on() {
             let mut p = crate::kwi48::pack(state, shared_info.tick_resets());
@@ -344,6 +350,26 @@ impl<SI: SharedInfoReport + TickResets> Reward<SI> for CombinedReward {
             if abs_total > 0.0 {
                 report[format!("RewardShare/{}", t.name).as_str()] += AvgTracker::from((abs_sum / abs_total) as f32);
             }
+        }
+        if crate::v2e::v2e_chain() {
+            // V2e: per-mode reward term shares, and the chain_dash weight regulator (target 1.5%, hard stop 3%).
+            let mode = format!("@{0}v{0}", state.cars.len() / 2);
+            let mut chain_share = None;
+            for (t, w) in self.terms.iter().zip(&self.last) {
+                let abs_sum: f64 = w.iter().map(|x| x.abs()).sum();
+                if abs_total > 0.0 {
+                    let share = abs_sum / abs_total;
+                    report[format!("RewardShare/{} {mode}", t.name).as_str()] += AvgTracker::from(share as f32);
+                    if t.name == "chain_dash" {
+                        chain_share = Some(share);
+                    }
+                }
+            }
+            if let Some(share) = chain_share {
+                let cfg = crate::v2e::chain_reg_params();
+                crate::rewards::chain_dash::v2e_regulate(share, cfg.0, cfg.1);
+            }
+            report["V2e/Chain regulator mult"] += AvgTracker::from(crate::rewards::chain_dash::v2e_reg_mult() as f32);
         }
         for (t, w) in self.terms.iter().zip(&self.last) {
             let n = w.len().max(1) as f64;

@@ -78,4 +78,6 @@ pub trait StepReward: Send {
     fn ramp_scale(&self) -> f64 {
         1.0
     }
+    /// V2e: the per-tick trace of the step about to be rewarded (`None` = not available / toggle off).
+    fn set_v2e(&mut self, _v2e: Option<&crate::v2e::V2eStep>) {}
 }

@@ -166,7 +166,7 @@ mod tests {
         if std::env::var("CHAIN_TRUTH").is_err() {
             return;
         }
-        let reward = ChainDashParams { chain_window_s: 0.6, chain_bonus: 1.0, chain_cap: 4.0, min_gain: 100.0, monotone_tol: 50.0, low_boost_below: 15.0, low_boost_mult: 1.5, max_dodge_to_land_s: 0.25 };
+        let reward = ChainDashParams { chain_window_s: 0.6, chain_bonus: 1.0, chain_cap: 4.0, min_gain: 100.0, monotone_tol: 50.0, low_boost_below: 15.0, low_boost_mult: 1.5, max_dodge_to_land_s: 0.25, ..Default::default() };
         for ts in [8u32, 4, 1] {
             let mut sc: Vec<Score> = (0..7).map(|_| Score::default()).collect();
             let (mut dodges_all, mut slow_flips, mut runs) = (0u32, 0u32, 0u32);

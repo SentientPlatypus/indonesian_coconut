@@ -1,0 +1,362 @@
+--- a/include/rocketgpu/detail/step/arena_geometry.hpp
++++ b/include/rocketgpu/detail/step/arena_geometry.hpp
+@@ -1542,6 +1542,20 @@
+     for (int i = 0; rows.ball_car_retained_manifolds && i < caps.ball_car_retained; ++i) rows.ball_car_retained_manifolds[i] = BallCarRetainedManifold{};
+ }
+ 
++// V2e (INDOCOCO_V2E_OBS / INDOCOCO_V2E_CHAIN): one physics tick of one car, as the chain-dash detector would read it
++// at a decision boundary (reported RLBot v5 has_flipped, not the internal working flag). Wheel masks are v3 wheel order.
++struct V2eTickSnap {
++    uint8_t reported_has_flipped = 0;
++    uint8_t demoed = 0;
++    uint8_t wheel_contact = 0;   // bit w: wheel w (v3 order) in contact
++    uint8_t wheel_floor = 0;     // bit w: wheel w (v3 order) in world contact with an upward normal (n.z > 0.5)
++    float flip_time = 0.0f;
++    float hspeed = 0.0f;         // horizontal speed, uu/s
++    float boost = 0.0f;
++    float forward_speed = 0.0f;  // vel . forward (uu/s), for the toward-play gate
++};
++constexpr int kV2eRing = 8;
++
+ struct WheelRuntimeState {
+     int32_t event_world_ids[4] = {-1, -1, -1, -1};
+     Vec3 event_world_normals[4] = {};
+@@ -1575,6 +1589,13 @@
+     float cal_jump_inactive_time = 0.0f;
+     uint8_t cal_frame_open = 0;
+     uint8_t cal_restored = 0;
++
++    // V2e: appended (existing offsets unchanged). Per-wheel suspension compression (uu, v3 wheel order; 0 without
++    // contact) and a contact normal (mean world wheel normal, else the body world contact normal, else 0).
++    float v2e_susp_comp_uu[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++    float v2e_contact_normal[3] = {0.0f, 0.0f, 0.0f};
++    uint32_t v2e_seq = 0;  // ticks recorded into v2e_ring
++    V2eTickSnap v2e_ring[kV2eRing] = {};
+ };
+ 
+ struct KickoffSettledRow {
+--- a/include/rocketgpu/detail/step/env_step.hpp
++++ b/include/rocketgpu/detail/step/env_step.hpp
+@@ -3480,6 +3480,20 @@
+ #endif
+             }
+         }
++            // V2e: per-wheel suspension compression (v3 wheel order = native ^ 1). A ray miss leaves suspension_len_bt
++        // stale, so compression is 0 unless the wheel is in contact.
++        for (int wheel = 0; wheel < 4; ++wheel) {
++#if ROCKETGPU_WHEEL_X4
++            const bool contact = wx.contact[wheel] != 0;
++            const float comp = contact ? Max(0.0f, wx.rest_len[wheel] - wx.susp_len_bt[wheel] * 50.0f) : 0.0f;
++#else
++            const bool contact = wheels[wheel].is_in_contact != 0;
++            const float comp =
++                contact ? Max(0.0f, wheels[wheel].suspension_rest_length - wheels[wheel].suspension_len_bt * 50.0f)
++                        : 0.0f;
++#endif
++            wheel_runtime_state->v2e_susp_comp_uu[wheel ^ 1] = comp;
++        }
+     }
+ }
+ 
+@@ -6899,6 +6913,52 @@
+     }
+ }
+ 
++// V2e: the RLBot v5 reported has_flipped of this tick, computed as ReportRLBotCarFields does (without writing).
++template <typename CarRefT>
++ROCKETGPU_HD void V2eRecordTick(CarRefT car, WheelRuntimeState& w) {
++    const WheelRuntimeState* jw = &w;
++    bool game_double_jumped = jw->cal_game_double_jumped != 0;
++    if (!jw->cal_frame_open && !jw->cal_cached_ground &&
++        static_cast<int>(car.wheels_with_contact[0] != 0) + static_cast<int>(car.wheels_with_contact[1] != 0) +
++                static_cast<int>(car.wheels_with_contact[2] != 0) + static_cast<int>(car.wheels_with_contact[3] != 0) >=
++            3) {
++        game_double_jumped = false;
++    }
++    const bool reported_flipped = game_double_jumped && !car.has_double_jumped;
++    V2eTickSnap& s = w.v2e_ring[w.v2e_seq % kV2eRing];
++    s.reported_has_flipped = reported_flipped ? 1 : 0;
++    s.demoed = car.is_demoed ? 1 : 0;
++    uint8_t contact = 0, floor = 0;
++    Vec3 nsum(0.0f, 0.0f, 0.0f);
++    int nworld = 0;
++    for (int wheel = 0; wheel < 4; ++wheel) {
++        const int v3 = wheel ^ 1;
++        if (car.wheels_with_contact[wheel]) contact |= static_cast<uint8_t>(1u << v3);
++        const Vec3 n = w.event_world_normals[wheel];
++        if (w.event_world_ids[wheel] >= 0) {
++            nsum += n;
++            ++nworld;
++            if (n.z > 0.5f) floor |= static_cast<uint8_t>(1u << v3);
++        }
++    }
++    s.wheel_contact = contact;
++    s.wheel_floor = floor;
++    s.flip_time = car.flip_time;
++    s.hspeed = sqrtf(car.vel.x * car.vel.x + car.vel.y * car.vel.y);
++    s.boost = car.boost;
++    s.forward_speed =
++        car.vel.x * car.basis_forward.x + car.vel.y * car.basis_forward.y + car.vel.z * car.basis_forward.z;
++    ++w.v2e_seq;
++    if (nworld == 0 && car.world_contact.has_contact) {
++        nsum = car.world_contact.contact_normal;
++        nworld = 1;
++    }
++    const float len = sqrtf(nsum.x * nsum.x + nsum.y * nsum.y + nsum.z * nsum.z);
++    w.v2e_contact_normal[0] = (nworld > 0 && len > 1e-6f) ? nsum.x / len : 0.0f;
++    w.v2e_contact_normal[1] = (nworld > 0 && len > 1e-6f) ? nsum.y / len : 0.0f;
++    w.v2e_contact_normal[2] = (nworld > 0 && len > 1e-6f) ? nsum.z / len : 0.0f;
++}
++
+ ROCKETGPU_HD void StepEnvPostCar(
+     int env_idx, int i, const SimConfig& cfg, CarSpanT cars, WheelRuntimeState* wheel_runtime_states,
+     WorldSolverScratch* solver_scratch, const TickCars& tc, const CarConfig* car_configs,
+@@ -6919,6 +6979,11 @@
+     }
+     RocketSim_Car_PostTickUpdate(car, controls, cfg.tick_dt);
+     RocketSim_Car_FinishPhysicsTick(car);
++    // V2e: per-tick trace (ring of the last kV2eRing ticks) + contact normal, read by the host at the decision
++    // boundary. Recorded before Report/Advance so the working flags are the physics ones on every tick.
++    if (wheel_runtime_states) {
++        V2eRecordTick(car, wheel_runtime_states[car_idx]);
++    }
+     if (report_fields) {
+         ReportRLBotCarFields(car, wheel_runtime_states ? &wheel_runtime_states[car_idx] : nullptr, cfg.mutator, cfg.tick_dt);
+     } else {
+--- a/rust/shim/shim.cpp
++++ b/rust/shim/shim.cpp
+@@ -85,6 +85,16 @@
+ inline bool Kwi47Env(const char* k) { const char* v = std::getenv(k); return v && v[0] == '1'; }
+ // KWI-47 EVCHECK counters: [type][0=real,1=derived,2=matched]
+ inline std::atomic<uint64_t>* Kwi47EvCounts() { static std::atomic<uint64_t> c[6][3]; return &c[0][0]; }
++// V2e: extra host download of the wheel runtime (suspension, per-tick trace) once per batch step, opt-in.
++inline bool V2eOn() {
++    static const bool on = [] {
++        const char* a = std::getenv("INDOCOCO_V2E_OBS");
++        const char* b = std::getenv("INDOCOCO_V2E_CHAIN");
++        return (a && a[0] == '1') || (b && b[0] == '1');
++    }();
++    return on;
++}
++
+ class Kwi45GpuBatch {
+ public:
+     Kwi45GpuBatch(const Arena& tmpl, int n_envs, uint32_t ev_cap) : ev_cap_(ev_cap) {
+@@ -166,6 +176,14 @@
+     Kwi45GpuBatch& operator=(const Kwi45GpuBatch&) = delete;
+     size_t EnvCount() const { return n_; }
+ 
++    // V2e: wheel runtime of env e (slot order) -> out. False if no download was made.
++    bool CopyV2eWheels(size_t e, std::vector<detail::WheelRuntimeState>& out) const {
++        if (!v2e_valid_ || e >= n_) return false;
++        out.assign(v2e_wheels_.begin() + static_cast<std::ptrdiff_t>(e * cap_),
++                   v2e_wheels_.begin() + static_cast<std::ptrdiff_t>((e + 1) * cap_));
++        return true;
++    }
++
+     // Stage env e = the arena's full state (uploaded at the next Step).
+     void SetEnv(size_t e, const Arena& a) {
+         if (e >= n_) throw std::out_of_range("Kwi45GpuBatch::SetEnv: env index");
+@@ -222,6 +240,11 @@
+         sim_->download_env_states_async(envs_.data(), envs_.size(), st_);
+         sim_->download_boost_pad_states_async(pad_states_.data(), pad_states_.size(), st_);
+         sim_->synchronize(st_);
++        if (V2eOn()) {
++            if (v2e_wheels_.size() != n_ * cap_) v2e_wheels_.resize(n_ * cap_);
++            sim_->download_wheel_runtime_states(v2e_wheels_.data(), v2e_wheels_.size());
++            v2e_valid_ = true;
++        }
+ #if defined(ROCKETGPU_USE_CUDA)
+         // KWI-47: with its own stream the batch only waits for its own work (not torch / the other pool)
+         if (!st_ && cudaDeviceSynchronize() != cudaSuccess) throw std::runtime_error("cudaDeviceSynchronize after the batch step");
+@@ -433,6 +456,9 @@
+     uint32_t ev_cap_ = 0;
+     std::vector<CarState> cars_;
+     std::vector<detail::WheelRuntimeState> wheels_, live_wheels_;
++    // V2e: host copy of the batch wheel runtime after the last Step (only when INDOCOCO_V2E_* is on).
++    std::vector<detail::WheelRuntimeState> v2e_wheels_;
++    bool v2e_valid_ = false;
+     std::vector<CarControls> controls_;
+     std::vector<CarConfig> configs_;
+     std::vector<Team> teams_;
+@@ -459,6 +485,9 @@
+     std::vector<RgEvent> events;
+     // KWI-45: the host mirror holds a GpuBatch write-back the arena's own device copy does not have yet.
+     bool mirrored = false;
++    // V2e side buffer, slot order (filled by rgb_write_back from the batch, or lazily from the arena's own sim).
++    std::vector<rocketgpu::detail::WheelRuntimeState> v2e;
++    bool v2e_from_batch = false;
+     std::vector<rocketgpu::BoostPadState> mirror_pads;
+     void Sync() {
+         if (!mirrored) return;
+@@ -991,6 +1020,7 @@
+         thread_local std::vector<rocketgpu::PhysicsEvent> ev;
+         b->b->WriteBack(i, *a->arena, static_cast<int>(ticks), a->mirror_pads, ev, overflow);
+         a->mirrored = true;
++        a->v2e_from_batch = b->b->CopyV2eWheels(i, a->v2e);
+         a->FillEvents(ev.data(), static_cast<uint32_t>(ev.size()));
+         *event_count_out = static_cast<uint32_t>(a->events.size());
+     });
+@@ -998,6 +1028,45 @@
+ }
+ 
+ // ---------------------------------------------------------------------------------------------------------------
++// V2e: per-car suspension compression, contact normal and per-tick trace.
++// ---------------------------------------------------------------------------------------------------------------
++int rg_v2e_cars(RgArena* arena, RgV2eCar* out, uint32_t n) {
++    int result = 0;
++    const int rc = Guard([&] {
++        if (!rocketgpu::compat::V2eOn()) return;
++        if (!arena->v2e_from_batch) {
++            // Single-arena path (tests, h2h on rocketsim backend): the arena's own sim holds the wheel runtime.
++            arena->Sync();
++            arena->v2e.assign(arena->v2e.size(), rocketgpu::detail::WheelRuntimeState{});
++            std::vector<rocketgpu::detail::WheelRuntimeState>& w = arena->v2e;
++            const size_t cap = std::min<size_t>(8, n);
++            w.resize(cap);
++            arena->arena->sim().download_wheel_runtime_states(w.data(), cap);
++        }
++        const uint32_t m = static_cast<uint32_t>(std::min<size_t>(n, arena->v2e.size()));
++        for (uint32_t j = 0; j < m; ++j) {
++            const rocketgpu::detail::WheelRuntimeState& w = arena->v2e[j];
++            RgV2eCar& o = out[j];
++            for (int k = 0; k < 4; ++k) o.susp_comp_uu[k] = w.v2e_susp_comp_uu[k];
++            for (int k = 0; k < 3; ++k) o.contact_normal[k] = w.v2e_contact_normal[k];
++            o.seq = w.v2e_seq;
++            for (int t = 0; t < 8; ++t) {
++                o.ring[t].reported_has_flipped = w.v2e_ring[t].reported_has_flipped;
++                o.ring[t].demoed = w.v2e_ring[t].demoed;
++                o.ring[t].wheel_contact = w.v2e_ring[t].wheel_contact;
++                o.ring[t].wheel_floor = w.v2e_ring[t].wheel_floor;
++                o.ring[t].flip_time = w.v2e_ring[t].flip_time;
++                o.ring[t].hspeed = w.v2e_ring[t].hspeed;
++                o.ring[t].boost = w.v2e_ring[t].boost;
++                o.ring[t].forward_speed = w.v2e_ring[t].forward_speed;
++            }
++        }
++        result = static_cast<int>(m);
++    });
++    return rc == 0 ? result : -1;
++}
++
++// ---------------------------------------------------------------------------------------------------------------
+ // KWI-48 scratch (never committed): full-GPU TM13 obs / reward / terminal path (kwi48/*.h, kwi48/kwi48.cu).
+ // v1 input: one GPack per game (built by the trainer from the written-back state, src/kwi48.rs), uploaded in one
+ // copy; everything after that (rewards incl. trackers, terminals, prediction cache, obs270) runs on the GPU and the
+--- a/rust/shim/shim.h
++++ b/rust/shim/shim.h
+@@ -96,4 +96,19 @@
+               float* obs_out, float* rew_out, uint8_t* term_out, double* t_up, double* t_gpu, double* t_down);
+ int rg48_pred_counts(Rg48* r, uint64_t* rebuilds, uint64_t* extends);
+ int rg48_debug_terms(Rg48* r, double* raw_out, double* wtd_out);
++
++// V2e: per-car suspension / contact normal / per-tick trace of the last decision (v3 wheel order).
++struct RgV2eSnap {
++    uint8_t reported_has_flipped, demoed, wheel_contact, wheel_floor;
++    float flip_time, hspeed, boost;
++    float forward_speed;
++};
++struct RgV2eCar {
++    float susp_comp_uu[4];
++    float contact_normal[3];
++    uint32_t seq;      // ticks recorded since this arena was created (ring index = (seq - 1) % 8)
++    RgV2eSnap ring[8];
++};
++/* Fills out[0..n) with arena slots in slot order (n <= 8). Returns the number filled, -1 on error. */
++int rg_v2e_cars(RgArena* arena, RgV2eCar* out, uint32_t n);
+ }
+--- a/rust/src/ffi.rs
++++ b/rust/src/ffi.rs
+@@ -218,4 +218,31 @@
+     pub fn rg48_debug_terms(r: *mut Rg48, raw_out: *mut f64, wtd_out: *mut f64) -> c_int;
+     pub fn rg48_pred_counts(r: *mut Rg48, rebuilds: *mut u64, extends: *mut u64) -> c_int;
+     pub fn rgb_write_back(b: *const RgBatch, i: u32, a: *mut RgArena, ticks: u32, event_count_out: *mut u32, overflow: *mut u32) -> c_int;
++
++    // V2e (shim.h RgV2eCar)
++    pub fn rg_v2e_cars(arena: *mut RgArena, out: *mut RgV2eCar, n: u32) -> c_int;
++}
++
++/// V2e: one physics tick of one car (v3 wheel order bitmasks).
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default)]
++pub struct RgV2eSnap {
++    pub reported_has_flipped: u8,
++    pub demoed: u8,
++    pub wheel_contact: u8,
++    pub wheel_floor: u8,
++    pub flip_time: f32,
++    pub hspeed: f32,
++    pub boost: f32,
++    pub forward_speed: f32,
++}
++
++/// V2e: per-car suspension compression (uu, 0 without contact), contact normal and the last 8 ticks.
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default)]
++pub struct RgV2eCar {
++    pub susp_comp_uu: [f32; 4],
++    pub contact_normal: [f32; 3],
++    pub seq: u32,
++    pub ring: [RgV2eSnap; 8],
+ }
+--- a/rust/src/lib.rs
++++ b/rust/src/lib.rs
+@@ -33,7 +33,7 @@
+ pub use glam;
+ pub use glam::{Mat3A, Vec3A};
+ 
+-mod ffi;
++pub mod ffi;
+ mod gpu;
+ pub mod gpu48;
+ pub use gpu48::Gpu48;
+@@ -955,6 +955,19 @@
+         self.cars.len()
+     }
+ 
++    /// V2e: suspension compression, contact normal and the per-tick trace of the last decision, one entry per car in
++    /// `get_car_state` order (slot order). Empty unless `INDOCOCO_V2E_OBS=1` or `INDOCOCO_V2E_CHAIN=1`.
++    #[must_use]
++    pub fn v2e_cars(&self) -> Vec<ffi::RgV2eCar> {
++        let mut out = vec![ffi::RgV2eCar::default(); self.cars.len()];
++        if out.is_empty() {
++            return out;
++        }
++        let n = unsafe { ffi::rg_v2e_cars(self.raw.as_ptr(), out.as_mut_ptr(), out.len() as u32) };
++        out.truncate(n.max(0) as usize);
++        out
++    }
++
+     /// Steps one tick and returns its events.
+     pub fn step_tick(&mut self) -> &[ArenaEvent] {
+         let mut count = 0;
+--- a/src/cpu_ispc/rg_types.isph
++++ b/src/cpu_ispc/rg_types.isph
+@@ -235,6 +235,18 @@
+     uint8 goal_latched;
+     uint8 respawn_match_order;
+ };
++// V2e mirror of detail::V2eTickSnap (arena_geometry.hpp).
++struct V2eTickSnap {
++    uint8 reported_has_flipped;
++    uint8 demoed;
++    uint8 wheel_contact;
++    uint8 wheel_floor;
++    float flip_time;
++    float hspeed;
++    float boost;
++    float forward_speed;
++};
++
+ struct WheelRuntimeState {
+     int32 event_world_ids[4];
+     Vec3 event_world_normals[4];
+@@ -262,4 +274,8 @@
+     float cal_jump_inactive_time;
+     uint8 cal_frame_open;
+     uint8 cal_restored;
++    float v2e_susp_comp_uu[4];
++    float v2e_contact_normal[3];
++    int32 v2e_seq;
++    V2eTickSnap v2e_ring[8];
+ };

@@ -36,6 +36,7 @@ pub mod setters;
 pub mod speed;
 pub mod state;
 pub mod team;
+pub mod v2e;
 pub mod team_setters;
 pub mod sim_parity;
 #[cfg(all(test, feature = "train"))]

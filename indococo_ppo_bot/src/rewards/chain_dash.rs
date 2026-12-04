@@ -42,6 +42,45 @@ pub struct ChainDashParams {
     /// chain). 0 = off.
     pub low_boost_below: f64,
     pub low_boost_mult: f64,
+    /// V2e (`INDOCOCO_V2E_CHAIN=1` only): pay x this (normalize expected dash reward per minute to V2d's level).
+    pub v2e_pay_scale: f64,
+    /// V2e: supersonic speed (uu/s); the pay is also x clamp((supersonic - landing speed) / supersonic, 0, 1), so a
+    /// dash landing near supersonic pays ~0.
+    pub v2e_supersonic: f64,
+    /// V2e regulator: target share of the step's summed |weighted| reward for chain_dash, and the hard stop.
+    pub v2e_reg_target: f64,
+    pub v2e_reg_hard: f64,
+}
+
+/// V2e regulator state (process-wide: all envs share one multiplier). EMA of the chain_dash share of |reward|, and the
+/// multiplier applied to the chain_dash pay.
+pub static V2E_REG_MULT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static V2E_REG_EMA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn load(a: &std::sync::atomic::AtomicU64) -> Option<f64> {
+    let b = a.load(std::sync::atomic::Ordering::Relaxed);
+    (b != 0).then(|| f64::from_bits(b))
+}
+
+#[must_use]
+pub fn v2e_reg_mult() -> f64 {
+    load(&V2E_REG_MULT).unwrap_or(1.0)
+}
+
+/// V2e regulator step, called once per env-step with the chain_dash share of this step's summed |weighted| reward
+/// (after the multiplier). Multiplicative update toward `target` (gain 0.05 per step on the log ratio), and a faster
+/// cut (x0.9) whenever the EMA is above `hard`. Multiplier clamped to [0.05, 4].
+pub fn v2e_regulate(share: f64, target: f64, hard: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let ema = load(&V2E_REG_EMA).map_or(share, |e| 0.99 * e + 0.01 * share);
+    V2E_REG_EMA.store(ema.to_bits(), Relaxed);
+    let mut m = v2e_reg_mult();
+    if ema > hard {
+        m *= 0.9;
+    } else if ema > 0.0 && target > 0.0 {
+        m *= (target / ema).powf(0.05);
+    }
+    V2E_REG_MULT.store(m.clamp(0.05, 4.0).to_bits(), Relaxed);
 }
 
 impl Default for ChainDashParams {
@@ -57,6 +96,10 @@ impl Default for ChainDashParams {
             monotone_tol: 1e9,
             low_boost_below: 0.0,
             low_boost_mult: 1.0,
+            v2e_pay_scale: 1.0,
+            v2e_supersonic: 2200.0,
+            v2e_reg_target: 0.015,
+            v2e_reg_hard: 0.03,
         }
     }
 }
@@ -74,6 +117,8 @@ pub struct Landing {
     pub gain_uu: f64,
     /// Boost (0-100) at the landing.
     pub boost: f64,
+    /// Horizontal speed at the landing (uu/s).
+    pub land_speed: f64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -176,7 +221,7 @@ impl ChainDashTracker {
                             let to_ball = (state.ball.pos - c.pos).truncate().normalize_or_zero();
                             let toward_play = c.vel.dot(c.forward) > 0.0 || c.vel.truncate().dot(to_ball) > 0.0;
                             let gain = (gain_uu / CAR_MAX_SPEED).min(1.0);
-                            out = Some(Landing { gain, chain: d.chain, toward_play, gain_uu, boost: c.boost });
+                            out = Some(Landing { gain, chain: d.chain, toward_play, gain_uu, boost: c.boost, land_speed: hs });
                         }
                     }
                 }
@@ -193,12 +238,24 @@ impl ChainDashTracker {
 /// The reward term over [`ChainDashTracker`].
 pub struct ChainDash {
     tracker: ChainDashTracker,
+    /// V2e per-tick trace of the step being rewarded.
+    v2e: Option<crate::v2e::V2eStep>,
 }
 
 impl ChainDash {
     #[must_use]
     pub fn new(params: ChainDashParams) -> Self {
-        Self { tracker: ChainDashTracker::new(params) }
+        Self { tracker: ChainDashTracker::new(params), v2e: None }
+    }
+
+    /// V2e supersonic headroom: clamp((supersonic - landing speed) / supersonic, 0, 1). The landing speed is the
+    /// dodge start speed + gain (gain is clipped at 0).
+    fn v2e_headroom(&self, l: &Landing) -> f64 {
+        let ss = self.tracker.params.v2e_supersonic;
+        if ss <= 0.0 {
+            return 1.0;
+        }
+        ((ss - l.land_speed) / ss).clamp(0.0, 1.0)
     }
 
     fn pay(&self, l: &Landing) -> f64 {
@@ -211,12 +268,166 @@ impl ChainDash {
     }
 }
 
+/// V2e: one physics tick of one car from the RocketGPU trace (reported flags, v3 wheel order masks).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TickSample {
+    pub tick: u64,
+    pub has_flipped: bool,
+    pub flip_time: f64,
+    /// >= 3 wheels in contact (world or ball), as `CarView::on_ground`.
+    pub on_ground: bool,
+    /// >= 3 wheels on a world surface with an upward normal (floor); walls / ceiling / ball excluded.
+    pub on_floor: bool,
+    pub hspeed: f64,
+    pub forward_speed: f64,
+    pub boost: f64,
+    pub demoed: bool,
+}
+
+fn popcount(m: u8) -> usize {
+    (m & 0xF).count_ones() as usize
+}
+
+/// Samples of car `c` for the decision ending at `end_tick` (oldest first). The trace can hold ticks of earlier
+/// decisions only if fewer than 8 were recorded; keep the last 8.
+#[must_use]
+pub fn samples_from_trace(v2e: &crate::v2e::V2eStep, c: usize, end_tick: u64) -> Vec<TickSample> {
+    let t = v2e.ticks(c);
+    let n = t.len() as u64;
+    t.iter()
+        .enumerate()
+        .map(|(k, s)| TickSample {
+            tick: end_tick.saturating_sub(n - 1 - k as u64),
+            has_flipped: s.reported_has_flipped != 0,
+            flip_time: f64::from(s.flip_time),
+            on_ground: popcount(s.wheel_contact) >= 3,
+            on_floor: popcount(s.wheel_floor) >= 3,
+            hspeed: f64::from(s.hspeed),
+            forward_speed: f64::from(s.forward_speed),
+            boost: f64::from(s.boost),
+            demoed: s.demoed != 0,
+        })
+        .collect()
+}
+
+impl ChainDashTracker {
+    /// V2e: tick-by-tick detection. `samples[c]` = the ticks of this decision for car `c`, oldest first, the last one
+    /// being the decision's end state. Floor-only: a landing needs >= 3 wheels on the floor. Returns, per car, every
+    /// landing inside the decision (0, 1 or more). Falls back to the once-per-step [`Self::step`] for a car without
+    /// samples.
+    pub fn step_ticks(&mut self, state: &StateView, samples: &[Vec<TickSample>]) -> Vec<Vec<Landing>> {
+        if self.cars.len() != state.cars.len() {
+            self.reset(state);
+            return vec![Vec::new(); state.cars.len()];
+        }
+        let p = self.params.clone();
+        let max_age = (p.max_dodge_to_land_s * TICKS_PER_SECOND) as u64;
+        let window = (p.chain_window_s * TICKS_PER_SECOND) as u64;
+        let mut out = Vec::with_capacity(state.cars.len());
+        for (i, (c, d)) in state.cars.iter().zip(self.cars.iter_mut()).enumerate() {
+            let empty = Vec::new();
+            let smp = samples.get(i).unwrap_or(&empty);
+            let lands = if smp.is_empty() {
+                // No trace (V2e download off / unavailable): once-per-step detection on the end state.
+                let one = vec![TickSample {
+                    tick: state.tick_count,
+                    has_flipped: c.has_flipped,
+                    flip_time: c.flip_time,
+                    on_ground: c.on_ground(),
+                    on_floor: c.on_world_surface(),
+                    hspeed: hspeed(c),
+                    forward_speed: c.vel.dot(c.forward),
+                    boost: c.boost,
+                    demoed: c.is_demoed(),
+                }];
+                Self::car_ticks(d, c, state, &one, &p, max_age, window)
+            } else {
+                Self::car_ticks(d, c, state, smp, &p, max_age, window)
+            };
+            out.push(lands);
+        }
+        out
+    }
+
+    fn car_ticks(
+        d: &mut CarDash,
+        c: &CarView,
+        state: &StateView,
+        smp: &[TickSample],
+        p: &ChainDashParams,
+        max_age: u64,
+        window: u64,
+    ) -> Vec<Landing> {
+        let mut lands = Vec::new();
+        for s in smp {
+            if s.demoed {
+                *d = CarDash::default();
+                continue;
+            }
+            let tick = s.tick;
+            let dodged = !d.prev_has_flipped && (s.has_flipped || s.flip_time + 1e-6 < d.prev_flip_time);
+            if dodged {
+                d.dodge = Some((tick, d.prev_hspeed));
+            }
+            if let Some((t0, start)) = d.dodge {
+                if tick.saturating_sub(t0) > max_age {
+                    d.dodge = None;
+                } else if !d.prev_on_ground && s.on_floor {
+                    let gain_uu = (s.hspeed - start).max(0.0);
+                    let linked = matches!(d.last_land, Some(t) if tick.saturating_sub(t) <= window);
+                    let monotone = s.hspeed + p.monotone_tol >= d.last_speed;
+                    d.chain = if linked && monotone && gain_uu >= p.min_gain { d.chain + 1 } else { 0 };
+                    d.last_land = if gain_uu >= p.min_gain { Some(tick) } else { None };
+                    d.last_speed = s.hspeed;
+                    d.dodge = None;
+                    let to_ball = (state.ball.pos - c.pos).truncate().normalize_or_zero();
+                    let toward_play = s.forward_speed > 0.0 || c.vel.truncate().dot(to_ball) > 0.0;
+                    lands.push(Landing {
+                        gain: (gain_uu / CAR_MAX_SPEED).min(1.0),
+                        chain: d.chain,
+                        toward_play,
+                        gain_uu,
+                        boost: s.boost,
+                        land_speed: s.hspeed,
+                    });
+                }
+            }
+            d.prev_hspeed = s.hspeed;
+            d.prev_on_ground = s.on_ground;
+            d.prev_has_flipped = s.has_flipped;
+            d.prev_flip_time = s.flip_time;
+        }
+        lands
+    }
+}
+
 impl StepReward for ChainDash {
     fn reset(&mut self, initial: &StateView) {
         self.tracker.reset(initial);
+        self.v2e = None;
+    }
+
+    fn set_v2e(&mut self, v2e: Option<&crate::v2e::V2eStep>) {
+        self.v2e = v2e.cloned();
     }
 
     fn get_rewards(&mut self, state: &StateView) -> Vec<f64> {
+        if crate::v2e::v2e_chain() {
+            let samples: Vec<Vec<TickSample>> = match &self.v2e {
+                Some(v) if v.cars.len() == state.cars.len() => {
+                    (0..state.cars.len()).map(|c| samples_from_trace(v, c, state.tick_count)).collect()
+                }
+                _ => Vec::new(),
+            };
+            let p = self.tracker.params.clone();
+            let scale = p.v2e_pay_scale * v2e_reg_mult();
+            return self
+                .tracker
+                .step_ticks(state, &samples)
+                .iter()
+                .map(|ls| ls.iter().map(|l| self.pay(l) * self.v2e_headroom(l) * scale).sum())
+                .collect();
+        }
         self.tracker.step(state).iter().map(|l| l.as_ref().map_or(0.0, |l| self.pay(l))).collect()
     }
 }
@@ -348,5 +559,75 @@ mod tests {
         // ... and the next dash (inside the window) starts a fresh chain at x1, not x1.5.
         let next = dash(&mut r, 140, 1460.0);
         assert!((next - 460.0 / CAR_MAX_SPEED).abs() < 1e-9, "next {next}");
+    }
+
+    fn ts(tick: u64, air: bool, flipped: bool, flip_time: f64, speed: f64, floor: bool) -> TickSample {
+        TickSample {
+            tick,
+            has_flipped: flipped,
+            flip_time,
+            on_ground: !air,
+            on_floor: floor,
+            hspeed: speed,
+            forward_speed: speed,
+            boost: 0.0,
+            demoed: false,
+        }
+    }
+
+    /// V2e: a dodge and its landing that both fall between two ts8 samples (ticks 3 and 5 of one 8-tick decision) are
+    /// found by the per-tick trace; a wall / ceiling landing (contact but no floor wheels) is not a dash.
+    #[test]
+    fn v2e_tick_trace_finds_intra_step_link_floor_only() {
+        let c = car(40.0, 1000.0, false, false, 1.0);
+        let state = st(108, c);
+        let mut t = ChainDashTracker::new(ChainDashParams { min_gain: 100.0, ..ChainDashParams::default() });
+        t.reset(&st(100, car(17.0, 1000.0, true, false, 1.0)));
+        // ticks 101..108: airborne from 101, dodge at 103, floor landing at 105.
+        let air = |k: u64, flipped: bool, ft: f64, sp: f64| ts(k, true, flipped, ft, sp, false);
+        let contact = |k: u64, ft: f64, sp: f64, floor: bool| TickSample { on_ground: true, ..ts(k, false, false, ft, sp, floor) };
+        // ticks 101..108: airborne, dodge at 103, contact at 105; `floor` = that contact is the floor.
+        let dodge_land = |floor: bool| {
+            vec![
+                air(101, false, 1.0, 1000.0),
+                air(102, false, 1.0, 1000.0),
+                air(103, true, 0.0, 1100.0),
+                air(104, true, 0.02, 1300.0),
+                contact(105, 0.04, 1460.0, floor),
+                contact(106, 0.06, 1450.0, floor),
+                contact(107, 0.08, 1440.0, floor),
+                contact(108, 0.10, 1430.0, floor),
+            ]
+        };
+        let floor = t.step_ticks(&state, &[dodge_land(true)]);
+        assert_eq!(floor[0].len(), 1, "intra-step dodge+landing: {floor:?}");
+        assert!((floor[0][0].gain_uu - 460.0).abs() < 1e-9);
+        // Same ticks, landing on a wall (wheels in contact, none on the floor): no dash.
+        let mut w = ChainDashTracker::new(ChainDashParams { min_gain: 100.0, ..ChainDashParams::default() });
+        w.reset(&st(100, car(17.0, 1000.0, true, false, 1.0)));
+        let wall = w.step_ticks(&state, &[dodge_land(false)]);
+        assert!(wall[0].is_empty(), "wall landing counted: {wall:?}");
+    }
+
+    /// V2e regulator: share above the 3% hard stop cuts x0.9 per step; below target it rises; clamped to [0.05, 4].
+    #[test]
+    fn v2e_regulator_hard_stop_and_target() {
+        use std::sync::atomic::Ordering::Relaxed;
+        V2E_REG_MULT.store(0, Relaxed);
+        V2E_REG_EMA.store(0, Relaxed);
+        for _ in 0..5 {
+            v2e_regulate(0.06, 0.015, 0.03);
+        }
+        let cut = v2e_reg_mult();
+        assert!(cut < 0.8, "hard stop did not cut: {cut}");
+        V2E_REG_MULT.store(0, Relaxed);
+        V2E_REG_EMA.store(0, Relaxed);
+        for _ in 0..50 {
+            v2e_regulate(0.005, 0.015, 0.03);
+        }
+        let up = v2e_reg_mult();
+        assert!(up > 1.0 && up <= 4.0, "below target should raise: {up}");
+        V2E_REG_MULT.store(0, Relaxed);
+        V2E_REG_EMA.store(0, Relaxed);
     }
 }

@@ -778,6 +778,59 @@ pub fn build_team(state: &GameState, i: usize, order: &[usize], perm: Option<&[u
     o
 }
 
+/// V2e: appends the 6 x 13 new columns of car `i`'s obs row (own, 2 allies, 3 opps; slot order as [`build_team`]).
+/// Missing side data (no V2e download) leaves suspension / normal at 0; the wheel bits and timers come from the state.
+pub fn append_v2e(
+    o: &mut Vec<f32>,
+    state: &GameState,
+    i: usize,
+    perm: Option<&[usize]>,
+    v2e: Option<&crate::v2e::V2eStep>,
+) {
+    let info = &state.cars[i].0;
+    let idx: Vec<usize> = match perm {
+        Some(p) if p.len() == state.cars.len() => p.to_vec(),
+        _ => (0..state.cars.len()).collect(),
+    };
+    let allies: Vec<usize> = idx.iter().copied().filter(|&j| j != i && state.cars[j].0.team == info.team).collect();
+    let opps: Vec<usize> = idx.iter().copied().filter(|&j| state.cars[j].0.team != info.team).collect();
+    let mut slots: Vec<Option<usize>> = vec![Some(i)];
+    slots.extend((0..TEAM_ALLY_SLOTS).map(|k| allies.get(k).copied()));
+    slots.extend((0..TEAM_OPP_SLOTS).map(|k| opps.get(k).copied()));
+    let empty = rlgymppo::rlgym::rocketsim::ffi::RgV2eCar::default();
+    for j in slots {
+        let cols = match j {
+            Some(j) => {
+                let c = &state.cars[j].1;
+                let wheels = c.wheels_with_contact().map(|w| w.is_some());
+                let v = v2e.and_then(|v| v.cars.get(j)).unwrap_or(&empty);
+                crate::v2e::car_cols(Some((v, wheels, c.flip_time, c.auto_flip_timer)))
+            }
+            None => crate::v2e::car_cols(None),
+        };
+        o.extend_from_slice(&cols);
+    }
+}
+
+/// V2e train-time robustness on the new columns of one row: with probability `drop_p` every new column becomes
+/// [`crate::v2e::V2E_MASK`] (the RLBot fallback value), otherwise Gaussian noise (std `noise`) is added.
+pub fn v2e_augment(row: &mut [f32], rng: &mut impl rand::Rng, drop_p: f32, noise: f32) {
+    use rand::RngExt as _;
+    let at = row.len() - crate::v2e::V2E_LEN;
+    if drop_p > 0.0 && rng.random::<f32>() < drop_p {
+        row[at..].fill(crate::v2e::V2E_MASK);
+        return;
+    }
+    if noise > 0.0 {
+        // Box-Muller gaussian (no rand_distr dependency).
+        for x in &mut row[at..] {
+            let u1 = rng.random::<f32>().max(1e-7);
+            let u2 = rng.random::<f32>();
+            *x += noise * (-2.0f32 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos();
+        }
+    }
+}
+
 /// The env obs builder. In team-ext mode with the shuffle on, it draws a
 /// slot permutation per episode.
 pub struct V2DefaultObs {
@@ -859,8 +912,16 @@ pub const fn ext_obs_size_for(n: usize) -> usize {
 #[must_use]
 pub fn obs_size() -> usize {
     if obs_team() {
-        return if obs_pred() { PRED_OBS_SIZE } else { TEAM_OBS_SIZE };
+        let base = if obs_pred() { PRED_OBS_SIZE } else { TEAM_OBS_SIZE };
+        // V2e: +78 columns appended after the prediction block (INDOCOCO_V2E_OBS=1, needs the 270 layout).
+        return if crate::v2e::v2e_obs() {
+            assert!(obs_pred(), "INDOCOCO_V2E_OBS=1 needs INDOCOCO_OBS_PRED=1 (270-wide team-ext + prediction obs)");
+            base + crate::v2e::V2E_LEN
+        } else {
+            base
+        };
     }
+    assert!(!crate::v2e::v2e_obs(), "INDOCOCO_V2E_OBS=1 needs INDOCOCO_OBS_TEAM=1");
     assert!(!obs_pred(), "INDOCOCO_OBS_PRED=1 needs INDOCOCO_OBS_TEAM=1");
     if obs_ext() {
         ext_obs_size_for(team_size())
@@ -875,7 +936,7 @@ pub fn base_obs_size() -> usize {
     obs_size_for(team_size())
 }
 
-impl<SI> Obs<SI> for V2DefaultObs {
+impl<SI: crate::env::TickResets> Obs<SI> for V2DefaultObs {
     fn get_obs_space(&self, _si: &SI) -> usize {
         obs_size()
     }
@@ -896,6 +957,10 @@ impl<SI> Obs<SI> for V2DefaultObs {
         }
     }
     fn build_obs(&mut self, state: &GameState, _si: &mut SI) -> FullObs {
+        assert!(
+            !(crate::v2e::v2e_obs() && rlgymppo_utils::kwi48_dump::fullgpu()),
+            "INDOCOCO_V2E_OBS=1 is not supported with the KWI-48 full-GPU obs kernel (CPU obs path only)"
+        );
         if rlgymppo_utils::kwi48_dump::fullgpu() && !rlgymppo_utils::kwi48_dump::fullgpu_check() {
             // KWI-48 full-GPU: only episode starts get here and the GPU overwrites these rows; skips the CPU pred rebuild
             return vec![vec![0.0; obs_size()]; state.cars.len()];
@@ -909,6 +974,12 @@ impl<SI> Obs<SI> for V2DefaultObs {
                     let mut o = build_team(state, i, &order, perm);
                     if let Some(p) = &pred {
                         o.extend(pred_features(state, i, p));
+                    }
+                    if crate::v2e::v2e_obs() {
+                        append_v2e(&mut o, state, i, perm, _si.v2e());
+                        if crate::v2e::obs_aug() {
+                            v2e_augment(&mut o, &mut self.rng, crate::v2e::obs_drop_p(), crate::v2e::obs_noise_std());
+                        }
                     }
                     o
                 })

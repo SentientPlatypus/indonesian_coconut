@@ -719,7 +719,10 @@ impl RewardConfig {
                 Box::new(TeammateProximity::new(tm.proximity_radius)),
             ),
             ("musty", w.musty, Box::new(Musty::new(self.musty.clone()))),
-            ("chain_dash", w.chain_dash, Box::new(ChainDash::new(self.chain_dash.clone()))),
+            ("chain_dash", w.chain_dash, {
+                crate::v2e::set_chain_reg_params(self.chain_dash.v2e_reg_target, self.chain_dash.v2e_reg_hard);
+                Box::new(ChainDash::new(self.chain_dash.clone()))
+            }),
             ("boost_waste", w.boost_waste, Box::new(BoostWaste::new(self.boost_waste.clone()))),
             ("teammate_spacing", w.teammate_spacing, Box::new(TeammateSpacing::new(spacing.clone()).with_roles(tracker()))),
             ("last_man_goalside", w.last_man_goalside, Box::new(LastManGoalside::new(last_p.clone()).with_roles(tracker()))),

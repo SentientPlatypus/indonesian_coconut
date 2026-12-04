@@ -17,6 +17,10 @@ impl ZeroSum {
 }
 
 impl StepReward for ZeroSum {
+    fn set_v2e(&mut self, v2e: Option<&crate::v2e::V2eStep>) {
+        self.inner.set_v2e(v2e);
+    }
+
     fn reset(&mut self, initial: &StateView) {
         self.inner.reset(initial);
     }

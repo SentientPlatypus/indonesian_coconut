@@ -353,6 +353,10 @@ impl PhaseScale {
 }
 
 impl StepReward for PhaseScale {
+    fn set_v2e(&mut self, v2e: Option<&crate::v2e::V2eStep>) {
+        self.inner.set_v2e(v2e);
+    }
+
     fn reset(&mut self, initial: &StateView) {
         self.inner.reset(initial);
         self.phase.reset(initial);
@@ -383,6 +387,10 @@ impl TermRamp {
 }
 
 impl StepReward for TermRamp {
+    fn set_v2e(&mut self, v2e: Option<&crate::v2e::V2eStep>) {
+        self.inner.set_v2e(v2e);
+    }
+
     fn reset(&mut self, initial: &StateView) {
         self.inner.reset(initial);
     }
@@ -476,6 +484,10 @@ impl OpenNetGate {
 }
 
 impl StepReward for OpenNetGate {
+    fn set_v2e(&mut self, v2e: Option<&crate::v2e::V2eStep>) {
+        self.inner.set_v2e(v2e);
+    }
+
     fn reset(&mut self, initial: &StateView) {
         self.inner.reset(initial);
         self.last_team = None;

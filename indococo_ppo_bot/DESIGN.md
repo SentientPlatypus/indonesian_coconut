@@ -1,5 +1,75 @@
 # Design notes (proposals; "as built" sections say what was wired in)
 
+## V2e staged (2026-12-03, ET): new obs columns + per-tick floor-only chain dash, all behind toggles
+
+Status: **staged, not launched.** V2e = V2d + two independent, env-toggled changes, both **off by default**; with both
+off the code paths are V2d's (the RocketGPU additions only append fields / record into them). Launcher:
+`experiments/v2e_launch.sh` (not run). Reward / train templates: `experiments/v2e.toml`, `experiments/train_v2e.toml`.
+
+### Kill switches
+
+| switch | default | effect |
+|---|---|---|
+| `INDOCOCO_V2E_OBS=1` | off | append 78 obs columns (270 -> 348); needs `INDOCOCO_OBS_TEAM=1 INDOCOCO_OBS_PRED=1`; refused with the KWI-48 full-GPU obs kernel |
+| `INDOCOCO_V2E_CHAIN=1` | off | tick-by-tick floor-only chain links, supersonic headroom, `v2e_pay_scale`, reward-share regulator |
+| `INDOCOCO_V2E_OBS_AUG=0` | aug on | turn off dropout / noise on the new columns (h2h evals set this) |
+| `INDOCOCO_V2E_OBS_DROP` / `INDOCOCO_V2E_OBS_NOISE` | 0.05 / 0.05 | fraction of rows whose new columns become the mask value -1 / Gaussian noise std |
+| `INDOCOCO_V2E_REG_TARGET` / `INDOCOCO_V2E_REG_HARD` | `[chain_dash] v2e_reg_target` 0.015 / `v2e_reg_hard` 0.03 | regulator target share and hard stop |
+| `V2E_PATCH=0` (setup) | apply | skip `v2/patches/rocketgpu-v2e.patch` in `v2/setup_third_party.sh` |
+
+### 1. New obs columns (per car, 13; 6 slots = 78, appended after the 270 prediction block)
+
+Slot order = own car, 2 ally slots, 3 opponent slots, the same order and per-episode shuffle as the team-ext slots.
+
+| col | value | scale |
+|---|---|---|
+| 0-3 | per-wheel contact bit (v3 wheel order) | 0/1 |
+| 4-7 | per-wheel suspension compression (uu) | / 20 uu, clamp 0..1.5 (octane rest ~26.75 uu, max travel 14.5 uu) |
+| 8-10 | world contact normal (x, y, z) | unit vector; 0 when nothing touches |
+| 11 | flip_time (s) | as `air_time_since_jump`: min(t, 1.25) |
+| 12 | auto_flip_timer (s) | as `air_time_since_jump`: min(t, 1.25) |
+
+Source: RocketGPU `detail::WheelRuntimeState`, appended fields (existing offsets unchanged): per-wheel compression
+= rest length - suspension length (a ray miss leaves the length stale, so compression is forced to 0 without contact),
+contact normal = mean world wheel normals, else body world contact, and a ring of the last 8 ticks (section 3).
+`v2/patches/rocketgpu-v2e.patch` (applies on the EC2 V2d RocketGPU tree; keeps the V2c demo-credit fix) + shim
+`rg_v2e_cars`, which downloads the wheel runtime into a side buffer once per batch step only when a V2e toggle is on.
+Wheel bits and timers come from the public car state.
+
+Warm start: `indococo-train widen-v2e <V2d ckpt> <dst>` appends 78 zero rows to actor and critic `linear_layers.0.weight`
+and checks the first-layer rows bit for bit plus logit / value parity on real env obs, with the new columns zero and
+nonzero. `load_net_any` also widens a 270-wide net on load (h2h opponents, KL anchor fallback).
+
+Robustness: on a configurable fraction of rows (5%) the new columns are replaced by -1 (outside every valid range),
+otherwise Gaussian noise (std 0.05) is added. -1 is the RLBot-side fallback when shadow-sim drift is high; the RLBot
+bot itself is **not** changed (needs Gene's approval).
+
+### 2. Chain-dash reward (V2e chain)
+
+- Detection per physics tick from the ring (8 ticks per ts8 decision, dash-macro split 1 + 7 included), so links that
+  fall between two 8-tick samples are counted (KWI-60 / e2a7e6b: ~40% missed at ts8).
+- Floor-only: a landing needs >= 3 wheels on a world surface with normal z > 0.5 (walls / ceiling / ball rejected).
+- Pay = V2d pay x clamp((2200 - landing speed) / 2200, 0, 1) x `v2e_pay_scale` x regulator multiplier; 4x link cap kept.
+- Regulator (process-wide): multiplicative update of the multiplier toward a 1.5% share of the step's summed
+  |weighted| reward, x0.9 per step while the EMA is above 3%, clamped [0.05, 4].
+- `v2e_pay_scale` default 1.0: **not yet calibrated** to V2d's chain_dash RewardAbs ~0.066 (needs a short V2e-toggle
+  rollout; disk / GPU limits below).
+
+### 3. Logging
+
+`RewardShare/<term> @1v1|@2v2|@3v3`, `V2e/Chain regulator mult`, `Events/Wavedashes (tick) per min @nvn`,
+`Events/Chain dashes (tick) per min @nvn`, `Events/Chain length (tick) @nvn`, `Player/Boost @nvn`,
+`Player/Speed @nvn`, `V2eObs/<kk> <name> mean|var` (own-car block, unaugmented).
+
+### Shortcuts / risks
+
+- shortcut: no-trace fallback in `step_ticks` uses `on_world_surface` (walls included) as "floor"; only when the
+  RocketGPU download is unavailable. Upgrade: expose the floor mask on the CPU backend too.
+- The tick ring is not cleared on episode reset; a decision after a reset could include ticks of the previous episode
+  only if it runs fewer than 8 ticks.
+- ISPC mirror of `WheelRuntimeState` updated by hand; no ISPC compiler on the box to verify.
+- One extra host download of the wheel runtime per decision when a toggle is on (cost not measured).
+
 ## V2d as built (2026-12-03, ET): Gene's 1v1 notes folded in; supersedes the proposal below where they differ
 
 Trigger: Gene t457u (1v1 about even with Galactus; mistakes where chain dashing would help: (1) boost burned accelerating,
