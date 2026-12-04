@@ -77,6 +77,7 @@ Body sections below are in chronological-note order, not run order. This table i
 | V2 | training (launched 2026-12-01 3:06 AM ET) | from TM13 `1795863914` (62386.1M) on RocketGPU CUDA; phase-1 BC/DAgger from Ripple lost the gate, not used | n/a | [V2](#v2-rocketgpu-sim-bcdagger-from-ripple-short-reward-set--launched-2026-12-01) |
 | V2b | finished 2026-12-02 6:39 AM ET | V2 + chain dashing (ts8 dash macro, wheel obs, chain_dash setter + reward) + vel_ball_to_goal 6; 5B cap at 67386.2M | n/a (not promoted; team_best stays TM13). Last mid vs TM13 104 g: 1v1 73-31, 2v2 71-33, 3v3 70-34. `checkpoints_to_test/v2b_67386M.bpk`, pack `rlbot_indococo_ppo/` | [V2b](#v2b-chain-dashing--vel_ball_to_goal-staged-2026-12-01) |
 | V2c | training (launched 2026-12-02 3:05 PM ET, tmux `v2c`) | from V2b final `exp_V2/checkpoints/1796211465` (67386.2M); role terms back, Titan-style demos, angled / recovery / demo-chase starts; 5B cap. Mid export 70712.9M for Gene's manual test: `checkpoints_to_test/v2c_70712M.bpk` | n/a (not promoted; team_best stays TM13). Mid vs TM13 104 g: 1v1 72-32, 2v2 73-31, 3v3 66-38; vs V2b 56 g: 28-28 in all three. | [V2c launch](#v2c-launch-2026-12-02) |
+| V2d | training (launched 2026-12-03 11:56 AM ET, tmux `v2d`) | from V2c final `exp_V2c/checkpoints/1796316536` (71013.5M); chain-dash pay, boost_waste, low-air / low-boost starts; 5B cap to 76013.5M. Mid export 74841.2M for Gene's manual test: `checkpoints_to_test/v2d_74841M.bpk` | n/a (not promoted; team_best stays TM13). Mid vs TM13 104 g: 1v1 79-25, 2v2 63-41, 3v3 68-36; vs V2c 56 g: 30-26 / 29-27 / 24-31 (1 draw in 3v3). | [V2d](#v2d-chain-dash-pay-boost_waste-low-air--low-boost-starts-demo-support-v2c-stopped-at-710135m-2026-12-03) |
 | Eval fidelity (E1–E3) | report-only tooling + findings (2026-11-23) | — | n/a (no promotion rule changed) | [Eval fidelity](#eval-fidelity-galactus-headline-metric-diag-fix-rust-vs-c-engine-2026-11-23) |
 
 Three arms, all warm-started from the full 430.8M checkpoint (actor, critic
@@ -5578,3 +5579,14 @@ The sim's chain rate (0.04-0.06 per car-min) is therefore not a detector artefac
 chosen because Gene saw chain dashes in it) are about 6% likely under a 0.04 rate, and the Galactus replay had 0.
 `nexto-h2h` now applies the V2 dash macro to the candidate's cars (it ignored it before, so earlier Nexto evals of macro policies
 played without it).
+
+## V2d mid-checkpoint 74841.2M, pushed for Gene's test (2026-12-04)
+
+Gene (t468u, 10:41 AM ET): "Ok please push it as is now. I will test in game." Actor-only export
+of live ckpt `exp_V2d/checkpoints/1796398174` (`cumulative_timesteps = 74841200000`) as
+`checkpoints_to_test/v2d_74841M.bpk` (31,966,568 bytes, md5 `65974c93c3adc5eabc09fc9526bdff52`).
+**Not promoted**; team_best stays TM13. The RLBot pack is unchanged; testing notes:
+`checkpoints_to_test/v2d_74841M.md`. Mid-eval (CPU, dash macro + wheels on): vs TM13 (104 g)
+1v1 79-25 (76.0%), 2v2 63-41 (60.6%), 3v3 68-36 (65.4%); vs V2c at launch (56 g) 30-26 (53.6%),
+29-27 (51.8%), 24-31 (43.6%, 1 draw). The V2d trainer was not touched (actor.bpk copied off
+the box; no file written on the tight EC2 disks).

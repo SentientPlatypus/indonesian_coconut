@@ -14,9 +14,17 @@ Policy weights worth testing, one `<name>.bpk` per checkpoint. New candidates ge
 
 Headless evals use seed 424242, the air-time clamp on (as deployed), a fresh engine per game and mirrored seeds. Pool = 400 games per opponent, win %.
 
-**Current references:** 1v1 BEST is ST25 (`st25_20728M.bpk` below). **team_best** is the TM13 official-finals checkpoint (`tm13_62386M.bpk`, `exp_TM13/checkpoints/1795863914`, 62386.1M, user-approved 2026-11-28 12:28 PM ET, America/New_York). TM11, TM12, the TM13 last checkpoint (`tm13_62957M.bpk`), the TM14 final (`tm14_65386M.bpk`), the V2b final (`v2b_67386M.bpk`), and the V2c mid-checkpoint (`v2c_70712M.bpk`) were exported and not promoted. The RLBot pack on this branch (`rlbot_indococo_ppo/`) ships the V2b final as `weights/v2b` (dash macro and wheel obs on) in every mode. Every `*.bpk` in this folder should have a heading in this file.
+**Current references:** 1v1 BEST is ST25 (`st25_20728M.bpk` below). **team_best** is the TM13 official-finals checkpoint (`tm13_62386M.bpk`, `exp_TM13/checkpoints/1795863914`, 62386.1M, user-approved 2026-11-28 12:28 PM ET, America/New_York). TM11, TM12, the TM13 last checkpoint (`tm13_62957M.bpk`), the TM14 final (`tm14_65386M.bpk`), the V2b final (`v2b_67386M.bpk`), the V2c mid-checkpoint (`v2c_70712M.bpk`), and the V2d mid-checkpoint (`v2d_74841M.bpk`) were exported and not promoted. The RLBot pack on this branch (`rlbot_indococo_ppo/`) ships the V2b final as `weights/v2b` (dash macro and wheel obs on) in every mode. Every `*.bpk` in this folder should have a heading in this file.
 
 
+
+### v2d_74841M.bpk
+
+| | |
+|---|---|
+| Lineage | V2d mid-checkpoint of the still-running run (PPO from V2c final 71013.5M on RocketGPU CUDA; chain-dash pay x(1+k) cap 4 with min-gain / monotone / low-boost gates, boost_waste, victim 0.75, playmaking demo/bump, low_air_turn + low_boost_live starts, mode mix 0.20/0.35/0.45; same ts8 dash macro, wheel-contact obs as V2c; 270-wide pred obs), `exp_V2d/checkpoints/1796398174` (74841.2M steps). **Not promoted** (not a final): team_best stays TM13 62386.1M. Testing notes: [`v2d_74841M.md`](v2d_74841M.md). Play it in-game by copying over the V2b-capable [`rlbot_indococo_ppo/`](../rlbot_indococo_ppo/) binaries (do not replace the pack default). |
+| H2H | Mid-eval at 74,841.2M vs TM13 (104 g, dash macro + wheels on): 1v1 **76.0%** (79-25), 2v2 **60.6%** (63-41), 3v3 **65.4%** (68-36). vs V2c at launch (56 g): 1v1 **53.6%** (30-26), 2v2 **51.8%** (29-27), 3v3 **43.6%** (24-31, 1 draw). |
+| md5 / sha256 | `65974c93c3adc5eabc09fc9526bdff52` / `5de874747c3bbf97498134ba98e7ba7e5a687b75758f4b52271d7a04facdf599` |
 
 ### v2c_70712M.bpk
 
