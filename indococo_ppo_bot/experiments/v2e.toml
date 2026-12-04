@@ -79,6 +79,8 @@ low_boost_mult = 1.5
 # v2e_supersonic, 0, 1) x regulator multiplier. Regulator targets v2e_reg_target of the step's summed |weighted| reward
 # and cuts x0.9 per step while its EMA is above v2e_reg_hard.
 v2e_pay_scale = 1.0
+# No-dodge cost (raw, x chain_dash weight 40): 0.01 gave ~4.1% chain share in the smoke -> regulator floor 0.05; 0.001 ~= 0.4%.
+v2e_no_dodge_cost = 0.001
 v2e_supersonic = 2200.0
 v2e_reg_target = 0.015
 v2e_reg_hard = 0.03

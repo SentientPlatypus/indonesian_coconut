@@ -121,7 +121,9 @@ impl Default for ChainDashParams {
             v2e_wavedash_scale: 0.5,
             v2e_link_scale: 2.0,
             v2e_away_scale: 0.5,
-            v2e_no_dodge_cost: 0.01,
+            // Smoke (exp_V2e_smoke, 2026-12-04): 0.01 x chain weight 40 made the cost ~4% of |reward| and pinned the regulator
+            // at its 0.05 floor; 0.001 keeps the cost ~0.4% share.
+            v2e_no_dodge_cost: 0.001,
         }
     }
 }
