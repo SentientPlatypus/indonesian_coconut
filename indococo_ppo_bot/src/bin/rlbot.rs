@@ -1,19 +1,25 @@
 //! RLBot v5 agent: the indococo policies on Burn Flex (CPU).
 //!
-//! Which model plays is picked per match from the match's team sizes:
+//! With no model flags, the bot loads the newest actor under `weights/`
+//! next to the executable and uses it for 1v1 and team modes. A file can
+//! be a bare `.bpk` pasted into `weights/` (for example
+//! `weights/v2d_74841M.bpk`) or the existing `weights/<name>/actor.bpk`
+//! layout. Newest is by mtime (then path). The start-up log names the
+//! file, its size, and the actor input width.
 //!
-//! * 1v1: `--1v1 <model>` (or `INDOCOCO_1V1_MODEL`), default `st25`.
-//! * 2v2 / 3v3 (any team with more than one car): `--team <model>` (or
-//!   `INDOCOCO_TEAM_MODEL`), default `tm2`.
-//!
-//! A model name is a directory under `weights/` next to the executable
-//! holding `actor.bpk` (`weights/v2b` in the pack; also `st25`/`tm2` if present); anything containing
-//! a path separator is taken as a checkpoint directory path instead.
-//! `INDOCOCO_WEIGHTS` (a checkpoint directory) overrides both choices.
+//! V2 defaults (no flags): dash macro on, wheel obs on, tick skip 8,
+//! obs 270. `--dash-macro` / `--obs-wheels` still turn those on;
+//! `--no-dash-macro` / `--no-obs-wheels` and `RLGYMPPO_DASH_MACRO=0` /
+//! `INDOCOCO_OBS_WHEELS=0` turn them off. `--1v1` / `--team` /
+//! `INDOCOCO_1V1_MODEL` / `INDOCOCO_TEAM_MODEL` still pick a named
+//! model or a path (a `.bpk` file or a checkpoint directory).
+//! `INDOCOCO_WEIGHTS` (a `.bpk` or a checkpoint directory) overrides
+//! both choices.
 //!
 //! The obs mode follows the chosen actor's input width: 92 base, 106 FR8
 //! extended (ST runs), 235 TM1/TM2 team-ext (any team size, 1v1 included),
-//! 270 TM3 team-ext + ball prediction.
+//! 270 TM3 team-ext + ball prediction. Auto-discovered weights must be
+//! 270-wide; a mismatch is a hard error, never a silent fallback.
 //!
 //! `--selftest <1|2|3>` runs the same model choice offline for that many
 //! cars per team: a RocketSim match where every car is driven by the
@@ -22,35 +28,29 @@
 //! `--dash-macro` sets `RLGYMPPO_DASH_MACRO=1` (ts8 1-tick jump release, same
 //! trigger as the V2 trainer). `--obs-wheels` sets `INDOCOCO_OBS_WHEELS=1`
 //! (partial wheel contact in the on_ground column; obs width stays 270).
-//! The `rlbot_indococo_ppo` pack on this branch passes both and plays `weights/v2b`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::time::SystemTime;
 
+use burn::module::Module;
 use burn::tensor::Device;
-use indococo_bot::LAYERS;
 use indococo_bot::action::LookupNoMask;
-use indococo_bot::env::{SharedInfo, create_env_sized};
+use indococo_bot::consts::TICK_SKIP;
+use indococo_bot::env::{create_env_sized, SharedInfo};
 use indococo_bot::obs::{self, V2DefaultObs};
 use indococo_bot::rewards::RewardConfig;
 use indococo_bot::setters::default_mix;
-use rlbot_rocketsim::rlbot::RLBotConnection;
-use rlbot_rocketsim::rlbot::agents::{BotAgent, run_bot_agents};
+use indococo_bot::LAYERS;
+use rlbot_rocketsim::rlbot::agents::{run_bot_agents, BotAgent};
 use rlbot_rocketsim::rlbot::flat::{ControllableInfo, FieldInfo, GamePacket, MatchConfiguration};
 use rlbot_rocketsim::rlbot::util::{AgentEnvironment, PacketQueue};
-use rlgymppo_model::{NormSelection, PolicyConfig};
+use rlbot_rocketsim::rlbot::RLBotConnection;
+use rlgymppo_model::{Net, NormSelection, Policy, PolicyConfig};
 use rlgymppo_rlbot::{ConfigurablePpoBot, PpoBotConfig, RlbotAction};
 use rlgymppo_utils::rlgym::{Action as _, Obs as _};
-use rlgymppo_utils::rocketsim::{CarControls, GameMode, init_from_mem};
+use rlgymppo_utils::rocketsim::{init_from_mem, CarControls, GameMode};
 use rustc_hash::FxHashMap;
-
-/// Default 1v1 model (`weights/st25`: ST25 20728M, 106-wide 1v1 obs).
-const DEFAULT_1V1: &str = "st25";
-/// Default 2v2 / 3v3 model (`weights/tm2`: TM2, 235-wide team-ext obs).
-const DEFAULT_TEAM: &str = "tm2";
-
-/// Checkpoint directory picked for this process (set once, before loading).
-static CHECKPOINT: OnceLock<PathBuf> = OnceLock::new();
 
 /// Python `DiscreteFF` architecture: no shared head, no normalization.
 struct IndococoConfig;
@@ -67,7 +67,31 @@ impl PpoBotConfig for IndococoConfig {
     }
 
     fn checkpoint_path() -> PathBuf {
-        CHECKPOINT.get().cloned().expect("model chosen before the policy loads")
+        actor_path()
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    fn load_policy(input_size: usize, action_size: usize, device: &Device) -> Policy {
+        let path = actor_path();
+        let config = Self::policy_config(input_size, action_size);
+        // No shared head: load the actor file directly so a bare
+        // `weights/foo.bpk` works, not only `weights/<name>/actor.bpk`.
+        let actor = Net::new(
+            input_size,
+            action_size,
+            config.actor_layer_sizes,
+            device,
+            None,
+            true,
+        )
+        .try_load_file(&path)
+        .unwrap_or_else(|error| panic!("load actor from {}: {error}", path.display()));
+        Policy {
+            shared_head: None,
+            actor,
+        }
     }
 }
 
@@ -127,14 +151,14 @@ macro_rules! meshes {
     };
 }
 
-const SOCCAR_MESHES: [&[u8]; 16] = meshes!(
-    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15"
-);
+const SOCCAR_MESHES: [&[u8]; 16] =
+    meshes!("0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15");
 
-/// Command line / environment model choice.
+/// Command line / environment model choice. `None` on a model field means
+/// auto-pick the newest file under `weights/` (same file for 1v1 and team).
 struct Choice {
-    one: String,
-    team: String,
+    one: Option<String>,
+    team: Option<String>,
     selftest: Option<usize>,
     dash_macro: bool,
     obs_wheels: bool,
@@ -142,23 +166,37 @@ struct Choice {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: indococo-rlbot [--1v1 st25|tm2|v2b|<dir>] [--team tm2|v2b|<dir>] [--selftest 1|2|3]\n\
-         [--dash-macro] [--obs-wheels]\n\
+        "usage: indococo-rlbot [--1v1 <name>|<dir>|<file.bpk>] [--team <name>|<dir>|<file.bpk>]\n\
+         [--selftest 1|2|3] [--dash-macro] [--obs-wheels] [--no-dash-macro] [--no-obs-wheels]\n\
          env: INDOCOCO_1V1_MODEL, INDOCOCO_TEAM_MODEL, INDOCOCO_WEIGHTS (overrides both),\n\
-         RLGYMPPO_DASH_MACRO=1, INDOCOCO_OBS_WHEELS=1\n\
-         defaults: --1v1 {DEFAULT_1V1} --team {DEFAULT_TEAM}"
+         RLGYMPPO_DASH_MACRO=1|0, INDOCOCO_OBS_WHEELS=1|0\n\
+         defaults: newest .bpk under weights/ for every mode; dash macro on, wheel obs on, tick skip {TICK_SKIP}"
     );
     std::process::exit(2)
 }
 
+/// `1` is on, any other non-empty value is off, unset is `default`.
+fn env_flag(name: &str, default: bool) -> bool {
+    match std::env::var(name) {
+        Ok(v) if !v.trim().is_empty() => v == "1",
+        _ => default,
+    }
+}
+
+fn env_opt(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
 fn parse_args() -> Choice {
-    let env = |k: &str, d: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| d.into());
     let mut c = Choice {
-        one: env("INDOCOCO_1V1_MODEL", DEFAULT_1V1),
-        team: env("INDOCOCO_TEAM_MODEL", DEFAULT_TEAM),
+        one: env_opt("INDOCOCO_1V1_MODEL"),
+        team: env_opt("INDOCOCO_TEAM_MODEL"),
         selftest: None,
-        dash_macro: std::env::var("RLGYMPPO_DASH_MACRO").is_ok_and(|v| v == "1"),
-        obs_wheels: std::env::var("INDOCOCO_OBS_WHEELS").is_ok_and(|v| v == "1"),
+        dash_macro: env_flag("RLGYMPPO_DASH_MACRO", true),
+        obs_wheels: env_flag("INDOCOCO_OBS_WHEELS", true),
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -166,15 +204,28 @@ fn parse_args() -> Choice {
             Some((k, v)) => (k.to_string(), Some(v.to_string())),
             None => (a.clone(), None),
         };
-        let mut val = || inline.clone().or_else(|| args.next()).unwrap_or_else(|| usage());
+        let mut val = || {
+            inline
+                .clone()
+                .or_else(|| args.next())
+                .unwrap_or_else(|| usage())
+        };
         match key.as_str() {
-            "--1v1" | "--1v1-model" | "--duel" => c.one = val(),
-            "--team" | "--team-model" => c.team = val(),
+            "--1v1" | "--1v1-model" | "--duel" => c.one = Some(val()),
+            "--team" | "--team-model" => c.team = Some(val()),
             "--selftest" => {
-                c.selftest = Some(val().parse().ok().filter(|n| (1..=3).contains(n)).unwrap_or_else(|| usage()));
+                c.selftest = Some(
+                    val()
+                        .parse()
+                        .ok()
+                        .filter(|n| (1..=3).contains(n))
+                        .unwrap_or_else(|| usage()),
+                );
             }
             "--dash-macro" => c.dash_macro = true,
             "--obs-wheels" => c.obs_wheels = true,
+            "--no-dash-macro" => c.dash_macro = false,
+            "--no-obs-wheels" => c.obs_wheels = false,
             "-h" | "--help" => usage(),
             _ => eprintln!("indococo-rlbot: ignoring unknown argument {a:?}"),
         }
@@ -183,6 +234,15 @@ fn parse_args() -> Choice {
 }
 
 static CHOICE: OnceLock<Choice> = OnceLock::new();
+/// Resolved actor `.bpk` for this process (set once, before loading).
+static ACTOR: OnceLock<PathBuf> = OnceLock::new();
+
+fn actor_path() -> PathBuf {
+    ACTOR
+        .get()
+        .cloned()
+        .expect("model chosen before the policy loads")
+}
 
 /// `weights/` next to the executable.
 fn weights_root() -> PathBuf {
@@ -192,30 +252,109 @@ fn weights_root() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("weights"))
 }
 
-/// Checkpoint directory for `per_team` cars per team.
-fn model_dir(per_team: usize) -> PathBuf {
-    if let Some(path) = std::env::var_os("INDOCOCO_WEIGHTS") {
-        return PathBuf::from(path);
+fn is_bpk(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("bpk"))
+}
+
+fn mtime(path: &Path) -> SystemTime {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
+/// Actors Gene can paste or keep in the pack: `weights/*.bpk` and
+/// `weights/<name>/actor.bpk`.
+///
+/// shortcut: one level only, no recursive walk; upgrade if a deeper tree
+/// becomes a supported layout.
+fn list_actor_files(weights: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(weights) else {
+        return out;
+    };
+    for ent in entries.flatten() {
+        let path = ent.path();
+        if path.is_file() && is_bpk(&path) {
+            out.push(path);
+        } else if path.is_dir() {
+            let actor = path.join("actor.bpk");
+            if actor.is_file() {
+                out.push(actor);
+            }
+        }
     }
-    let c = CHOICE.get().expect("args parsed");
-    let spec = if per_team > 1 { &c.team } else { &c.one };
-    if spec.contains('/') || spec.contains('\\') {
+    out
+}
+
+fn newest_actor(weights: &Path) -> Result<PathBuf, String> {
+    if !weights.is_dir() {
+        return Err(format!(
+            "indococo-rlbot: weights folder {} is missing. Create it and paste a .bpk there \
+             (for example {}/v2d_74841M.bpk), or use the {}/<name>/actor.bpk layout.",
+            weights.display(),
+            weights.display(),
+            weights.display()
+        ));
+    }
+    let mut files = list_actor_files(weights);
+    if files.is_empty() {
+        return Err(format!(
+            "indococo-rlbot: no .bpk in {}. Paste a file like {}/v2d_74841M.bpk, \
+             or put actor.bpk in a subfolder (weights/<name>/actor.bpk).",
+            weights.display(),
+            weights.display()
+        ));
+    }
+    files.sort_by(|a, b| mtime(a).cmp(&mtime(b)).then_with(|| a.cmp(b)));
+    Ok(files.pop().expect("non-empty after the empty check"))
+}
+
+/// A model name, a checkpoint directory, or a `.bpk` file path.
+fn resolve_spec(spec: &str, weights: &Path) -> PathBuf {
+    let path = if spec.contains('/') || spec.contains('\\') {
         PathBuf::from(spec)
     } else {
-        weights_root().join(spec.to_ascii_lowercase())
+        weights.join(spec.to_ascii_lowercase())
+    };
+    if path.is_file() {
+        path
+    } else {
+        path.join("actor.bpk")
     }
 }
 
-/// Input width of `<dir>/actor.bpk`.
-fn actor_input_width(dir: &std::path::Path) -> usize {
+/// Checkpoint `.bpk` for `per_team` cars per team.
+fn model_file(per_team: usize) -> PathBuf {
+    if let Some(path) = env_opt("INDOCOCO_WEIGHTS") {
+        return resolve_spec(&path, &weights_root());
+    }
+    let c = CHOICE.get().expect("args parsed");
+    let spec = if per_team > 1 {
+        c.team.as_deref()
+    } else {
+        c.one.as_deref()
+    };
+    if let Some(spec) = spec {
+        return resolve_spec(spec, &weights_root());
+    }
+    // Same auto file for 1v1 and team. Discover once so both modes agree.
+    ACTOR
+        .get()
+        .cloned()
+        .unwrap_or_else(|| newest_actor(&weights_root()).unwrap_or_else(|e| panic!("{e}")))
+}
+
+/// Input width of an `actor.bpk` (or a bare `.bpk`).
+fn actor_input_width(path: &Path) -> usize {
     use burn_store::{BurnpackStore, ModuleStore};
-    let path = dir.join("actor.bpk");
     assert!(
         path.is_file(),
-        "{} not found (models live in weights/<name>/actor.bpk; see README)",
+        "{} not found (paste a .bpk into weights/ or use weights/<name>/actor.bpk; see README)",
         path.display()
     );
-    let mut store = BurnpackStore::from_file(&path);
+    let mut store = BurnpackStore::from_file(path);
     store
         .get_tensor("linear_layers.0.weight")
         .unwrap_or_else(|e| panic!("read {}: {e:?}", path.display()))
@@ -223,11 +362,59 @@ fn actor_input_width(dir: &std::path::Path) -> usize {
         .shape[0]
 }
 
+fn format_bytes(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in s.chars().rev().enumerate() {
+        if i > 0 && i % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out.chars().rev().collect()
+}
+
+/// Fail loudly when the actor width is not the width the obs builder will
+/// emit. Never silently pad, crop, or switch to a different net.
+fn assert_width_matches(path: &Path, actor_width: usize, obs_width: usize) {
+    assert!(
+        actor_width == obs_width,
+        "indococo-rlbot: refused to load {}: actor input width is {actor_width}, \
+         but the obs builder is {obs_width}-wide. This is not a silent fallback. \
+         Paste a matching .bpk, or pass --1v1/--team for a net with a known layout \
+         (92, 106, {}, {}).",
+        path.display(),
+        obs::TEAM_OBS_SIZE,
+        obs::PRED_OBS_SIZE
+    );
+}
+
 /// Picks the model for `per_team` cars per team and fixes the obs mode to
 /// its input width. Returns the width.
 fn choose_model(per_team: usize) -> usize {
-    let dir = model_dir(per_team);
-    let width = actor_input_width(&dir);
+    let path = model_file(per_team);
+    let width = actor_input_width(&path);
+    let auto = CHOICE.get().is_some_and(|c| {
+        env_opt("INDOCOCO_WEIGHTS").is_none()
+            && if per_team > 1 {
+                c.team.is_none()
+            } else {
+                c.one.is_none()
+            }
+    });
+    // Auto-picked pack weights are V2 (270). Do not silently drop to a
+    // 92/106/235 layout when someone pastes the wrong file.
+    if auto && width != obs::PRED_OBS_SIZE {
+        panic!(
+            "indococo-rlbot: refused to load {}: actor input width is {width}, \
+             but this pack's default obs builder is {}-wide (V2 team-ext + prediction, \
+             obs_wheels {}). This is not a silent fallback. Paste a 270-wide V2 actor, \
+             or pass --1v1/--team to load a net with a different layout.",
+            path.display(),
+            obs::PRED_OBS_SIZE,
+            obs::obs_wheels()
+        );
+    }
     // TM1/TM2 team-ext nets (235 inputs) serve 1v1, 2v2 and 3v3; TM3 nets
     // (270) add the ball prediction + nearest big pad, rolled out at runtime
     // on a ball-only arena from the embedded meshes.
@@ -240,26 +427,37 @@ fn choose_model(per_team: usize) -> usize {
     } else {
         panic!(
             "{}: actor input width {width} is no known obs (92, 106, {}, {})",
-            dir.display(),
+            path.display(),
             obs::TEAM_OBS_SIZE,
             obs::PRED_OBS_SIZE
         );
     };
     assert!(
         per_team == 1 || team,
-        "{}: a {width}-wide 1v1 net cannot play {per_team}v{per_team}; use a team model (--team tm2)",
-        dir.display()
+        "{}: a {width}-wide 1v1 net cannot play {per_team}v{per_team}; use a team model (--team <name>)",
+        path.display()
     );
     assert!(obs::set_obs_team(team), "obs team mode already fixed");
     assert!(obs::set_obs_pred(pred), "obs prediction mode already fixed");
     assert!(obs::set_obs_ext(ext), "obs mode already fixed");
-    let first = CHECKPOINT.get().is_none();
-    let fixed = CHECKPOINT.get_or_init(|| dir.clone());
-    assert!(fixed == &dir, "model already fixed to {} (wanted {})", fixed.display(), dir.display());
+    let obs_width = V2DefaultObs::default().get_obs_space(&SharedInfo::default());
+    assert_width_matches(&path, width, obs_width);
+    let first = ACTOR.get().is_none();
+    let fixed = ACTOR.get_or_init(|| path.clone());
+    assert!(
+        fixed == &path,
+        "model already fixed to {} (wanted {})",
+        fixed.display(),
+        path.display()
+    );
     if first {
+        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         eprintln!(
-            "indococo-rlbot: {per_team}v{per_team} -> {} (actor input {width}, extended obs {ext}, team obs {team}, prediction obs {pred}, obs_wheels {}, dash_macro {})",
-            dir.display(),
+            "indococo-rlbot: loaded {} ({} bytes, actor input {width}, \
+             {per_team}v{per_team}, extended obs {ext}, team obs {team}, prediction obs {pred}, \
+             obs_wheels {}, dash_macro {}, tick_skip {TICK_SKIP})",
+            path.display(),
+            format_bytes(size),
             obs::obs_wheels(),
             std::env::var("RLGYMPPO_DASH_MACRO").is_ok_and(|v| v == "1")
         );
@@ -288,7 +486,13 @@ impl BotAgent for Bot {
         }
         let n = per_team[0].max(per_team[1]).max(1);
         choose_model(n);
-        Self(Inner::new(team, controllable_info, match_config, field_info, packet_queue))
+        Self(Inner::new(
+            team,
+            controllable_info,
+            match_config,
+            field_info,
+            packet_queue,
+        ))
     }
 
     fn tick(&mut self, packet: &GamePacket, packet_queue: &mut PacketQueue) {
@@ -325,7 +529,9 @@ fn selftest(per_team: usize) {
     let mut hist = vec![0usize; n_actions];
     let (mut decisions, mut episodes, mut ms) = (0usize, 1usize, 0f64);
     for _ in 0..1200 {
-        assert!(o.iter().all(|r| r.len() == width && r.iter().all(|x| x.is_finite())));
+        assert!(o
+            .iter()
+            .all(|r| r.len() == width && r.iter().all(|x| x.is_finite())));
         let masks = lookup_m.get_action_masks(&state, &mut si);
         let t = std::time::Instant::now();
         let actions = policy.react_deterministic_indexed(&o, &masks, &idx, &device);
@@ -344,17 +550,21 @@ fn selftest(per_team: usize) {
         }
     }
     let distinct = hist.iter().filter(|&&c| c > 0).count();
-    let top = hist.iter().enumerate().max_by_key(|(_, c)| **c).map(|(a, c)| (a, *c)).unwrap();
+    let top = hist
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, c)| **c)
+        .map(|(a, c)| (a, *c))
+        .unwrap();
     println!(
         "selftest {per_team}v{per_team}: model {} width {width}, {decisions} decisions over {episodes} episodes, \
          {distinct}/{n_actions} distinct actions (top {} x{}), {:.2} ms/inference batch -> OK",
-        CHECKPOINT.get().unwrap().display(),
+        actor_path().display(),
         top.0,
         top.1,
         ms / 1200.0
     );
 }
-
 
 /// Width + wheel-obs parity vs the trainer's `obs::wheel_fraction` / `on_ground` column
 /// (same `V2DefaultObs` the PPO run used). Does not change obs width.
@@ -362,13 +572,23 @@ fn v2_selfcheck(width: usize) {
     use rlgymppo_utils::rlgym::rocketsim::CarState;
     use rlgymppo_utils::rlgym::Obs as _;
     assert_eq!(
-        [obs::wheel_fraction(0), obs::wheel_fraction(1), obs::wheel_fraction(2), obs::wheel_fraction(3), obs::wheel_fraction(4)],
+        [
+            obs::wheel_fraction(0),
+            obs::wheel_fraction(1),
+            obs::wheel_fraction(2),
+            obs::wheel_fraction(3),
+            obs::wheel_fraction(4)
+        ],
         [0.0, 0.25, 0.5, 1.0, 1.0]
     );
     if !obs::obs_wheels() {
         return;
     }
-    assert_eq!(width, obs::PRED_OBS_SIZE, "V2b is a 270-wide pred-obs net; got {width}");
+    assert_eq!(
+        width,
+        obs::PRED_OBS_SIZE,
+        "V2b is a 270-wide pred-obs net; got {width}"
+    );
     // Build one ego obs from a fixed car and check the on_ground column (index 1 in car_obs / flags after
     // invert? car_obs starts with ... look at obs.rs). We compare flags-derived value through the public helper.
     let mut grounded = CarState::default();
@@ -391,9 +611,14 @@ fn main() {
     // SAFETY: before any thread or the OnceLock flags in obs_wheels / dash_macro are read.
     if choice.dash_macro {
         unsafe { std::env::set_var("RLGYMPPO_DASH_MACRO", "1") };
+    } else {
+        // Default is on; an explicit off must reach the trainer helpers that read the env.
+        unsafe { std::env::set_var("RLGYMPPO_DASH_MACRO", "0") };
     }
     if choice.obs_wheels {
         unsafe { std::env::set_var("INDOCOCO_OBS_WHEELS", "1") };
+    } else {
+        unsafe { std::env::set_var("INDOCOCO_OBS_WHEELS", "0") };
     }
     let selftest_n = choice.selftest;
     assert!(CHOICE.set(choice).is_ok());
@@ -409,4 +634,142 @@ fn main() {
     let agent_id = agent_id.unwrap_or_else(|| "indonesian_coconut/indococo-ppo".into());
     let connection = RLBotConnection::new(&server_addr).expect("connect to RLBot");
     run_bot_agents::<Bot>(agent_id, false, false, connection).expect("run RLBot agent");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        assert_width_matches, format_bytes, is_bpk, list_actor_files, newest_actor, resolve_spec,
+    };
+    use std::fs;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::path::{Path, PathBuf};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn with_temp_weights<R>(f: impl FnOnce(&Path) -> R) -> R {
+        let dir = std::env::temp_dir().join(format!(
+            "indococo-rlbot-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let result = catch_unwind(AssertUnwindSafe(|| f(&dir)));
+        let _ = fs::remove_dir_all(&dir);
+        result.expect("temp-weights test panicked")
+    }
+
+    fn touch(path: &Path, offset_secs: u64) {
+        let ts = 1_700_000_000 + offset_secs;
+        let ok = std::process::Command::new("touch")
+            .args(["-d", &format!("@{ts}")])
+            .arg(path)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(ok, "touch {}", path.display());
+    }
+
+    #[test]
+    fn format_bytes_groups_thousands() {
+        assert_eq!(format_bytes(0), "0");
+        assert_eq!(format_bytes(31966568), "31,966,568");
+    }
+
+    #[test]
+    fn is_bpk_is_case_insensitive() {
+        assert!(is_bpk(Path::new("v2d_74841M.bpk")));
+        assert!(is_bpk(Path::new("V2D.BPK")));
+        assert!(!is_bpk(Path::new("actor.pt")));
+        assert!(!is_bpk(Path::new("actor")));
+    }
+
+    #[test]
+    fn newest_actor_prefers_bare_bpk_with_newer_mtime() {
+        with_temp_weights(|weights| {
+            fs::create_dir(weights.join("v2b")).unwrap();
+            let nested = weights.join("v2b").join("actor.bpk");
+            let bare = weights.join("v2d_74841M.bpk");
+            fs::write(&nested, b"nested").unwrap();
+            fs::write(&bare, b"bare").unwrap();
+            touch(&nested, 10);
+            touch(&bare, 20);
+            assert_eq!(newest_actor(weights).unwrap(), bare);
+            assert_eq!(list_actor_files(weights).len(), 2);
+        });
+    }
+
+    #[test]
+    fn newest_actor_uses_folder_layout_when_it_is_newer() {
+        with_temp_weights(|weights| {
+            fs::create_dir(weights.join("v2b")).unwrap();
+            let nested = weights.join("v2b").join("actor.bpk");
+            let bare = weights.join("older.bpk");
+            fs::write(&nested, b"nested").unwrap();
+            fs::write(&bare, b"bare").unwrap();
+            touch(&bare, 10);
+            touch(&nested, 20);
+            assert_eq!(newest_actor(weights).unwrap(), nested);
+        });
+    }
+
+    #[test]
+    fn newest_actor_errors_loudly_when_empty() {
+        with_temp_weights(|weights| {
+            let err = newest_actor(weights).unwrap_err();
+            assert!(err.contains("no .bpk"), "{err}");
+            assert!(err.contains("v2d_74841M.bpk"), "{err}");
+            let missing = weights.join("missing");
+            let err = newest_actor(&missing).unwrap_err();
+            assert!(err.contains("is missing"), "{err}");
+        });
+    }
+
+    #[test]
+    fn resolve_spec_accepts_name_dir_and_file() {
+        with_temp_weights(|weights| {
+            fs::create_dir(weights.join("v2b")).unwrap();
+            fs::write(weights.join("v2b").join("actor.bpk"), b"x").unwrap();
+            let bare = weights.join("v2d_74841M.bpk");
+            fs::write(&bare, b"y").unwrap();
+            assert_eq!(
+                resolve_spec("v2b", weights),
+                weights.join("v2b").join("actor.bpk")
+            );
+            assert_eq!(resolve_spec(bare.to_str().unwrap(), weights), bare);
+            let ckpt = weights.join("v2b");
+            assert_eq!(
+                resolve_spec(ckpt.to_str().unwrap(), weights),
+                ckpt.join("actor.bpk")
+            );
+        });
+    }
+
+    #[test]
+    fn width_mismatch_is_a_hard_error() {
+        let err = catch_unwind(|| {
+            assert_width_matches(Path::new("weights/wrong.bpk"), 106, 270);
+        })
+        .expect_err("must panic");
+        let msg = err
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| err.downcast_ref::<&str>().map(|s| (*s).to_string()))
+            .unwrap();
+        assert!(msg.contains("refused to load"), "{msg}");
+        assert!(msg.contains("not a silent fallback"), "{msg}");
+        assert!(msg.contains("106"), "{msg}");
+        assert!(msg.contains("270"), "{msg}");
+    }
+
+    #[test]
+    fn resolve_spec_does_not_need_the_file_to_exist_for_a_name() {
+        let weights = PathBuf::from("/tmp/weights-does-not-need-to-exist");
+        assert_eq!(
+            resolve_spec("V2B", &weights),
+            weights.join("v2b").join("actor.bpk")
+        );
+    }
 }

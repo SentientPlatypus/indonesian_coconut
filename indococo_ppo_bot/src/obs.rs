@@ -780,6 +780,7 @@ pub fn build_team(state: &GameState, i: usize, order: &[usize], perm: Option<&[u
 
 /// V2e: appends the 6 x 13 new columns of car `i`'s obs row (own, 2 allies, 3 opps; slot order as [`build_team`]).
 /// Missing side data (no V2e download) leaves suspension / normal at 0; the wheel bits and timers come from the state.
+#[cfg(feature = "train")]
 pub fn append_v2e(
     o: &mut Vec<f32>,
     state: &GameState,
@@ -810,6 +811,19 @@ pub fn append_v2e(
         };
         o.extend_from_slice(&cols);
     }
+}
+
+/// Pack / no-`train` build: V2e columns are trainer-only. `v2e_obs()` is false
+/// in the stub, so this is not on the live RLBot path.
+#[cfg(not(feature = "train"))]
+pub fn append_v2e(
+    o: &mut Vec<f32>,
+    _state: &GameState,
+    _i: usize,
+    _perm: Option<&[usize]>,
+    _v2e: Option<&crate::v2e::V2eStep>,
+) {
+    let _ = o;
 }
 
 /// V2e train-time robustness on the new columns of one row: with probability `drop_p` every new column becomes

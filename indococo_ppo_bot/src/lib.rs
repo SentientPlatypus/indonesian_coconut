@@ -36,8 +36,17 @@ pub mod setters;
 pub mod speed;
 pub mod state;
 pub mod team;
+// V2e and sim_parity need the trainer `rlgymppo` crate and RocketGPU FFI.
+// The RLBot pack builds with stock RocketSim (`v2/build_rlbot.sh`), so they
+// stay trainer-only. The stub keeps `crate::v2e::*` compiling in the pack
+// with every toggle off (obs stays 270).
+#[cfg(feature = "train")]
+pub mod v2e;
+#[cfg(not(feature = "train"))]
+#[path = "v2e_rlbot_stub.rs"]
 pub mod v2e;
 pub mod team_setters;
+#[cfg(feature = "train")]
 pub mod sim_parity;
 #[cfg(all(test, feature = "train"))]
 mod chain_feasibility;

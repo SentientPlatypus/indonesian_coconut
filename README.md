@@ -43,8 +43,8 @@ ST25's side-view height profile vs Galactus and Ripple v1.1, with time spent in 
 | Path | What it is |
 |---|---|
 | [`indococo_ppo_bot/`](indococo_ppo_bot/README.md) | The Rust bot: rewards (one module each, with parity tests against Python), obs/actions, the trainer (`train`, `import`, `export`, `record`) and the RLBot client. **Start here.** |
-| `rlbot_indococo_ppo/` | RLBot v5 package: `bot.toml`, Linux and Windows binaries, `weights/v2b/actor.bpk` (V2b). |
-| [`checkpoints_to_test/`](checkpoints_to_test/README.md) | Candidate policies as `<name>.bpk` (`adb_832M.bpk`, `430M.bpk`) with results. To test one, copy it to `rlbot_indococo_ppo/weights/<name>/actor.bpk` (the pack default is `weights/v2b`) and restart the bot. |
+| `rlbot_indococo_ppo/` | RLBot v5 package: `bot.toml`, Linux and Windows binaries, `weights/` (paste a `.bpk` here; bundled default is `weights/v2b/actor.bpk`). |
+| [`checkpoints_to_test/`](checkpoints_to_test/README.md) | Candidate policies as `<name>.bpk` (`adb_832M.bpk`, `430M.bpk`) with results. To test one, copy the `.bpk` into `rlbot_indococo_ppo/weights/` and restart the bot (no flags; the newest file in that folder is the one that runs). |
 | [`docs/experiments/`](docs/experiments/REPORT.md) | Research report of every training experiment (R0–R3), with figures, data extracts and `make_figures.py`. |
 | [`SPS.md`](SPS.md), [`tools/bench_sps/`](tools/bench_sps/README.md) | One-command trainer speed bench (steps/s) for any Linux/WSL2 machine: builds `indococo-train`, runs the TM14 team config in self-play, appends a row to `results.csv` so machines compare. |
 | `collision_meshes/` | RocketSim soccar meshes. The trainer loads them from the repo root; the RLBot binary embeds them. |
