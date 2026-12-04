@@ -5604,3 +5604,47 @@ Built on `indococo-ppo-V2` on top of bc6e57e (V2e staged). Not launched yet in t
 - Setters: chain_dash ground 0.05 / mixed 0.03 / mid_chain 0.02 / air 0.02, two_v_one 0.05; low_air_turn 0.12 -> 0.06,
   angled_slow_start 0.09 -> 0.06, defend_carry 0.06 -> 0.04, recovery 0.04 -> 0.03; sum 1.0.
 - Roles: playmaking_bump 10 -> 660 (clearing credit, 55% of goal), `team.v2e_two_v_one_mult = 2.0`. Team spirit 1.0 -> 1.0.
+
+## V2e + air dribble, resumed at 75,863.3M (2026-12-04)
+
+Still the V2e run (`exp_V2e`, same obs width 348, same policy shape), resumed in place; no separate V2f.
+Why: Emmett Johnson's 4:30 PM ET recommendation (restore aerial_defense and pre-goal replay to V2c levels, add an
+air-dribble roof setter and a gated, goalward air-dribble carry term, keep `air_dribble_bump` off); Gene t482u ("yeah
+lets do that"), t483u (air dribbling is our bread and butter: keep V2c-level capability, not Titan/Pulsar style; do not
+over-tighten the cap or gate, keep the anti-farm gates) and t484u ("stop e, add that air dribble stuff, and resume e").
+
+**Goal.** Get back to V2c's air-dribble rate. Aerial chain = the same car re-touching within 1 s, car z > 60, ball
+> 300 uu (Chiefs' replay metric): V2c 1.12 per car-min (1v1 vs Galactus 2.09), V2d 0.68 (1v1 0.71). Chains are ~9-10
+touches over ~2 s, ~55% end in a shot. **Target ~1.1 aerial chains per car-min.**
+
+**Cutover.** A watcher waited for the V2e trainer to exit after saving its chunk checkpoint, then stopped only launcher
+3176573 (exact PID). Stopped at ckpt `1796422160` = 75,863,300,000 steps (no steps lost). The mid-eval h2h for that
+chunk (vs TM13) was cut off and is skipped. Relaunched 22:09:24 UTC (5:09 PM ET) in tmux `v2e2` with the same launcher
+(`experiments/v2e_launch.sh`, same START_CK/V2B/OPP2_NAME) plus `TRAIN_TMPL=train_v2e_ad.toml REWARD_TMPL=v2e_ad.toml
+B_RUN/BE_RUN=v2e2_bin/indococo-train` (CUDA build, md5 3f0c43d2..., also used for evals because the CPU build fails as
+it did for V2e). KL anchor and spirit origin are unchanged (V2d 75,542.6M).
+
+**Setters** (`train_v2e_ad.toml` vs `train_v2e.toml`, sum 1.0): aerial_defense 0.03 -> 0.05 and pre-goal replay
+0.08 -> 0.10 (V2c values; +0.04 taken from low_air_turn 0.06 -> 0.02); new `air_dribble_roof` 0.04 (taken from
+angled_slow_start 0.06 -> 0.02). Everything else is unchanged. `air_dribble_roof`: ball on or just above the roof
+(z 132-175, -25..45 uu along the nose), car grounded (half) or rising (30-250 uu, vz 100-500, flip kept),
+300-1100 uu/s within 25 deg of the nose, boost 40-100, x +-2600 / y +-3200, any yaw; the other team's car grounded and
+goal-side 1500-3500 uu away.
+
+**Reward** (`v2e_ad.toml`, individual, weight 1.0; off/not built in `v2.toml`/`v2e.toml`): `air_dribble_carry`
+pays 1.5 x clamp(goalward ball speed / 800, 0, 1) per same-car aerial re-touch with the ball above 300 uu (first aerial
+touch 0); breaks on landing, ball <= 300, contested or other-car touch; cap 15 per car per possession (a 10-touch V2c
+chain = 13.5 fits; reset on an opponent touch or a goal); 0 within 250 uu of a side/back wall or the ceiling.
+`air_dribble_bump` stays 0.
+
+**Tests.** 6 unit tests in `air_dribble_carry.rs`, setter test `air_dribble_roof_ball_on_roof_grounded_or_rising`,
+template test `v2e_ad_templates`; full lib suite 219 passed / 0 failed (default features). CPU h2h smoke with the new
+binary + `v2e_ad.toml` (2v2, 4 games) rc 0.
+
+**First metrics** (75,864-75,892M, ~10 min after relaunch): 59.9k steps/s, EV 0.85-0.88, no NaN/FATAL/panic;
+`RewardShare/air_dribble_carry` 0.07% (nonzero on 0.4% of car-steps), `Setters/air_dribble_roof share` 2.5-4.9%.
+Reward magnitude shares unchanged (goal 50%, playmaking_bump 17%, vel_ball_to_goal 15%, possession 6%).
+
+**Risks / skipped.** Touch events are one per contact start per 8-tick step (fast re-touches within a step undercount).
+The term may be too small to move behaviour (0.07%); judge by the aerial-chain rate on the next replay eval before
+raising it. Root disk on EC2 is at the 20 GB guard. Torch-feature bin tests not run.

@@ -1,0 +1,193 @@
+# V2e + air dribble reward = v2e.toml + weights.air_dribble_carry 1.0 (individual) with [air_dribble_carry] at the end.
+# V2e (STAGED, not launched) = v2d.toml + the [chain_dash] v2e_* keys below (tick-by-tick floor-only links, supersonic
+# headroom, pay scale, reward-share regulator). The V2e obs columns are an env toggle (INDOCOCO_V2E_OBS), not a reward key.
+# V2d reward (Gene t456u/t457u, 2026-12-03; DESIGN.md "V2d proposal", EXPERIMENTS.md "V2d"): V2c plus
+#  - chain_dash: link bonus x(1 + 1.0 per link) cap 4, reward link window 0.6 s, min_gain 100, monotone_tol 50, x1.5 below 15 boost
+#  - boost_waste 6: boost burned on the ground under 1800 uu/s away from the ball (individual)
+#  - demo victim_punishment 0.5 -> 0.75; playmaking_demo 60 / playmaking_bump 10 (TM10 support-car terms, individual)
+# Everything else is V2c as launched.
+# (V2c header follows) V2c reward (Gene t446u/t449u, 2026-12-02; EXPERIMENTS.md "V2c"). Standalone (no extends: term_ramp / kickoff_scale
+# tables would merge back V2's faded terms). Breaks V2's short-set lock on purpose (Gene's decision 1).
+# vs v2b.toml (as V2b ended, every V2 shaping term faded to 0 at +1B):
+#  - team roles back, none fading: touch_mode eta, double_commit 2 per step (second committer by commit order, a real
+#    save attempt exempt), teammate_spacing 1, support_role 0.3, speed_to_ball 0.5 for the first man only,
+#    last_man_goalside 0.3
+#  - demos Titan-style (decision 2): flat demo 120 to the attacker, -60 to the victim, individual. Bumps keep their
+#    V2 size (base 0.35 x 50 ~ 0.15 x 120; aerial / ground extras scaled by 50/120), impact-scaled, negative on a
+#    teammate; demoing a teammate costs 120; a last-man demo in our own half pays 0.3x
+#  - chain_dash 40: single-wavedash speed gain (dodge->land <= 0.25 s) with a small chain bonus (x1.25 per link, cap 1.5)
+#  - face_ball, boost_keep, concede_role, kickoff_outcome stay off (0, as V2b ended); team spirit 1.0 (V2b's end value;
+#    V2's 0.3 -> 1.0 ramp would restart from spirit_origin)
+# spirit_origin is filled by experiments/v2_launch.sh.
+
+[weights]
+goal = 1200.0
+vel_ball_to_goal = 6.0
+touch = 7.0
+possession = 68.0
+speed_to_ball = 0.5
+last_man_goalside = 0.3
+demo = 120.0
+chain_dash = 40.0
+boost_waste = 6.0
+playmaking_demo = 60.0
+# V2e roles (INDOCOCO_V2E_CHAIN=1): `playmaking_bump` becomes the clearing credit: any car that bumps / demos an
+# opponent pays when the opponent's velocity changed (v2e_clear_min_dv 300), 55% of goal (1200). Victim never paid.
+playmaking_bump = 660.0
+# V2e + air dribble: gated re-touch carry pay, individual (listed in team.individual). Weight 1 = the raw pay below.
+air_dribble_carry = 1.0
+double_commit = 2.0
+teammate_spacing = 1.0
+support_role = 0.3
+
+[zero_sum]
+speed_to_ball = 0.0
+vel_ball_to_goal = 1.0
+touch = 1.0
+
+[demo]
+attacker_reward = 1.0
+victim_punishment = 0.75
+bump_acceleration_reward = 0.15
+aerial_attack_extra = 0.8
+aerial_attack_min_boost = 20.0
+aerial_hard_target = 900.0
+aerial_hard_power = 2.0
+aerial_ball_min_z = 300.0
+aerial_ball_max_dist = 1800.0
+aerial_away_weight = 0.5
+aerial_carry_min_dist = 300.0
+aerial_front_margin = 80.0
+aerial_require_boost = true
+aerial_nose_goal_min = 0.4
+aerial_nose_hit_min = 0.1
+ground_attack_extra = 0.6
+ground_ball_max_dist = 2200.0
+ground_carry_min_dist = 180.0
+wheel_scale = 0.0
+victim_gate = true
+last_man_own_half_scale = 0.3
+teammate_demo_negative = true
+
+[chain_dash]
+max_dodge_to_land_s = 0.25
+chain_window_s = 0.6
+chain_bonus = 1.0
+chain_cap = 4.0
+min_gain = 100.0
+monotone_tol = 50.0
+low_boost_below = 15.0
+low_boost_mult = 1.5
+# V2e (INDOCOCO_V2E_CHAIN=1 only; ignored otherwise): pay x v2e_pay_scale x clamp((v2e_supersonic - landing speed) /
+# v2e_supersonic, 0, 1) x regulator multiplier. Regulator targets v2e_reg_target of the step's summed |weighted| reward
+# and cuts x0.9 per step while its EMA is above v2e_reg_hard.
+v2e_pay_scale = 1.0
+# No-dodge cost (raw, x chain_dash weight 40): 0.01 gave ~4.1% chain share in the smoke -> regulator floor 0.05; 0.001 ~= 0.4%.
+v2e_no_dodge_cost = 0.001
+v2e_supersonic = 2200.0
+v2e_reg_target = 0.015
+v2e_reg_hard = 0.03
+
+[boost_waste]
+max_speed = 1800.0
+ball_exempt = 900.0
+
+[playmaking]
+max_ball_dist = 4000.0
+eta_margin_s = 0.4
+cap = 2
+support_scale_2v2 = 1.0
+second_scale_3v3 = 1.0
+last_scale_3v3 = 0.0
+shade_width = 1200.0
+hard_target = 900.0
+hard_power = 1.5
+min_bump_dv = 400.0
+victim_gate = true
+
+[team]
+# V2e (INDOCOCO_V2E_CHAIN=1): double_commit penalty x2 while the penalised team attacks into exactly one living opponent.
+v2e_two_v_one_mult = 2.0
+spirit_origin = 0.0
+spirit = [[0.0, 1.0]]
+individual = ["speed_to_ball", "last_man_goalside", "chain_dash", "boost_waste", "air_dribble_carry", "playmaking_demo", "playmaking_bump", "demo", "double_commit", "teammate_spacing", "support_role"]
+closest_gate = []
+last_back_gate = []
+no_double_commit_gate = []
+spirit_full = ["goal", "possession"]
+no_second_commit_gate = ["touch", "possession"]
+double_commit_second_only = true
+role_first_gate = ["speed_to_ball"]
+role_not_first_gate = []
+kickoff_exempt = []
+kickoff_grace_s = 1.0
+role_metrics = ["speed_to_ball", "last_man_goalside", "double_commit", "teammate_spacing", "support_role"]
+kickoff_pad_radius = 1500.0
+kickoff_pad_grace_s = 3.0
+kickoff_one_corner = true
+kickoff_scale_grace_s = 3.0
+kickoff_charge_3v3 = ["double_commit"]
+
+[team.double_tap]
+assist_share = 0.5
+backboard_helper = 0.05
+
+[team.double_commit_term]
+radius = 1000.0
+min_approach = 200.0
+save_exempt = true
+
+[team.spacing]
+near = 600.0
+clear = 1800.0
+exempt_closest = true
+last_min = 1500.0
+last_max = 4500.0
+support_min = 2000.0
+support_max = 3500.0
+ramp = [[0.0, 1.0]]
+spacing_ramp = [[0.0, 1.0]]
+double_commit_ramp = [[0.0, 1.0]]
+role_ramp = [[0.0, 1.0]]
+last_ramp = [[0.0, 1.0]]
+support_ramp = [[0.0, 1.0]]
+last_max_attack_third = 3500.0
+support_band_2 = [1800.0, 4000.0]
+support_band_3 = [1500.0, 3500.0]
+support_falloff = 700.0
+far_start = 4500.0
+far_span = 1500.0
+kickoff_positioning = true
+
+[team.commit_order]
+hold = 8
+
+[team.roles]
+margin = 300.0
+hold = 8
+obs_tiebreak = true
+touch_mode = "eta"
+
+[team.pass]
+receiver_min_sep = 1200.0
+
+[team.cover]
+min_dist = 800.0
+max_dist = 4500.0
+net_gap = 600.0
+falloff = 600.0
+width = 700.0
+width_slope = 0.3
+covered_q = 0.3
+miss_penalty = 0.5
+at_kickoff = true
+
+# V2e + air dribble (Gene t482u / t483u / t484u; Emmett 4:30 PM 2026-12-04). Re-touch by the same airborne car, ball > 300 uu,
+# scaled by goalward ball speed / 800 clamped to [0, 1]; 1.5 per full-scale re-touch; cap 15 per car per possession (a
+# 10-touch V2c-length chain = 9 re-touches x 1.5 = 13.5 fits); wall margin 250 uu. air_dribble_bump stays off.
+[air_dribble_carry]
+min_ball_z = 300.0
+pay_per_retouch = 1.5
+goal_speed_ref = 800.0
+possession_cap = 15.0
+wall_margin = 250.0

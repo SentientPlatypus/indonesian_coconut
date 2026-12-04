@@ -148,6 +148,21 @@ living opponent in its half. Team spirit stays 1.0.
 RLBot pack: the pack obs appends the V2e columns from the shadow sim (`vendor/rocketsim` `Arena::v2e_wheel_sample`,
 side channel `rlgymppo-rlbot/src/v2e_rlbot.rs`); auto-loaded weights of width 348 turn on the V2e obs and the link
 trigger; trigger fires and wheel contacts are logged to `v2e_link_trigger.log` (`INDOCOCO_V2E_LINK_LOG`).
+**V2e + air dribble (resumed in place, 2026-12-04; EXPERIMENTS.md "V2e + air dribble").** Same run dir
+(`exp_V2e`), obs width 348 and policy shape; the launcher is unchanged and is pointed at new templates with
+`TRAIN_TMPL=train_v2e_ad.toml REWARD_TMPL=v2e_ad.toml` and a new binary (`B_RUN`/`BE_RUN`). Data path addition:
+touch events (`KWI47_NOEVENTS` touch ticks) + car/ball state -> `src/rewards/air_dribble_carry.rs` `AirDribbleCarry`
+(individual term, logged as RewardShare/RewardAbs `air_dribble_carry`): pays `pay_per_retouch` 1.5 x
+clamp(goalward ball speed / `goal_speed_ref` 800, 0, 1) when the same airborne car re-touches the ball above
+`min_ball_z` 300 uu (the first aerial touch pays 0); a sequence breaks on landing, ball <= 300, a contested or other-car
+touch; capped at `possession_cap` 15 per car per possession (reset by an opponent touch or a goal); 0 within
+`wall_margin` 250 uu of a side/back wall or the ceiling (anti wall-tap farming). Weight 0 (off, not built) in `v2.toml`
+/ `v2e.toml`, 1.0 in `v2e_ad.toml`; `air_dribble_bump` stays 0. New setter `air_dribble_roof`
+(`team_setters::AirDribbleRoof`, 0.04): ball on or just above the dribbler's roof (z 132-175, offset -25..45 uu along
+the nose), car grounded (half) or rising (30-250 uu, vz 100-500, jump used, flip kept), 300-1100 uu/s within 25 deg of
+the nose, boost 40-100, anywhere x +-2600 / y +-3200, any yaw; the other team's car grounded and goal-side 1500-3500 uu
+away. `train_v2e_ad.toml` vs `train_v2e.toml`: aerial_defense 0.03 -> 0.05, pre-goal replay 0.08 -> 0.10,
+low_air_turn 0.06 -> 0.02, angled_slow_start 0.06 -> 0.02, air_dribble_roof 0 -> 0.04 (sum 1.0).
 
 V2 is one policy for 1v1 / 2v2 / 3v3 (obs270 = team-ext + prediction obs, the 90-action table, tick skip 8,
 the same 2048-2048-1024-1024 MLP and plain critic as TM13), trained on the RocketGPU simulator. EXPERIMENTS.md "V2" has

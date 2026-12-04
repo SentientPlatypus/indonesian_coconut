@@ -343,6 +343,95 @@ impl<SI: SharedInfoRng> StateSetter<SI> for Breakaway {
     }
 }
 
+/// V2e + air dribble `air_dribble_roof` (Gene t482u / t484u, Emmett 4:30 PM): the dribbler (car 0 or 1, random team) with
+/// the ball resting on its roof or just above it (`roof` = ball centre above the car centre along the car's up), heading
+/// anywhere (full circle) across the middle of the field. Half the starts the car is grounded (`grounded_frac`), half it is
+/// rising (30-250 uu up, vertical speed +100..+500, jump used, flip kept). Car and ball share a horizontal speed 300-1100
+/// along the nose (+-25 deg), so the setup is a carry, not a pop. Dribbler boost 40-100. The other car (index 1 or 0) is on
+/// the ground 1500-3500 uu away, mostly goal-side of the ball toward its own goal (a defender to beat). Cars 2.. go to
+/// support spots (`SetterKind::two_car_only`).
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct AirDribbleRoof {
+    pub roof: [f32; 2],
+    pub speed: [f32; 2],
+    pub boost: [f32; 2],
+    pub grounded_frac: f32,
+    pub rise_height: [f32; 2],
+    pub rise_vz: [f32; 2],
+    pub defender_dist: [f32; 2],
+}
+
+impl Default for AirDribbleRoof {
+    fn default() -> Self {
+        Self {
+            roof: [132.0, 175.0],
+            speed: [300.0, 1100.0],
+            boost: [40.0, 100.0],
+            grounded_frac: 0.5,
+            rise_height: [30.0, 250.0],
+            rise_vz: [100.0, 500.0],
+            defender_dist: [1500.0, 3500.0],
+        }
+    }
+}
+
+impl<SI: SharedInfoRng> StateSetter<SI> for AirDribbleRoof {
+    fn apply(&mut self, arena: &mut Arena, shared_info: &mut SI) {
+        arena.reset_to_random_kickoff(None);
+        let n = arena.num_cars();
+        let rng = shared_info.rng();
+        let dribbler = rng.random_range(0..n.min(2));
+        let pos_xy = Vec3A::new(rng.random_range(-2600.0..2600.0), rng.random_range(-3200.0..3200.0), 0.0);
+        let grounded_start = rng.random_range(0.0f32..1.0) < self.grounded_frac;
+        let z = if grounded_start { CAR_REST_HEIGHT } else { range(rng, self.rise_height).max(CAR_REST_HEIGHT) };
+        let pos = Vec3A::new(pos_xy.x, pos_xy.y, z);
+        let yaw = rng.random_range(-std::f32::consts::PI..std::f32::consts::PI);
+        let fwd = yaw_dir(yaw);
+        let vdir = yaw_dir(yaw + rng.random_range(-25.0f32..25.0).to_radians());
+        let speed = range(rng, self.speed);
+        let vz = if grounded_start { 0.0 } else { range(rng, self.rise_vz) };
+        let vel = vdir * speed + Vec3A::Z * vz;
+        let roof = range(rng, self.roof);
+        let ahead = rng.random_range(-25.0f32..45.0);
+        let ball = pos + Vec3A::Z * roof + fwd * ahead;
+        arena.set_ball_state(ball_at(ball, vel));
+
+        let mut car = CarState::DEFAULT;
+        car.phys.pos = pos;
+        car.phys.vel = vel;
+        car.phys.rot_mat = Mat3A::from_rotation_z(yaw);
+        car.boost = range(rng, self.boost);
+        if !grounded_start {
+            car.has_jumped = true;
+            car.has_flipped = false;
+            car.has_double_jumped = false;
+            car.air_time_since_jump = rng.random_range(0.1f32..0.5);
+            car.set_contact_flags(false, [false; 4]);
+        }
+        arena.set_car_state(dribbler, car.core());
+
+        if n < 2 {
+            return;
+        }
+        let other = 1 - dribbler;
+        let s = attack_sign(other); // the other car's attacking direction; its own goal is at -s * BACK_WALL_Y
+        let own_goal = Vec3A::new(0.0, -s * BACK_WALL_Y, 0.0);
+        let to_own_goal = Vec3A::new(own_goal.x - ball.x, own_goal.y - ball.y, 0.0).normalize_or_zero();
+        let d = range(rng, self.defender_dist);
+        let placed = vec![pos];
+        let dpos = free_spot(rng, &placed, ball, 1200.0, |u| {
+            let jitter = (u() - 0.5) * 1.2; // +-34 deg around the line to its own goal (mostly goal-side)
+            let (sn, cs) = jitter.sin_cos();
+            let dir = Vec3A::new(to_own_goal.x * cs - to_own_goal.y * sn, to_own_goal.x * sn + to_own_goal.y * cs, 0.0);
+            ball + dir * d
+        });
+        let mut def = grounded(Vec3A::new(dpos.x, dpos.y, CAR_REST_HEIGHT), ball - dpos, rng.random_range(0.0f32..100.0));
+        def.phys.vel = (ball - dpos).with_z(0.0).normalize_or_zero() * rng.random_range(0.0f32..800.0);
+        arena.set_car_state(other, def.core());
+    }
+}
+
 /// TM8 goalie practice (Necto GoaliePracticeState style): a shot already
 /// travelling at a random team's net from 2000-4500 uu out; that team's last
 /// car in or near its goal mouth, the others upfield recovering; the
@@ -1497,6 +1586,92 @@ mod v2d_setter_tests {
         let w = |l: &str| list.iter().filter(|s| s.kind.label() == l).map(|s| s.weight).sum::<f32>();
         assert!((w("two_v_one") - 0.05).abs() < 1e-6);
         assert!((w("chain_dash") - 0.12).abs() < 1e-6, "air 0.02 + ground 0.05 + mixed 0.03 + mid_chain 0.02");
+    }
+
+    /// V2e + air dribble setter: ball on / just above the dribbler's roof, dribbler grounded or rising and moving with
+    /// the ball, boost 40-100; the other car on the ground away from the ball.
+    #[test]
+    fn air_dribble_roof_ball_on_roof_grounded_or_rising() {
+        let mut si = Si(SmallRng::seed_from_u64(41));
+        for per_team in 1..=3 {
+            let mut a = arena(per_team);
+            let (mut grounded_n, mut rising_n) = (0, 0);
+            for _ in 0..400 {
+                AirDribbleRoof::default().apply(&mut a, &mut si);
+                let ball = a.get_ball_state();
+                let mut found = 0;
+                for i in 0..2 {
+                    let c = a.get_car_state(i);
+                    let up = c.phys.rot_mat.z_axis;
+                    let rel = ball.phys.pos - c.phys.pos;
+                    let along_up = rel.dot(up);
+                    let lateral = (rel - up * along_up).length();
+                    if (131.0..=176.0).contains(&along_up) && lateral <= 60.0 {
+                        found += 1;
+                        assert!((39.9..=100.1).contains(&c.boost), "dribbler boost {}", c.boost);
+                        assert!((up.z - 1.0).abs() < 1e-4, "upright");
+                        let dv = (ball.phys.vel - c.phys.vel).length();
+                        assert!(dv < 1.0, "ball moves with the car: {dv}");
+                        if c.phys.pos.z < 17.5 {
+                            grounded_n += 1;
+                            assert!((c.phys.pos.z - 17.0).abs() < 0.1);
+                        } else {
+                            rising_n += 1;
+                            assert!(c.phys.vel.z >= 99.0, "rising vz {}", c.phys.vel.z);
+                            assert!(c.has_jumped && !c.has_flipped);
+                        }
+                    }
+                }
+                assert_eq!(found, 1, "exactly one dribbler under the ball");
+                let d01 = a.get_car_state(0).phys.pos.distance(a.get_car_state(1).phys.pos);
+                assert!(d01 >= 300.0, "cars overlap {d01}");
+            }
+            let share = grounded_n as f32 / (grounded_n + rising_n) as f32;
+            assert!((share - 0.5).abs() < 0.1, "grounded share {share}");
+        }
+    }
+
+    /// V2e + air dribble templates: train_v2e_ad.toml setter mix sums to 1.0 with aerial_defense 0.05, pre-goal replay
+    /// 0.10, air_dribble_roof 0.04, low_air_turn 0.02, angled_slow_start 0.02; everything else as train_v2e.toml.
+    /// v2e_ad.toml adds air_dribble_carry 1.0, individual, with the gate / pay / cap params.
+    #[test]
+    fn v2e_ad_templates() {
+        let fill = |t: &str| {
+            let mut text = t.to_string();
+            for (k, v) in [("@RUN@", "/tmp/x"), ("@ITERATIONS@", "1"), ("@WARM@", "0"), ("@HOLD@", "0"), ("@KEEP@", "3")] {
+                text = text.replace(k, v);
+            }
+            text
+        };
+        let parse = |t: &str| -> Vec<crate::setters::WeightedSetter> {
+            let v: toml::Value = toml::from_str(&fill(t)).expect("train toml");
+            v["state_setters"].clone().try_into().expect("state_setters")
+        };
+        let new = parse(include_str!("../experiments/train_v2e_ad.toml"));
+        let old = parse(include_str!("../experiments/train_v2e.toml"));
+        let total: f32 = new.iter().map(|s| s.weight).sum();
+        assert!((total - 1.0).abs() < 1e-5, "{total}");
+        let w = |l: &[crate::setters::WeightedSetter], k: &str| l.iter().filter(|s| s.kind.label() == k).map(|s| s.weight).sum::<f32>();
+        assert!((w(&new, "aerial_defense") - 0.05).abs() < 1e-6);
+        assert!((w(&new, "air_dribble_roof") - 0.04).abs() < 1e-6);
+        assert!((w(&new, "low_air_turn") - 0.02).abs() < 1e-6);
+        assert!((w(&new, "angled_slow_start") - 0.02).abs() < 1e-6);
+        let pregoal = |l: &[crate::setters::WeightedSetter]| {
+            l.iter().filter(|s| matches!(&s.kind, crate::setters::SetterKind::Replay(r) if !r.paths.is_empty())).map(|s| s.weight).sum::<f32>()
+        };
+        assert!((pregoal(&new) - 0.10).abs() < 1e-6 && (pregoal(&old) - 0.08).abs() < 1e-6);
+        for k in ["kickoff", "low_boost_live", "chain_dash", "two_v_one", "demo_threat", "team_play", "recovery"] {
+            assert!((w(&new, k) - w(&old, k)).abs() < 1e-6, "{k} changed");
+        }
+        let r: crate::rewards::RewardConfig =
+            toml::from_str(include_str!("../experiments/v2e_ad.toml")).expect("v2e_ad.toml");
+        assert_eq!(r.weights.air_dribble_carry, 1.0);
+        assert!(r.team.individual.iter().any(|k| k == "air_dribble_carry"));
+        let p = &r.air_dribble_carry;
+        assert_eq!((p.min_ball_z, p.pay_per_retouch, p.goal_speed_ref, p.possession_cap, p.wall_margin), (300.0, 1.5, 800.0, 15.0, 250.0));
+        assert_eq!(r.weights.air_dribble_bump, 0.0);
+        let o: crate::rewards::RewardConfig = toml::from_str(include_str!("../experiments/v2e.toml")).expect("v2e.toml");
+        assert_eq!(o.weights.air_dribble_carry, 0.0, "V2e itself unchanged");
     }
 }
 

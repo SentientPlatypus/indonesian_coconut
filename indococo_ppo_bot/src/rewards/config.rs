@@ -17,6 +17,7 @@ use super::ang_vel::AngVel;
 use super::ball_travel::BallTravel;
 use super::boost_change::BoostChange;
 use super::boost_keep::BoostKeep;
+use super::air_dribble_carry::{AirDribbleCarry, AirDribbleCarryParams};
 use super::boost_waste::{BoostWaste, BoostWasteParams};
 use super::clear_path_finish::ClearPathFinish;
 use super::tm8::{CoverParams, KickoffSamePad, KickoffTaker, OpenNetGate, OpenNetParams, PhaseScale, ShadowCover, TermRamp};
@@ -176,6 +177,8 @@ pub struct RewardWeights {
     pub chain_dash: f64,
     /// V2d: boost burned on the ground below `[boost_waste] max_speed` away from the ball (individual penalty).
     pub boost_waste: f64,
+    /// V2e + air dribble: gated re-touch carry pay (`[air_dribble_carry]`; individual). Built only when non-zero.
+    pub air_dribble_carry: f64,
 }
 
 /// `[team]`: TM1 team-mode settings. All empty / unused by default, so
@@ -424,6 +427,8 @@ pub struct RewardConfig {
     pub chain_dash: ChainDashParams,
     /// V2d `boost_waste` parameters.
     pub boost_waste: BoostWasteParams,
+    /// V2e + air dribble `air_dribble_carry` parameters.
+    pub air_dribble_carry: AirDribbleCarryParams,
     /// TM8 open-net gate on air-dribble shaping (`[open_net]`; empty = off).
     pub open_net: OpenNetParams,
     /// TM10 `playmaking_demo` / `playmaking_bump` parameters.
@@ -658,7 +663,7 @@ impl RewardConfig {
             ),
             ("ang_vel", w.ang_vel, Box::new(AngVel::default())),
         ];
-        let experiment: [(&'static str, f64, Box<dyn StepReward>); 29] = [
+        let experiment: [(&'static str, f64, Box<dyn StepReward>); 30] = [
             (
                 "flip_reset_gated",
                 w.flip_reset_gated,
@@ -729,6 +734,11 @@ impl RewardConfig {
                 Box::new(ChainDash::new(self.chain_dash.clone()))
             }),
             ("boost_waste", w.boost_waste, Box::new(BoostWaste::new(self.boost_waste.clone()))),
+            (
+                "air_dribble_carry",
+                w.air_dribble_carry,
+                Box::new(AirDribbleCarry::new(self.air_dribble_carry.clone())),
+            ),
             ("teammate_spacing", w.teammate_spacing, Box::new(TeammateSpacing::new(spacing.clone()).with_roles(tracker()))),
             ("last_man_goalside", w.last_man_goalside, Box::new(LastManGoalside::new(last_p.clone()).with_roles(tracker()))),
             ("support_band", w.support_band, Box::new(SupportBand::new(roles.clone()))),
@@ -753,7 +763,7 @@ impl RewardConfig {
             assert!(tm.individual.iter().any(|k| k == "concede_role"), "concede_role must be individual (post-mix)");
             assert!(!self.zero_sum.contains_key("concede_role"), "concede_role is a penalty, not zero-sum");
         }
-        for (name, weight) in [("defend_carry", w.defend_carry), ("carry_break", w.carry_break), ("kickoff_outcome", w.kickoff_outcome), ("chain_dash", w.chain_dash), ("boost_waste", w.boost_waste)] {
+        for (name, weight) in [("defend_carry", w.defend_carry), ("carry_break", w.carry_break), ("kickoff_outcome", w.kickoff_outcome), ("chain_dash", w.chain_dash), ("boost_waste", w.boost_waste), ("air_dribble_carry", w.air_dribble_carry)] {
             if weight != 0.0 {
                 assert!(tm.individual.iter().any(|k| k == name), "{name} must be in team.individual");
                 assert!(!self.zero_sum.contains_key(name), "{name} must not be in any zero-sum list");

@@ -204,6 +204,9 @@ pub enum SetterKind {
     LowBoostLive(crate::team_setters::LowBoostLive),
     /// V2e: a 2v1 attack: two attackers vs one defender near the opponents' goal (`team_setters::TwoVOne`).
     TwoVOne(crate::team_setters::TwoVOne),
+    /// V2e + air dribble: one car with the ball resting on / just above its roof, grounded or rising
+    /// (`team_setters::AirDribbleRoof`).
+    AirDribbleRoof(crate::team_setters::AirDribbleRoof),
 }
 
 impl SetterKind {
@@ -238,6 +241,7 @@ impl SetterKind {
             Self::LowAirTurn(_) => "low_air_turn",
             Self::LowBoostLive(_) => "low_boost_live",
             Self::TwoVOne(_) => "two_v_one",
+            Self::AirDribbleRoof(_) => "air_dribble_roof",
         }
     }
 
@@ -257,7 +261,8 @@ impl SetterKind {
             | Self::DemoChase(_)
             | Self::LowAirTurn(_)
             | Self::LowBoostLive(_)
-            | Self::TwoVOne(_) => true,
+            | Self::TwoVOne(_)
+            | Self::AirDribbleRoof(_) => true,
             _ => false,
         }
     }
@@ -526,6 +531,7 @@ impl SetterKind {
             Self::LowAirTurn(ref s) => Box::new(s.clone()),
             Self::LowBoostLive(ref s) => Box::new(s.clone()),
             Self::TwoVOne(ref s) => Box::new(s.clone()),
+            Self::AirDribbleRoof(ref s) => Box::new(s.clone()),
         }
     }
 }
