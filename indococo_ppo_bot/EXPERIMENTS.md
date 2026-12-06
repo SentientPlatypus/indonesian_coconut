@@ -5733,4 +5733,13 @@ dodge tick); it never reads the armed flag (test `v2f2_air_dodge_after_a_jump_in
 
 **Eval seeding.** h2h games (vs TM13 / V2d, 104 games, 3% random actions per decision from the worker seed) are
 all distinct: 104 / 104 unique full trajectories in both. `galactus-h2h` was not: both sides greedy, no noise, spawn
-OS-random, jitter off. Now every game is seeded (see README) and the seeds are unit-tested distinct.
+OS-random, jitter off. Measured with `TRAJ_DUMP` (104 games, 8 workers, smoke checkpoint): old eval = 10 distinct kickoff
+states, 51 distinct first-30-step prefixes (games later diverge through engine noise, so full trajectories were unique),
+34-70 W-L, 16.0 dodges/car-min; seeded eval = 104 distinct kickoff states and 104 distinct first-30-step prefixes, 20-84
+W-L, 19.3 dodges/car-min (the jitter and 3% noise cost the candidate wins against a greedy Galactus). The seeded eval is
+reproducible: two runs gave 104 / 104 identical trajectories. Galactus numbers from the old eval (V2f / V2f2 smoke, V2d
+baseline) are not comparable with the seeded ones; the V2f2 full run computes its own V2d baseline with the new eval.
+Link metric on that Galactus eval (candidate, per car-minute): trigger 0.00, raw 0.22 (old eval: 0.00 / 0.14).
+
+**Full run.** `exp_V2f2` (nvme, symlinked), tmux `v2f2`, `v2f2_bin/full.sh` (same launcher and settings as V2f), started
+10:36 UTC (5:36 AM ET) from V2d 75,542.6M, 5B steps; first the launcher computes the V2d baseline with the new eval.
