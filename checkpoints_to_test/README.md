@@ -5,18 +5,26 @@ Policy weights worth testing, one `<name>.bpk` per checkpoint. New candidates ge
 ## How to test one
 
 1. Keep a single RLBot bot folder: either [`rlbot_indococo_ppo/`](../rlbot_indococo_ppo/) on this branch, or the folder from the [adb-832m release](https://github.com/SentientPlatypus/indonesian_coconut/releases/tag/adb-832m).
-2. On this branch, `rlbot_indococo_ppo/` ships a bundled V2b (`weights/v2b`) and a flagless `bot.toml`. To try another `.bpk`, just copy it into `rlbot_indococo_ppo/weights/` (for example `weights/v2d_74841M.bpk`) and restart the bot; dash macro, wheel obs and tick skip 8 are on by default. The `weights/<name>/actor.bpk` layout still works. See [its README](../rlbot_indococo_ppo/README.md). For the adb-832m release folder, copy over `<bot>/weights/actor.bpk` instead.
+2. On this branch, `rlbot_indococo_ppo/` ships a bundled V2b (`weights/v2b`) and a flagless `bot.toml`. To try another `.bpk`, just copy it into `rlbot_indococo_ppo/weights/` (for example `weights/v2e_79470M.bpk`) and restart the bot; dash macro, wheel obs and tick skip 8 are on by default. A 348-wide V2e actor also turns on the V2e obs columns and the in-step link trigger, with no flags. The `weights/<name>/actor.bpk` layout still works. See [its README](../rlbot_indococo_ppo/README.md). Use the pack binaries from this branch for V2e (348-wide); the [adb-832m release](https://github.com/SentientPlatypus/indonesian_coconut/releases/tag/adb-832m) folder cannot load it. For older 270-wide files in that release folder, copy over `<bot>/weights/actor.bpk` instead.
 3. Restart the bot (or the match). Weights load only at startup.
 
-**Compatibility:** a `.bpk` only works with binaries built for the same obs, action and network layout. Every file here uses `V2DefaultObs`, the indococo action set and the current actor network. The `indococo-rlbot`/`.exe` binaries in `rlbot_indococo_ppo/` pick the obs from the actor's input width (92, 106, team-ext 235, team-ext + prediction 270), so they run all of them; `tm*` files are team models that also play 1v1. If the obs, actions or network change, rebuild the binaries and say so here.
+**Compatibility:** a `.bpk` only works with binaries built for the same obs, action and network layout. Every file here uses `V2DefaultObs`, the indococo action set and the current actor network. The `indococo-rlbot`/`.exe` binaries in `rlbot_indococo_ppo/` pick the obs from the actor's input width (92, 106, team-ext 235, team-ext + prediction 270, V2e 348 = 270 + 78 wheel / suspension / flip columns), so they run all of them; `tm*` files are team models that also play 1v1. Auto-discovered pack weights must be 270- or 348-wide; a mismatch is a hard error, never a silent fallback. If the obs, actions or network change, rebuild the binaries and say so here.
 
 ## Checkpoints
 
 Headless evals use seed 424242, the air-time clamp on (as deployed), a fresh engine per game and mirrored seeds. Pool = 400 games per opponent, win %.
 
-**Current references:** 1v1 BEST is ST25 (`st25_20728M.bpk` below). **team_best** is the TM13 official-finals checkpoint (`tm13_62386M.bpk`, `exp_TM13/checkpoints/1795863914`, 62386.1M, user-approved 2026-11-28 12:28 PM ET, America/New_York). TM11, TM12, the TM13 last checkpoint (`tm13_62957M.bpk`), the TM14 final (`tm14_65386M.bpk`), the V2b final (`v2b_67386M.bpk`), the V2c mid-checkpoint (`v2c_70712M.bpk`), and the V2d mid-checkpoint (`v2d_74841M.bpk`) were exported and not promoted. The RLBot pack on this branch (`rlbot_indococo_ppo/`) ships the V2b final as `weights/v2b` and loads the newest `.bpk` in `weights/` with dash macro and wheel obs on in every mode. Every `*.bpk` in this folder should have a heading in this file.
+**Current references:** 1v1 BEST is ST25 (`st25_20728M.bpk` below). **team_best** is the TM13 official-finals checkpoint (`tm13_62386M.bpk`, `exp_TM13/checkpoints/1795863914`, 62386.1M, user-approved 2026-11-28 12:28 PM ET, America/New_York). TM11, TM12, the TM13 last checkpoint (`tm13_62957M.bpk`), the TM14 final (`tm14_65386M.bpk`), the V2b final (`v2b_67386M.bpk`), the V2c mid-checkpoint (`v2c_70712M.bpk`), and the V2d mid-checkpoint (`v2d_74841M.bpk`), and the V2e mid-checkpoint (`v2e_79470M.bpk`) were exported and not promoted. The RLBot pack on this branch (`rlbot_indococo_ppo/`) ships the V2b final as `weights/v2b` and loads the newest `.bpk` in `weights/` with dash macro and wheel obs on in every mode. Every `*.bpk` in this folder should have a heading in this file.
 
 
+
+### v2e_79470M.bpk
+
+| | |
+|---|---|
+| Lineage | V2e mid-checkpoint of the still-running run (PPO from V2d 75,542.6M on RocketGPU CUDA; 348-wide obs, in-step link trigger, net-chain pay; air-dribble resume at 75,863.3M with `air_dribble_carry` + `air_dribble_roof`; same ts8 dash macro and wheel-contact `on_ground` as V2d), `exp_V2e/checkpoints/1796528061` (79470.5M steps). **Not promoted** (not a final): team_best stays TM13 62386.1M. Testing notes: [`v2e_79470M.md`](v2e_79470M.md). Play it in-game by copying over the current [`rlbot_indococo_ppo/`](../rlbot_indococo_ppo/) binaries (348-wide auto-detect; do not replace the pack default, and do not use a pre-V2e Windows exe). |
+| H2H | Mid-eval at 79,470.5M vs TM13 (104 g, dash macro + wheels on): 1v1 **91.3%** (95-9), 2v2 **90.4%** (94-10), 3v3 **80.8%** (84-20). vs V2d (104 g): 1v1 **70.2%** (73-31), 2v2 **83.7%** (87-17), 3v3 **69.2%** (72-32). |
+| md5 / sha256 | `9512a355b4e2e805fcc07312e4d0c1b8` / `82989503e3a387ca03145080994cd96a286da252dda0ac480d54fe905a047a46` |
 
 ### v2d_74841M.bpk
 

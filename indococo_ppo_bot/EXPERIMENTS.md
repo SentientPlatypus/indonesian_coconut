@@ -78,6 +78,7 @@ Body sections below are in chronological-note order, not run order. This table i
 | V2b | finished 2026-12-02 6:39 AM ET | V2 + chain dashing (ts8 dash macro, wheel obs, chain_dash setter + reward) + vel_ball_to_goal 6; 5B cap at 67386.2M | n/a (not promoted; team_best stays TM13). Last mid vs TM13 104 g: 1v1 73-31, 2v2 71-33, 3v3 70-34. `checkpoints_to_test/v2b_67386M.bpk`, pack `rlbot_indococo_ppo/` | [V2b](#v2b-chain-dashing--vel_ball_to_goal-staged-2026-12-01) |
 | V2c | training (launched 2026-12-02 3:05 PM ET, tmux `v2c`) | from V2b final `exp_V2/checkpoints/1796211465` (67386.2M); role terms back, Titan-style demos, angled / recovery / demo-chase starts; 5B cap. Mid export 70712.9M for Gene's manual test: `checkpoints_to_test/v2c_70712M.bpk` | n/a (not promoted; team_best stays TM13). Mid vs TM13 104 g: 1v1 72-32, 2v2 73-31, 3v3 66-38; vs V2b 56 g: 28-28 in all three. | [V2c launch](#v2c-launch-2026-12-02) |
 | V2d | training (launched 2026-12-03 11:56 AM ET, tmux `v2d`) | from V2c final `exp_V2c/checkpoints/1796316536` (71013.5M); chain-dash pay, boost_waste, low-air / low-boost starts; 5B cap to 76013.5M. Mid export 74841.2M for Gene's manual test: `checkpoints_to_test/v2d_74841M.bpk` | n/a (not promoted; team_best stays TM13). Mid vs TM13 104 g: 1v1 79-25, 2v2 63-41, 3v3 68-36; vs V2c 56 g: 30-26 / 29-27 / 24-31 (1 draw in 3v3). | [V2d](#v2d-chain-dash-pay-boost_waste-low-air--low-boost-starts-demo-support-v2c-stopped-at-710135m-2026-12-03) |
+| V2e | training (launched 2026-12-04; resumed in tmux `v2e2` at 75,863.3M) | from V2d 75,542.6M; 348-wide obs, in-step link trigger, net-chain pay; air-dribble resume (`air_dribble_carry` + `air_dribble_roof`). Mid export 79470.5M for Gene's manual test: `checkpoints_to_test/v2e_79470M.bpk` | n/a (not promoted; team_best stays TM13). Mid vs TM13 104 g: 1v1 95-9, 2v2 94-10, 3v3 84-20; vs V2d 104 g: 73-31 / 87-17 / 72-32. | [V2e mid-checkpoint 79470.5M](#v2e-mid-checkpoint-794705m-pushed-for-genes-test-2026-12-05) |
 | Eval fidelity (E1–E3) | report-only tooling + findings (2026-11-23) | — | n/a (no promotion rule changed) | [Eval fidelity](#eval-fidelity-galactus-headline-metric-diag-fix-rust-vs-c-engine-2026-11-23) |
 
 Three arms, all warm-started from the full 430.8M checkpoint (actor, critic
@@ -5648,3 +5649,18 @@ Reward magnitude shares unchanged (goal 50%, playmaking_bump 17%, vel_ball_to_go
 **Risks / skipped.** Touch events are one per contact start per 8-tick step (fast re-touches within a step undercount).
 The term may be too small to move behaviour (0.07%); judge by the aerial-chain rate on the next replay eval before
 raising it. Root disk on EC2 is at the 20 GB guard. Torch-feature bin tests not run.
+
+## V2e mid-checkpoint 79470.5M, pushed for Gene's test (2026-12-05)
+
+Gene (t496u): "push the current model I wanna test it. Keep training it tho." Actor-only
+export of live ckpt `exp_V2e/checkpoints/1796528061` (`cumulative_timesteps = 79470500000`)
+as `checkpoints_to_test/v2e_79470M.bpk` (32,605,544 bytes, md5 `9512a355b4e2e805fcc07312e4d0c1b8`,
+sha256 `82989503e3a387ca03145080994cd96a286da252dda0ac480d54fe905a047a46`). **Not promoted**;
+team_best stays TM13. Testing notes: `checkpoints_to_test/v2e_79470M.md`. The pack already
+auto-detects a 348-wide actor (V2e obs + link trigger, no flags). Linux `indococo-rlbot`
+was already rebuilt for 348; the Windows `.exe` is rebuilt in the same commit so a
+Windows RLBot GUI load works. Mid-eval (CPU, dash macro + wheels on): vs TM13 (104 g)
+1v1 95-9 (91.3%), 2v2 94-10 (90.4%), 3v3 84-20 (80.8%); vs V2d (104 g) 73-31 (70.2%),
+87-17 (83.7%), 72-32 (69.2%). Linux `--selftest` 1/2/3 on this file: actor input 348,
+finite V2e-shaped obs, forward pass OK. The V2e trainer was not touched (actor.bpk
+copied off the box; no file written on the tight EC2 disks).

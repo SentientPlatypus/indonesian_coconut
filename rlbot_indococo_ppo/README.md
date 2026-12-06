@@ -4,10 +4,13 @@ An RLBot v5 package for the V2 policies (branch `indococo-ppo-V2`). One
 model for 1v1, 2v2 and 3v3. Source and training notes:
 `../indococo_ppo_bot/README.md`.
 
-V2 was trained with obs270 (team-ext + ball prediction),
+V2d was trained with obs270 (team-ext + ball prediction),
 `INDOCOCO_OBS_WHEELS=1`, and the ts8 dash macro (`RLGYMPPO_DASH_MACRO=1`).
-Those are on by default. The display name, loadout and other cosmetics
-are unchanged.
+V2e uses the same defaults plus 78 extra obs columns (width 348) and an
+in-step link trigger. The pack binary reads the actor's input width: a
+270-wide file keeps V2d behaviour; a 348-wide file turns V2e obs and the
+link trigger on, with no flags. The display name, loadout and other
+cosmetics are unchanged.
 
 To try a checkpoint, paste the `.bpk` into `weights/` and restart the
 bot. No flags.
@@ -22,7 +25,7 @@ bot. No flags.
 
 Both binaries run inference on the CPU with Burn and embed the collision
 meshes, so the package needs neither Python nor a GPU. More eval numbers:
-`../checkpoints_to_test/v2d_74841M.md` and `../checkpoints_to_test/v2b_67386M.md`.
+`../checkpoints_to_test/v2e_79470M.md`, `../checkpoints_to_test/v2d_74841M.md` and `../checkpoints_to_test/v2b_67386M.md`.
 
 ## Install on Windows (RLBot GUI)
 
@@ -31,14 +34,15 @@ meshes, so the package needs neither Python nor a GPU. More eval numbers:
    Keep `indococo-rlbot.exe`, `bot.toml`, `loadout.toml` and `weights/`
    together; the exe looks for `weights/` next to itself.
 3. To play a checkpoint, copy the `.bpk` into `weights/` (for example
-   `weights/v2d_74841M.bpk`). The `weights/<name>/actor.bpk` layout still
+   `weights/v2e_79470M.bpk`). The `weights/<name>/actor.bpk` layout still
    works. If there are several, the newest file by modification time is
-   used. Restart the bot after pasting so it reloads.
+   used. Restart the bot after pasting so it reloads. Use this folder's
+   binaries for a 348-wide V2e file; an older pre-V2e exe will refuse it.
 4. In the RLBot GUI, add this folder (Add bot / browse to `bot.toml`).
 5. Drag **Indonesian Coconut (indococo-ppo)** into a 1v1, 2v2 or 3v3 slot and start the match.
 6. The RLBot console should print a line like
-   `indococo-rlbot: loaded ...weights\v2d_74841M.bpk (31,966,568 bytes, actor input 270, ... obs_wheels true, dash_macro true, tick_skip 8)`.
-   If `obs_wheels` or `dash_macro` is false, an override turned them off.
+   `indococo-rlbot: loaded ...weights\v2e_79470M.bpk (32,605,544 bytes, actor input 348, ... obs_wheels true, dash_macro true, tick_skip 8)`.
+   A 270-wide paste still logs `actor input 270`. If `obs_wheels` or `dash_macro` is false, an override turned them off.
 
 You do not need to set flags or environment variables. `bot.toml` runs
 `indococo-rlbot.exe` with no arguments. Dash macro, wheel obs and tick
@@ -61,13 +65,15 @@ obs builder, checks the wheel-contact `on_ground` values (0 / 0.25 / 0.5
 
 The fair eval is the repo trainer / eval binary, not this RLBot pack:
 
-    mkdir -p /tmp/v2d && cp ../../checkpoints_to_test/v2d_74841M.bpk /tmp/v2d/actor.bpk
+    mkdir -p /tmp/v2e && cp ../../checkpoints_to_test/v2e_79470M.bpk /tmp/v2e/actor.bpk
     export INDOCOCO_OBS_EXT=1 INDOCOCO_OBS_TEAM=1 INDOCOCO_OBS_PRED=1
     export INDOCOCO_OBS_WHEELS=1 RLGYMPPO_DASH_MACRO=1
-    INDOCOCO_TEAM_SIZE=1 indococo-train h2h /tmp/v2d <tm13_ckpt_dir> 104 8
+    export INDOCOCO_V2E_OBS=1 INDOCOCO_V2E_LINK_TRIGGER=1
+    INDOCOCO_TEAM_SIZE=1 indococo-train h2h /tmp/v2e <tm13_ckpt_dir> 104 8
 
-The binary must be built from `indococo-ppo-V2` (dash macro + wheel obs).
-A pre-V2b `indococo-train` will ignore those flags.
+The binary must be built from `indococo-ppo-V2` with V2e obs support.
+A pre-V2b `indococo-train` will ignore the dash/wheel flags; a V2d-only
+binary will not build the 348-wide obs.
 
 ## Defaults and optional flags
 
@@ -75,8 +81,10 @@ With no flags, this pack:
 
 * loads the newest actor under `weights/` (a bare `*.bpk` or
   `weights/<name>/actor.bpk`) and uses it for 1v1, 2v2 and 3v3
-* turns **obs wheels** on (obs **width stays 270**; the per-car `on_ground`
-  column is 1.0 with 3+ wheels in contact, otherwise wheels/4)
+* turns **obs wheels** on (the per-car `on_ground` column is 1.0 with 3+
+  wheels in contact, otherwise wheels/4). Width stays 270 for a V2d actor;
+  a 348-wide V2e actor also appends the 78 V2e columns and enables the
+  in-step link trigger
 * turns the **dash macro** on (at tick skip 8, if the car held jump last
   tick and the new action is jump + a dodge (pitch ≤ 0, airborne under
   150 uu, flip still available), jump is released for one physics tick
@@ -92,9 +100,10 @@ Existing flags still work as overrides:
 * `--dash-macro` / `--obs-wheels` force those on; `--no-dash-macro` /
   `--no-obs-wheels` (or `RLGYMPPO_DASH_MACRO=0` / `INDOCOCO_OBS_WHEELS=0`)
   force them off. Leave them off only for older TM/ST nets that were
-  not trained with them, and pass `--1v1` / `--team` so a non-270-wide
-  actor is an explicit choice. Auto-discovered weights must be 270-wide;
-  a mismatch is a hard error, never a silent fallback.
+  not trained with them, and pass `--1v1` / `--team` so a net that is
+  not 270- or 348-wide is an explicit choice. Auto-discovered weights
+  must be 270- or 348-wide; a mismatch is a hard error, never a silent
+  fallback.
 
 ## Rebuilding the binaries
 
@@ -127,5 +136,5 @@ uses (`V2DefaultObs`, same constants). In a live RLBot match the
 wheel contact is left to the enricher's RocketSim collision at the packet
 pose). Partial-contact `on_ground` values and the exact flip window can
 differ slightly from a training step. Headless `h2h` on RocketSim does not
-have that gap. `--selftest` asserts width 270 and the wheel-column values
-against the trainer helper; it cannot replay an RLBot packet.
+have that gap. `--selftest` asserts width 270 or 348 and the wheel-column
+values against the trainer helper; it cannot replay an RLBot packet.
