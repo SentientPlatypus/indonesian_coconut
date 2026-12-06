@@ -5664,3 +5664,36 @@ Windows RLBot GUI load works. Mid-eval (CPU, dash macro + wheels on): vs TM13 (1
 87-17 (83.7%), 72-32 (69.2%). Linux `--selftest` 1/2/3 on this file: actor input 348,
 finite V2e-shaped obs, forward pass OK. The V2e trainer was not touched (actor.bpk
 copied off the box; no file written on the tight EC2 disks).
+
+## V2f: windowed link trigger, smoke then full run from V2d 75,542.6M (2026-12-06)
+
+Emmett Johnson's V2f plan; the group reviewed the smoke result before the long run, then Gene approved the full run
+once every gate passed. Code: d0841de (trigger, flip metrics, configs, launcher), d9e96b9 (Galactus 1v1 mid-eval),
+3aa3a65 (deploy-r4), b260aa4 (Linux + Windows `indococo-rlbot` rebuilt at 3aa3a65).
+
+**Trigger.** Armed only for 36 ticks (0.3 s) after a dash landing (RocketGPU `StepEnvPreTickCar`, mirrored in
+`dash_macro::link_jump` and the RLBot agent's `LinkWindow`). Outside the window the policy's raw controls go through.
+Inside it, a press with `has_jumped` and the flip still available goes through as is; otherwise the old link rule
+applies; a press whose window never opens before the step ends is dropped. The trigger only changes the jump bit
+(pitch/yaw/roll are never touched; the smoke trace shows 0 rows where they differ).
+
+**Config vs V2e (`v2e_ad.toml` / `train_v2e_ad.toml`).** Reward: `chain_dash` 40 -> 80, `v2e_wavedash_scale` 0.375
+(75% of V2d's base), flat link bonus 0.5 per 2nd+ link, cap 6 per chain, min gain +50 uu/s, start < 1600, < 2200 at the
+link, clawback when the chain ends > 200 uu/s below entry, no-dodge cost only inside an armed window. `air_dribble_carry`
+(weight 1.0, 1.5 per re-touch, ball > 300, cap 15, wall margin 250) unchanged. Setters: mid_chain 0.02 -> 0.10 (chain
+total 0.12 -> 0.20), low_air_turn 0.02 -> 0 and low_boost_live 0.05 -> 0; everything else unchanged. Raw weights sum to
+1.01 (only 0.07 was available in those two setters), so effective shares are weight / 1.01. Opponents unchanged:
+chance 0.50, past versions weight 1.0, TM3_final 0.20, TM13 0.30. KL anchor (V2d actor) 0.1 held until +0.5B steps,
+then half-life 200M. Warm start: `widen-v2e` 270 -> 348, new columns zero (actor and critic first layers exact, logit and
+value diff 0.0), same obs dropout / noise as V2e (0.05 / 0.05 defaults). Critic-only warm-up for the first 20M steps.
+
+**Smoke (`exp_V2f_smoke`, 75,542.6M -> 75,612.8M, 70.2M steps).** kl_anchor 0 during the warm-up, 0.0013-0.0035 after;
+~60k steps/s. V2d flip baseline (V2d vs TM13, normal controls, 104 games) vs V2f smoke (vs TM13):
+dodges/car-min 1v1 16.09 / 17.50, 2v2 14.48 / 14.76, 3v3 14.95 / 14.62 (gate ratio 1.03, need >= 0.70);
+kickoff flip rate 1.00 / 1.00, 0.51 / 0.54, 0.47 / 0.47; half-flips 0.09 / 0.00, 0.11 / 0.24, 0.26 / 0.15;
+chain dashes 0.12 / 0.13, 0.06 / 0.01, 0.03 / 0.03. Win rate vs TM13 83.7 / 57.7 / 49.0% (V2d 73.1 / 56.7 / 58.7%);
+vs V2d 62.5 / 52.9 / 50.0%. Galactus (Rust port, sim, 104 games 1v1): V2f smoke 27-77 (26.0%), dodges 15.4/min,
+kickoff flips 104/104; V2d 30-74 (28.8%), 16.2/min, 104/104. Trace: `/workspace/replay-analysis/v2f_smoke/`.
+
+**Full run.** `exp_V2f` (nvme, symlinked), tmux `v2f`, `v2f_bin/full.sh`, started 07:50 UTC from V2d 75,542.6M,
+5B steps; the V2d flip baseline was copied from the smoke run (same binary and checkpoint).
