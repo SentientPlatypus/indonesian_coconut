@@ -18,3 +18,6 @@ eval_bots/
 *.log
 *.jsonl
 /tmp/
+# RLBot pack opt-in control log (see rlbot_indococo_ppo/README.md)
+rlbot_indococo_ppo/indococo_ctrl_debug.csv
+rlbot_indococo_ppo/debug_ctrl.on
