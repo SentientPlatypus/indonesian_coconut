@@ -483,7 +483,8 @@ fn choose_model(per_team: usize) -> usize {
 
 /// Deploy-path revision, bumped with behaviour changes to the RLBot agent (shown in the start-up line).
 /// r3: one tick of agent logic per physics frame (frame dedup), pack flip_time parity, opt-in control log.
-const DEPLOY_REV: &str = "deploy-r3";
+/// r4: V2f windowed link trigger (armed 0.3 s after a dash landing), scripted control-parity gate.
+const DEPLOY_REV: &str = "deploy-r4";
 
 type Inner = ConfigurablePpoBot<V2DefaultObs, Actions, SharedInfo, IndococoConfig>;
 
