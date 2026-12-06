@@ -5,6 +5,7 @@
 # (fork: coef x 0.5^((steps - T0) / half), age clamped at 0, so T0 = START + KL_HOLD); a V2d flip baseline (V2d vs
 # TM13, 1v1/2v2/3v3, logs/v2d_flip_baseline.json) once; a dodge gate after each mid-eval: dodges per car-minute (side A,
 # mean of the three TM13 modes) < GATE_FRAC (0.7) x V2d's -> writes $X/PAUSED with the reason and stops.
+# Each mid-eval and the baseline also run 1v1 vs the Rust Galactus port (GAL_GAMES 100; key vs_galactus_1v1).
 # Disk: / needs MIN_ROOT_GB (5; the run dir lives on nvme), nvme MIN_FREE_GB.
 #   tmux new -d -s v2f "START_CK=<V2d ckpt> X=<run> bash $C/experiments/v2f_launch.sh"   (resumes from the latest ckpt)
 # (V2e launcher header follows)
@@ -44,6 +45,8 @@ WARM_REL=${WARM_REL:-20000000}; HOLDREL=${HOLDREL:-4000000000}
 KL_COEF=${KL_COEF:-0.1}; KL_HALF=${KL_HALF:-200000000}      # KL(phase-1 actor || pi), halves every KL_HALF steps
 MID_GAMES=${MID_GAMES:-100}; EV_THREADS=${EV_THREADS:-8}; MIN_FREE_GB=${MIN_FREE_GB:-20}; MIN_ROOT_GB=${MIN_ROOT_GB:-5}
 KL_HOLD=${KL_HOLD:-500000000}; GATE_FRAC=${GATE_FRAC:-0.7}
+# 1v1 vs the Rust Galactus port at each mid-eval (galactus-h2h: win rate + candidate flip counters), GAL_GAMES=0 skips.
+GAL_DIR=${GAL_DIR:-/home/ubuntu/eval_bots/galactus/rust}; GAL_GAMES=${GAL_GAMES:-100}
 # V2b knobs (experiments/v2_cutover.sh): config templates under CFG/experiments and the binaries a resumed run uses.
 # Defaults = V2 as launched. TRAIN_TMPL with dash_macro / obs_wheels = true also turns them on for the h2h evals.
 TRAIN_TMPL=${TRAIN_TMPL:-train_v2f.toml}; REWARD_TMPL=${REWARD_TMPL:-v2f.toml}
@@ -104,6 +107,9 @@ sim_env() {
 }
 h2h() { # n a b games
   ( cd "$MESH_REPO" && unset RLGYMPPO_SIM_BACKEND RLGYMPPO_RGPU && export INDOCOCO_V2E_OBS_AUG=0 && INDOCOCO_TEAM_SIZE=$1 H2H_REWARD_CONFIG=$X/v2_rewards.toml nice -n 19 "$BE" h2h "$2" "$3" "$4" "$EV_THREADS" 2>>$X/logs/eval_fail.log | tail -1 ); }
+gal() { # ckpt -> galactus-h2h JSON (1v1, CPU, same env as h2h)
+  (( GAL_GAMES > 0 )) || return 0
+  ( cd "$MESH_REPO" && unset RLGYMPPO_SIM_BACKEND RLGYMPPO_RGPU && export INDOCOCO_V2E_OBS_AUG=0 && INDOCOCO_TEAM_SIZE=1 nice -n 19 "$BE" galactus-h2h "$1" "$GAL_DIR" "$GAL_GAMES" "$EV_THREADS" 2>>$X/logs/eval_fail.log | tail -1 ); }
 # V2d flip baseline, once: V2d (270-wide -> no trigger, normal controls) vs TM13; the gate compares against side A.
 BASE=$X/logs/v2d_flip_baseline.json
 if [[ ! -s $BASE ]]; then
@@ -112,7 +118,8 @@ if [[ ! -s $BASE ]]; then
   log "V2f: V2d flip baseline (V2d vs TM13, $MID_GAMES games per mode, normal controls)"
   v1=$(h2h 1 "$START_CK" "$TM13" "$MID_GAMES"); v2=$(h2h 2 "$START_CK" "$TM13" "$MID_GAMES"); v3=$(h2h 3 "$START_CK" "$TM13" "$MID_GAMES")
   [[ -n $v1 && -n $v2 && -n $v3 ]] || die "V2d flip baseline h2h failed (logs/eval_fail.log)"
-  echo "{\"ckpt\":\"$START_CK\",\"1v1\":$v1,\"2v2\":$v2,\"3v3\":$v3}" > $BASE.tmp && mv $BASE.tmp $BASE
+  vg=$(gal "$START_CK")
+  echo "{\"ckpt\":\"$START_CK\",\"1v1\":$v1,\"2v2\":$v2,\"3v3\":$v3,\"galactus_1v1\":${vg:-null}}" > $BASE.tmp && mv $BASE.tmp $BASE
 fi
 gate() { # mid.jsonl row -> "ok <ratio>" | "pause <reason>"
   "$PYT" - "$BASE" "$1" "$GATE_FRAC" <<'PY'
@@ -170,7 +177,8 @@ PY
     b1=$(h2h 1 "$ck" "$X/opponents/${OPP2_NAME}_eval" "${V2B_GAMES:-$MID_GAMES}"); b2=$(h2h 2 "$ck" "$X/opponents/${OPP2_NAME}_eval" "${V2B_GAMES:-$MID_GAMES}"); b3=$(h2h 3 "$ck" "$X/opponents/${OPP2_NAME}_eval" "${V2B_GAMES:-$MID_GAMES}")
     vb=",\"vs_${OPP2_KEY}_1v1\":${b1:-null},\"vs_${OPP2_KEY}_2v2\":${b2:-null},\"vs_${OPP2_KEY}_3v3\":${b3:-null}"
   fi
-  row="{\"steps\":$now,\"ckpt\":\"$ck\",\"vs_tm13_1v1\":${r1:-null},\"vs_tm13_2v2\":${r2:-null},\"vs_tm13_3v3\":${r3:-null}$vb}"
+  g1=$(gal "$ck")
+  row="{\"steps\":$now,\"ckpt\":\"$ck\",\"vs_tm13_1v1\":${r1:-null},\"vs_tm13_2v2\":${r2:-null},\"vs_tm13_3v3\":${r3:-null}$vb,\"vs_galactus_1v1\":${g1:-null}}"
   echo "$row" >> $X/logs/mid.jsonl
   log "V2 chunk done at $now"
   g=$(gate "$row"); log "V2f dodge gate: $g"

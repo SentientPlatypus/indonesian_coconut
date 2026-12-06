@@ -2342,7 +2342,7 @@ fn galactus_h2h(ckpt: &Path, gdir: &Path, games: usize, threads: usize, dump: Op
     }];
     let per = games.div_ceil(threads);
     let t0 = std::time::Instant::now();
-    let res: Vec<[u64; 4]> = std::thread::scope(|s| {
+    let res: Vec<[u64; 9]> = std::thread::scope(|s| {
         let hs: Vec<_> = (0..threads)
             .map(|t| {
                 let mix = &mix;
@@ -2352,17 +2352,23 @@ fn galactus_h2h(ckpt: &Path, gdir: &Path, games: usize, threads: usize, dump: Op
             .collect();
         hs.into_iter().map(|h| h.join().expect("worker")).collect()
     });
-    let mut tot = [0u64; 4];
+    let mut tot = [0u64; 9];
     for r in &res {
-        for i in 0..4 {
+        for i in 0..9 {
             tot[i] += r[i];
         }
     }
-    let [w, l, d, steps] = tot;
+    let [w, l, d, steps, car_steps, dodges, ko_cars, ko_flips, half] = tot;
+    // V2f flip counters for the candidate side (h2h_counters::FlipCounter), per car-minute at 15 steps/s.
+    let car_min = (car_steps as f64 / (120.0 / 8.0 * 60.0)).max(1e-9);
     let out = serde_json::json!({
         "a": ckpt, "b": "galactus(rust)", "games": w + l + d, "wins": w, "losses": l, "draws": d,
         "win_rate_decisive": if w + l > 0 { w as f64 / (w + l) as f64 } else { 0.5 },
         "steps": steps, "jitter": h2h_jitter(false), "seconds": t0.elapsed().as_secs_f64(),
+        "dodges_per_car_min_a": dodges as f64 / car_min, "half_flips_per_car_min_a": half as f64 / car_min,
+        "kickoff_flips_a": ko_flips, "kickoff_cars_a": ko_cars,
+        "kickoff_flip_rate_a": ko_flips as f64 / ko_cars.max(1) as f64,
+        "link_trigger_a": h2h_link_side(ckpt),
     });
     println!("{out}");
 }
@@ -2428,7 +2434,7 @@ fn galactus_worker(
     gdir: &Path,
     games: usize,
     dump: Option<&Path>,
-) -> [u64; 4] {
+) -> [u64; 9] {
     use indococo_bot::galactus as gx;
     use rlgymppo::ExternalPolicy;
     use std::io::Write;
@@ -2438,7 +2444,8 @@ fn galactus_worker(
     let gal = gx::GalactusPolicy::load(gdir, &dev).expect("galactus weights");
     let mut dump = dump.map(|p| std::io::BufWriter::new(std::fs::File::create(p).expect("dump")));
     let mut dumped = 0usize;
-    let mut out = [0u64; 4];
+    // out: wins, losses, draws, steps, candidate car-steps, dodges, kickoff cars, kickoff flips, half-flips
+    let mut out = [0u64; 9];
     let mut started = 0usize;
     struct G {
         env: BotEnv,
@@ -2446,14 +2453,21 @@ fn galactus_worker(
         obs: Vec<Vec<f32>>,
         a_team: u8,
         live: bool,
+        flips: indococo_bot::h2h_counters::FlipCounter,
     }
     let mut jrng = h2h_jitter(false).then(|| SmallRng::seed_from_u64(rand::rng().next_u64()));
+    // V2f: the link trigger arms only the candidate's team (and only for a V2e-wide net); Galactus plays raw.
+    let link_a = h2h_link_side(ckpt);
     let mut new_game = |k: usize, started: &mut usize| -> G {
+        let a_team = (k % 2) as u8;
+        rlgymppo::rlgym::rocketsim::Arena::v2f_set_link_teams(h2h_link_mask(link_a, false, a_team));
         let mut env = create_env(&RewardConfig::default(), mix);
         let (state, obs) = jittered_reset(&mut env, jrng.as_mut());
         let live = *started < games;
         *started += 1;
-        G { env, state, obs, a_team: (k % 2) as u8, live }
+        let mut flips = indococo_bot::h2h_counters::FlipCounter::default();
+        flips.reset(&env.get_shared_info().view(&state));
+        G { env, state, obs, a_team, live, flips }
     };
     let mut gs: Vec<G> = (0..ENVS).map(|k| new_game(k, &mut started)).collect();
     let mut gobs = vec![0.0f32; gx::OBS_SIZE];
@@ -2518,13 +2532,52 @@ fn galactus_worker(
             for &(i, held, _) in &ext {
                 g.env.arena.set_car_controls(i, held);
             }
-            g.env.step_physics(gx::ACTION_DELAY);
+            // V2 1-tick dash-macro release for the candidate's cars only (as `env::step_env` in training / h2h).
+            let mut rel = Vec::new();
+            if rlgymppo::dash_macro::enabled() {
+                for i in 0..g.env.arena.num_cars() {
+                    if ext.iter().any(|e| e.0 == i) {
+                        continue;
+                    }
+                    let st = g.env.arena.get_car_state(i);
+                    let now = *g.env.arena.get_car_controls(i);
+                    if rlgymppo::dash_macro::wants_release(st.prev_controls(), &now, st) {
+                        rel.push((i, now));
+                    }
+                }
+                for &(i, now) in &rel {
+                    g.env.arena.set_car_controls(i, rlgymppo::rlgym::rocketsim::CarControls { jump: false, ..now });
+                }
+            }
+            if rel.is_empty() {
+                g.env.step_physics(gx::ACTION_DELAY);
+            } else {
+                g.env.step_physics(1);
+                rlgymppo::dash_macro::restore(&mut g.env.arena, &rel);
+                g.env.step_physics(gx::ACTION_DELAY - 1);
+            }
             for &(i, _, new) in &ext {
                 g.env.arena.set_car_controls(i, new);
             }
             g.env.step_physics(gx::TICK_SKIP - gx::ACTION_DELAY);
             let res = g.env.post_step();
             out[3] += 1;
+            {
+                let view = g.env.get_shared_info().view(&res.state);
+                let fe = g.flips.step(&view);
+                for (i, c) in view.cars.iter().enumerate() {
+                    if c.team != g.a_team {
+                        continue;
+                    }
+                    out[4] += 1;
+                    out[5] += u64::from(fe.dodges[i]);
+                    out[8] += u64::from(fe.half_flips[i]);
+                    if let Some(kd) = &fe.kickoff_done {
+                        out[6] += 1;
+                        out[7] += u64::from(kd[i]);
+                    }
+                }
+            }
             if res.is_terminal || res.truncated {
                 let view = g.env.get_shared_info().view(&res.state);
                 match view.scoring_team() {
