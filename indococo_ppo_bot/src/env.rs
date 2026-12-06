@@ -712,10 +712,11 @@ mod tests {
     /// V2f inside an armed window: a front flip from a jump lands (a dash landing arms the car), then within 0.3 s
     /// * aerial dodge after a jump: jump, then jump + forward -> dodges (has_jumped + flip left passes through; V2e's
     ///   trigger dropped it);
-    /// * jump + direction with 4 wheels down (no bounce) is dropped: no jump at all while armed (trigger off: it jumps).
+    /// * (V2f2) jump + direction with 4 wheels down (no bounce) is delayed, never dropped: the car leaves the ground at
+    ///   most `kV2fPressHoldTicks` = 2 ticks after the trigger-off car (V2f dropped it: no jump at all).
     #[cfg(feature = "train")]
     #[test]
-    fn v2f_armed_window_aerial_dodge_and_flat_drop() {
+    fn v2f_armed_window_aerial_dodge_and_flat_press_jumps() {
         use rlgymppo_utils::rlgym::rocketsim::CarControls;
         let c = |jump: bool, pitch: f32| CarControls { jump, pitch, throttle: 1.0, ..CarControls::DEFAULT };
         // entry flip: jump, jump + forward (V2 release -> dodge), then drive until it lands
@@ -733,19 +734,25 @@ mod tests {
         assert_eq!(d.len(), 2, "entry flip + aerial dodge inside the window: {d:?}");
         assert!(d[1].0 > land && d[1].0 <= land + 36 + 16, "second dodge right after the landing: {d:?}");
         assert_eq!(on, v2f_drive(0, &|s| v2f_ground(s, 800.0), &aerial), "pass-through: same as the raw controls");
-        // flat ground, armed: jump + forward with 4 wheels down never fires (dropped), trigger off it jumps
+        // flat ground, armed: jump + forward with 4 wheels down waits <= 2 ticks for a bounce, then jumps raw
         let flat = after(&[(c(true, -1.0), 1), (c(false, 0.0), 2)]);
-        let jumped = |tr: &[(f32, bool, bool)]| tr[land + 1..].iter().any(|s| s.2);
+        let first_jump = |tr: &[(f32, bool, bool)]| tr.iter().enumerate().skip(land + 1).find(|(_, s)| s.2).map(|(t, _)| t);
         let on = v2f_drive(1, &|s| v2f_ground(s, 800.0), &flat);
         let off = v2f_drive(0, &|s| v2f_ground(s, 800.0), &flat);
-        assert!(!jumped(&on) && jumped(&off), "armed flat press dropped (on {} off {})", jumped(&on), jumped(&off));
+        let (j_on, j_off) = (first_jump(&on), first_jump(&off));
+        println!("V2F2 flat press in window: land {land} first jump tick on {j_on:?} off {j_off:?}");
+        let (j_on, j_off) = (j_on.expect("armed flat press must jump (never dropped)"), j_off.expect("raw press jumps"));
+        assert!(j_off <= land + 36, "the press is inside the window: land {land} jump {j_off}");
+        assert!(j_on >= j_off && j_on - j_off <= 2, "delay <= 2 ticks: on {j_on} off {j_off}");
+        let z_after = on[j_on + 8].0;
+        assert!(z_after > 30.0, "left the ground: z {z_after} 8 ticks after the jump");
     }
 
-    /// V2f chain link inside the window, on the RocketGPU kernel. A front flip from a jump lands (>= 3 wheels: a dash
-    /// landing opens the 36-tick window); from that tick the policy holds "jump + forward". With the trigger on the
-    /// press waits (4 wheels down, link not ready); 4 ticks later the car is tipped onto 2 wheels (26 deg roll, +20 uu,
-    /// standing in for a landing bounce) and the trigger presses: one low link dodge (z < 40) inside the window. Off:
-    /// the held press is a plain ground jump at the landing, so no low dodge.
+    /// V2f2 chain link inside the window, on the RocketGPU kernel. A front flip from a jump lands (>= 3 wheels: a dash
+    /// landing opens the 36-tick window); 3 ticks later the car is tipped onto 2 wheels (26 deg roll, +20 uu, standing
+    /// in for a landing bounce) and from that tick the policy holds "jump + forward". With the trigger on the fresh
+    /// press waits while the contacts still read 4 wheels, then presses on the rocking tick: one low link dodge (z < 40)
+    /// inside the window. Off: the raw press is a plain ground jump, so no low dodge.
     #[cfg(feature = "train")]
     #[test]
     fn v2f_link_trigger_chain_link_in_window() {
@@ -767,10 +774,10 @@ mod tests {
                     (0..8, _) => ctl(true, 0.0),       // jump
                     (8..10, _) => ctl(false, 0.0),     // let go
                     (10..12, _) => ctl(true, -1.0),    // front flip
-                    (_, Some(l)) if t >= l => ctl(true, -1.0),
+                    (_, Some(l)) if t >= l + 3 => ctl(true, -1.0),
                     _ => ctl(false, 0.0),
                 };
-                if land.is_some_and(|l| t == l + 4) {
+                if land.is_some_and(|l| t == l + 3) {
                     a.edit_car_state_full(c, |s| {
                         let fwd = s.phys.rot_mat.x_axis;
                         s.phys.rot_mat = Mat3A::from_axis_angle(fwd.into(), 0.45) * s.phys.rot_mat;
@@ -799,6 +806,70 @@ mod tests {
         let link = |d: &[(usize, f32)]| d.iter().filter(|&&(t, z)| t >= l && t < l + 36 && z < 40.0).count();
         assert_eq!(link(&on), 1, "trigger on: one low link inside the window: {on:?}");
         assert_eq!(link(&off), 0, "trigger off: no low link: {off:?}");
+    }
+
+    /// V2f2 "never drop", on the RocketGPU kernel stepped like the trainer (8-tick steps, V2 1-tick release): a
+    /// pseudo-random mix of jumps, dashes and jump + direction presses on flat ground. Every step where an armed tick
+    /// applied jump 0 to a host jump 1 must apply a jump rising edge later in the same step, and no step ends on such a
+    /// tick. The wait path must actually run (some zeroed ticks, all inside the first 4 ticks of a step).
+    /// Needs `INDOCOCO_V2E_CHAIN=1` (like `v2e::tests`), otherwise it skips.
+    #[cfg(feature = "train")]
+    #[test]
+    fn v2f2_armed_press_never_ends_a_step_zeroed() {
+        use rlgymppo::dash_macro;
+        // Run: `INDOCOCO_V2E_CHAIN=1 cargo test --release --features cuda --lib v2f2_ -- --nocapture`
+        if !(crate::v2e::v2e_obs() || crate::v2e::v2e_chain()) {
+            eprintln!("skipped: set INDOCOCO_V2E_CHAIN=1 (Arena::v2e_cars only downloads with it)");
+            return;
+        }
+        use rlgymppo_utils::rlgym::rocketsim::{Arena, CarBodyConfig, CarControls, GameMode, Team, Vec3A};
+        init(concat!(env!("CARGO_MANIFEST_DIR"), "/../collision_meshes"), true).expect("collision meshes");
+        Arena::v2f_set_link_teams(1);
+        let mut a = Arena::new(GameMode::Soccar);
+        Arena::v2f_set_link_teams(-1);
+        let c = a.add_car(Team::Blue, CarBodyConfig::OCTANE);
+        a.sleep_ball();
+        a.edit_ball_state(|b| b.phys.pos = Vec3A::new(3000.0, 4000.0, 93.0));
+        let ctl = |jump: bool, pitch: f32, roll: f32| CarControls { jump, pitch, roll, throttle: 1.0, ..CarControls::DEFAULT };
+        let menu = [ctl(false, 0.0, 0.0), ctl(true, 0.0, 0.0), ctl(true, -1.0, 0.0), ctl(true, -1.0, 1.0), ctl(true, 0.0, -1.0), ctl(false, 0.0, 0.0)];
+        let mut seed: u64 = 0x5eed;
+        let (mut zeroed, mut armed_presses, mut bad) = (0usize, 0usize, Vec::new());
+        for step in 0..1200 {
+            if step % 60 == 0 {
+                a.edit_car_state_full(c, |s| v2f_ground(s, 900.0));
+            }
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            a.set_car_controls(c, menu[(seed >> 33) as usize % menu.len()]);
+            let released = dash_macro::release(&mut a);
+            let (mut pending, mut last_zero) = (false, None);
+            for k in 0..crate::consts::TICK_SKIP {
+                let host = a.get_car_controls(c).jump;
+                let pre = a.v2e_cars()[0];
+                a.step_tick();
+                if k == 0 {
+                    dash_macro::restore(&mut a, &released);
+                }
+                let post = a.v2e_cars()[0];
+                let applied = post.v2f_applied_jump != 0;
+                let armed_press = post.v2f_armed_press_seq == pre.seq + 1;
+                armed_presses += usize::from(armed_press);
+                if host && !applied && armed_press {
+                    zeroed += 1;
+                    pending = true;
+                    last_zero = Some(k);
+                    assert!(k < 4, "step {step}: a wait at tick {k} (host presses start on tick 0 or 1)");
+                }
+                if applied && pre.v2f_applied_jump == 0 {
+                    pending = false;
+                }
+            }
+            if pending {
+                bad.push((step, last_zero));
+            }
+        }
+        println!("V2F2 never-drop: armed press ticks {armed_presses}, zeroed (waiting) ticks {zeroed}, bad steps {bad:?}");
+        assert!(armed_presses > 20 && zeroed > 0, "the armed wait path must run: {armed_presses} armed, {zeroed} zeroed");
+        assert!(bad.is_empty(), "steps ending with a zeroed armed press and no jump edge after it: {bad:?}");
     }
 
     /// `create_env_sized` adds cars Blue, Orange, Blue, Orange, … so

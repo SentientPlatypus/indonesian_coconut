@@ -202,12 +202,18 @@ choice, so it ate kickoff flips, front flips from flat ground, half-flips and do
   `v2f_dodge_air` (a dodge started since the last floor contact) and `v2f_dash_land_seq` (the tick a dodging car got
   >= 3 floor wheels back). `StepEnvPreTickCar`: a jump + direction choice is armed when the car's team bit is in
   `cfg.v2e_link_trigger` and `v2e_seq - v2f_dash_land_seq < 36`; then (and records `v2f_armed_press_seq`) jump passes
-  through if `has_jumped` with the flip left (aerial dodge), else the old link rule (release until < 3 wheels,
-  `has_jumped = false`, flip available, z < 150; a press whose window never opens is dropped). Unarmed: raw controls.
+  through if `has_jumped` with the flip left (aerial dodge), else (V2f2, "delay, never drop"): link-ready (< 3 wheels,
+  `has_jumped = false`, flip available, z < 150) and jump not applied last tick -> press (link dodge); a fresh press
+  (`v2f_raw_age` < `kV2fPressHoldTicks` = 2: ticks since the host jump went 0 -> 1) not yet applied -> wait released;
+  anything else raw. So a 4-wheel press fires as a normal jump 2 ticks late, a press held from before the window stays
+  held (V2d), and nothing ends a step zeroed (host presses start on tick 0 or 1). V2f (before 2026-12-06 3 AM ET)
+  dropped a press whose window never opened: it ate V2d's follow-up dashes (Chiefs' smoke-trace review).
+  `v2f_armed_edge_seq` records an armed press that reached the physics as a rising edge. Unarmed: raw controls.
   `cfg.v2e_link_trigger` is a team mask (env -> 3; `Arena::v2f_set_link_teams(mask)` sets it for arenas created next on
-  the thread); `rg_v2e_cars` exposes `v2f_dash_land_seq` / `v2f_armed_press_seq`.
+  the thread); `rg_v2e_cars` exposes `v2f_dash_land_seq` / `v2f_armed_press_seq` / `v2f_applied_jump` /
+  `v2f_armed_edge_seq`.
 - Host: the V2 1-tick release (`dash_macro::release`) runs for every car again (V2e skipped link candidates).
-  `dash_macro::link_jump(chosen, st, prev_jump, armed)` is the CPU mirror; RLBot `LinkWindow` (fork
+  `dash_macro::link_jump(chosen, st, prev_jump, armed, press_age)` (+ `PressAge`) is the CPU mirror; RLBot `LinkWindow` (fork
   `rlgymppo-rlbot/src/dash_macro.rs`, floor = wheel hit normal z > 0.5) tracks the window per frame in `agent.rs`;
   `--parity` (`src/rlbot_parity.rs`) replays training's release + windowed trigger.
 - h2h (`train.rs h2h_worker`): per arena mask = the 348-wide sides only (`h2h_link_side`), so V2d / TM13 play their
@@ -216,12 +222,15 @@ choice, so it ate kickoff flips, front flips from flat ground, half-flips and do
   then grounded facing reversed, dot < -0.7, within 15 steps).
 - Reward (`v2f.toml`): chain_dash 80, lone wavedash x0.375 (= 75% of V2d's pay), flat link bonus `v2f_link_bonus` 0.5
   per 2nd+ link (cap 6, gain >= 50 uu/s, < 2200 at the link, chain start < 1600, clawback if the chain ends > 200 uu/s
-  below entry), no-dodge cost only for a press failing inside an armed window (`V2eStep::armed_press`).
+  below entry), no-dodge cost only for an armed press that also failed raw (no jump / dodge / link edge reached the
+  physics, `V2eStep::armed_press_failed`).
 - Launcher `experiments/v2f_launch.sh`: KL anchor (V2d) held at 0.1 until +0.5B (T0 shifted), then halves every
   200M; V2d flip baseline once (`logs/v2d_flip_baseline.json`); after each mid-eval, dodges/min < 70% of V2d's writes
   `PAUSED` and stops.
 Tests: `env::tests::v2f_unarmed_flips_are_raw` (kickoff flip, 4-wheel front flip, half-flip: one dodge each, trace
-identical with the trigger off), `v2f_armed_window_aerial_dodge_and_flat_drop`, `v2f_link_trigger_chain_link_in_window`,
+identical with the trigger off), `v2f_armed_window_aerial_dodge_and_flat_press_jumps` (4-wheel press in the window
+jumps <= 2 ticks after the raw one), `v2f_link_trigger_chain_link_in_window` (press while rocked onto 2 wheels links),
+`v2f2_armed_press_never_ends_a_step_zeroed`, `v2e::armed_press_failed_needs_no_edge_in_the_step`,
 `chain_dash::v2f_link_bonus_guards_cap_and_clawback`, `h2h_counters::flip_counter_kickoff_front_and_half_flip`.
 RLBot agent: the 1-tick release now compares against `last_sent` (the controls applied on the previous frame, =
 training's `last_controls`) instead of the previous held choice. `indococo-rlbot --parity` starts with a scripted

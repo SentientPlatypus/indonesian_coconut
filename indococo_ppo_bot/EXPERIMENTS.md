@@ -5697,3 +5697,19 @@ kickoff flips 104/104; V2d 30-74 (28.8%), 16.2/min, 104/104. Trace: `/workspace/
 
 **Full run.** `exp_V2f` (nvme, symlinked), tmux `v2f`, `v2f_bin/full.sh`, started 07:50 UTC from V2d 75,542.6M,
 5B steps; the V2d flip baseline was copied from the smoke run (same binary and checkpoint).
+Stopped at ~08:02 UTC (2026-12-06 ~3:02 AM ET; last train.log write 08:01) after Chiefs' review of the smoke trace: inside the window, on flat ground
+with 4 wheels down and a flip available, the trigger zeroed the jump press (53 ticks, always 1 -> 0, never a dodge),
+so V2d's follow-up dashes after a landing were eaten. Killed by PID (launcher, `full.sh`; the trainer exited with
+them), GPU idle; `exp_V2f` is kept but not resumed.
+
+## V2f2: "delay, never drop" link trigger, smoke from V2d 75,542.6M (2026-12-06)
+
+**Trigger change.** Inside the armed window a jump + direction press (no `has_jumped`-with-flip pass-through) waits at
+most 2 physics ticks (`kV2fPressHoldTicks`, counted from the raw 0 -> 1 edge, `v2f_raw_age`) for the car to be
+link-ready (< 3 wheels, `has_jumped = false`, flip available, z < 150). Link-ready -> link dodge; still not ready after
+2 ticks -> the raw press goes out (normal jump, or dodge, as in V2d). A press held from before the window stays held.
+Host presses start on tick 0 or 1 of the 8-tick step (1-tick release), so a wait ends by tick 3 and never at a step's
+end. The no-dodge cost now needs the raw press to fail too (`V2eStep::armed_press_failed`: an armed press in the step
+and no armed rising edge reached the physics). Same rule in `dash_macro::link_jump(.., press_age)` (h2h / parity) and
+the RLBot agent (`PressAge`), deploy-r5. Everything else (rewards, setters, opponents, KL anchor, launcher, gates) is
+V2f's.

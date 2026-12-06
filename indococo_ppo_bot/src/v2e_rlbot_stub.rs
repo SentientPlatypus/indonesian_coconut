@@ -91,6 +91,11 @@ impl V2eStep {
     pub fn armed_press(&self, _c: usize) -> bool {
         false
     }
+
+    #[must_use]
+    pub fn armed_press_failed(&self, _c: usize) -> bool {
+        false
+    }
 }
 
 /// Field names match the trainer trace so `samples_from_trace` still compiles.

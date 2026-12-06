@@ -64,8 +64,8 @@ pub struct ChainDashParams {
     pub v2e_away_scale: f64,
     /// V2e: cost (reward units, before the chain_dash weight) on a step whose jump+direction choice produced no dodge.
     pub v2e_no_dodge_cost: f64,
-    /// V2f: charge `v2e_no_dodge_cost` only when the press was evaluated inside an armed link window (the windowed
-    /// trigger's `v2f_armed_press_seq` in the trace), never for a press outside it.
+    /// V2f: charge `v2e_no_dodge_cost` only when the press was evaluated inside an armed link window and (V2f2) none of
+    /// its armed ticks got an applied jump edge (`V2eStep::armed_press_failed`), never for a press outside it.
     pub v2f_no_dodge_armed_only: bool,
     /// V2f: flat bonus (reward units, before the weight) per settled 2nd+ link of a chain, on top of the net-gain pay.
     /// 0 = off. Paid only if the link's dodge started below `v2f_link_max_speed` and the link gained at least
@@ -690,7 +690,8 @@ impl StepReward for ChainDash {
                 .map(|(i, (x, c))| {
                     // small boost_waste-style cost: a jump+direction choice that produced no dodge in this step
                     let dodged = x.dodged;
-                    let armed = !p.v2f_no_dodge_armed_only || self.v2e.as_ref().is_some_and(|v| v.armed_press(i));
+                    // V2f2: only an armed press that also failed raw (no jump / dodge / link edge reached the physics).
+                    let armed = !p.v2f_no_dodge_armed_only || self.v2e.as_ref().is_some_and(|v| v.armed_press_failed(i));
                     let cost = if c.jump_dir_choice && !dodged && armed { p.v2e_no_dodge_cost } else { 0.0 };
                     (x.wavedash + x.links) * scale - cost
                 })

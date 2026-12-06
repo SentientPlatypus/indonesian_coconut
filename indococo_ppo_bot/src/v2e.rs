@@ -109,6 +109,15 @@ impl V2eStep {
         self.cars.get(c).is_some_and(|car| car.v2f_armed_press_seq != 0 && car.seq.wrapping_sub(car.v2f_armed_press_seq) < 8)
     }
 
+    /// V2f2: car `c` made an armed jump + direction press during the last decision and none of its armed press ticks
+    /// got an applied jump rising edge (no jump, dodge or link reached the physics: the raw press failed too, e.g. a
+    /// press held from before the window). The chain reward's no-dodge cost is charged only then.
+    #[must_use]
+    pub fn armed_press_failed(&self, c: usize) -> bool {
+        self.armed_press(c)
+            && self.cars.get(c).is_some_and(|car| car.v2f_armed_edge_seq == 0 || car.seq.wrapping_sub(car.v2f_armed_edge_seq) >= 8)
+    }
+
     /// The ticks of the last decision for car `c`, oldest first (at most 8).
     #[must_use]
     pub fn ticks(&self, c: usize) -> Vec<RgV2eSnap> {
@@ -175,6 +184,20 @@ mod tests {
         let t = V2eStep { cars: vec![c] }.ticks(0);
         let hs: Vec<f32> = t.iter().map(|s| s.hspeed).collect();
         assert_eq!(hs, (0..8).map(|k| k as f32).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn armed_press_failed_needs_no_edge_in_the_step() {
+        let mut c = RgV2eCar { seq: 100, v2f_armed_press_seq: 97, ..RgV2eCar::default() };
+        assert!(V2eStep { cars: vec![c] }.armed_press_failed(0), "armed press, no edge at all");
+        c.v2f_armed_edge_seq = 95;
+        assert!(!V2eStep { cars: vec![c] }.armed_press_failed(0), "edge in this step (seq 93..100): no cost");
+        c.v2f_armed_edge_seq = 90;
+        assert!(V2eStep { cars: vec![c] }.armed_press_failed(0), "edge in an older step does not");
+        c.v2f_armed_edge_seq = 99;
+        assert!(!V2eStep { cars: vec![c] }.armed_press_failed(0), "the press jumped / dodged: no cost");
+        c.v2f_armed_press_seq = 80;
+        assert!(!V2eStep { cars: vec![c] }.armed_press_failed(0), "no armed press this step");
     }
 }
 

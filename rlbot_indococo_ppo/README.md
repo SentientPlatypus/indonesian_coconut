@@ -20,8 +20,13 @@ controls (kickoff flips, ground flips and half-flips work as in V2d). The
 1-tick jump release compares against the controls the agent sent on the
 previous frame (what the physics applied). `--parity` now starts with a
 scripted gate (kickoff flip, ground front flip, half-flip, aerial dodge,
-chain entry) that requires trainer and agent controls (two packets per
-frame) to match on every tick.
+chain entry, a fresh press on 4 wheels inside the window) that requires
+trainer and agent controls (two packets per frame) to match on every tick.
+
+V2f2 (deploy-r5): inside the window a jump + direction press waits at
+most 2 physics frames for the car to rock onto fewer than 3 wheels (then
+it fires as a link dodge); if it doesn't, the raw press goes out (a normal
+jump or dodge, as in V2d). A press is never turned into nothing.
 
 To try a checkpoint, paste the `.bpk` into `weights/` and restart the
 bot. No flags.

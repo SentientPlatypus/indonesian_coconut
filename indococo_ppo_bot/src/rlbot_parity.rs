@@ -110,14 +110,23 @@ fn state(arena: &Arena) -> GameState {
 /// the previous step's held controls = RocketGPU `last_controls`, which keeps the host input), then the V2f windowed
 /// link trigger (RocketGPU `StepEnvPreTickCar`; rising edge vs the jump actually applied last tick = stock RocketSim
 /// `prev_controls` here) with this car's link window.
-fn train_applied(held: CarControls, prev_held: &CarControls, st: &CarState, decide: bool, win: &rlgymppo_rlbot::dash_macro::LinkWindow) -> CarControls {
+fn train_applied(
+    held: CarControls,
+    prev_held: &CarControls,
+    st: &CarState,
+    decide: bool,
+    win: &rlgymppo_rlbot::dash_macro::LinkWindow,
+    age: &mut rlgymppo_rlbot::dash_macro::PressAge,
+) -> CarControls {
     use rlgymppo_rlbot::dash_macro as dm;
     let mut a = held;
     if decide && dm::enabled() && dm::wants_release(prev_held, &held, st) {
         a.jump = false;
     }
+    // V2f2: the kernel's raw press age counts the host input after the release, every tick.
+    let press_age = age.tick(a.jump);
     if dm::link_trigger_enabled() && dm::link_candidate(&a) {
-        a.jump = dm::link_jump(&a, st, st.prev_controls().jump, win.armed());
+        a.jump = dm::link_jump(&a, st, st.prev_controls().jump, win.armed(), press_age);
     }
     a
 }
@@ -181,6 +190,7 @@ fn one_pass(seconds: usize, deploy: bool, dup: usize, lag: usize, seed: u64) -> 
     };
     let mut prev: [CarState; 2] = [*arena.get_car_state(0), *arena.get_car_state(1)];
     let mut win = [rlgymppo_rlbot::dash_macro::LinkWindow::default(); 2];
+    let mut ages = [rlgymppo_rlbot::dash_macro::PressAge::default(); 2];
     let ticks = seconds * 120;
     // Input latency: the controls the agent pushes for packet t reach the physics `lag` ticks later.
     let mut in_flight: std::collections::VecDeque<CarControls> = std::collections::VecDeque::new();
@@ -226,18 +236,21 @@ fn one_pass(seconds: usize, deploy: bool, dup: usize, lag: usize, seed: u64) -> 
         }
         // Link-trigger readiness on the agent's shadow state vs the true state (car 1).
         if let Some(sh) = bot.0.shadow_arena_car(1) {
-            let probe = CarControls { jump: true, pitch: -1.0, ..CarControls::DEFAULT };
-            let truth = rlgymppo_rlbot::dash_macro::link_jump(&probe, arena.get_car_state(1), false, true);
-            let shadow = rlgymppo_rlbot::dash_macro::link_jump(&probe, sh, false, true);
+            // The link-ready condition of `dash_macro::link_jump` (V2f2 never drops, so readiness is what can differ).
+            let ready = |s: &CarState| {
+                let w = s.wheels_with_contact().iter().filter(|w| w.is_some()).count();
+                w < 3 && !s.has_jumped && !s.has_flipped && !s.has_double_jumped && !s.is_demoed && s.phys.pos.z < 150.0
+            };
+            let (truth, shadow) = (ready(arena.get_car_state(1)), ready(sh));
             pass.link_ticks += 1;
             pass.link_ready_diff += usize::from(truth != shadow);
         }
-        let c0 = train_applied(held[0], &prev_held[0], arena.get_car_state(0), decide, &win[0]);
+        let c0 = train_applied(held[0], &prev_held[0], arena.get_car_state(0), decide, &win[0], &mut ages[0]);
         let c1 = if deploy {
             in_flight.push_back(bot.0.last_sent());
             if in_flight.len() > lag { in_flight.pop_front().unwrap_or_default() } else { CarControls::default() }
         } else {
-            train_applied(held[1], &prev_held[1], arena.get_car_state(1), decide, &win[1])
+            train_applied(held[1], &prev_held[1], arena.get_car_state(1), decide, &win[1], &mut ages[1])
         };
         arena.set_car_controls(0, c0);
         arena.set_car_controls(1, c1);
@@ -261,6 +274,7 @@ fn one_pass(seconds: usize, deploy: bool, dup: usize, lag: usize, seed: u64) -> 
             arena.reset_to_random_kickoff(None);
             prev = [*arena.get_car_state(0), *arena.get_car_state(1)];
             win = Default::default();
+            ages = Default::default();
         }
     }
     pass
@@ -301,6 +315,14 @@ fn script_gate() -> (usize, Vec<(usize, f32)>) {
     seg(c(1.0, 0.0, 0.0, false, false), 5);
     seg(c(1.0, -1.0, 0.0, true, false), 8);
     seg(c(1.0, 0.0, 0.0, false, false), 10);
+    // V2f2: wavedash, then a fresh jump + forward press on 4 wheels inside the window (wait <= 2 ticks, then raw)
+    seg(c(1.0, 0.0, 0.0, true, false), 1);
+    seg(c(1.0, -1.0, 0.0, true, false), 1);
+    seg(c(1.0, 0.0, 0.0, false, false), 6);
+    seg(c(1.0, -1.0, 0.0, true, false), 1);
+    seg(c(1.0, 0.0, 0.0, false, false), 1);
+    seg(c(1.0, -1.0, 0.0, true, false), 1);
+    seg(c(1.0, 0.0, 0.0, false, false), 10);
     let mk = || {
         let mut a = Arena::new(GameMode::Soccar);
         a.add_car(Team::Blue, CarBodyConfig::OCTANE);
@@ -314,6 +336,7 @@ fn script_gate() -> (usize, Vec<(usize, f32)>) {
     let mut bot = Bot::new(1, ControllableInfo { index: 1, identifier: IDS[1] }, Arc::new(mc.clone()), Arc::new(FieldInfo::default()), &mut queue);
     bot.0.set_script(script.iter().copied());
     let mut win = rlgymppo_rlbot::dash_macro::LinkWindow::default();
+    let mut age = rlgymppo_rlbot::dash_macro::PressAge::default();
     let (mut held, mut prev_held) = (CarControls::default(), CarControls::default());
     let ticks = script.len() * TICK_SKIP as usize;
     let mut dodges = Vec::new();
@@ -328,7 +351,7 @@ fn script_gate() -> (usize, Vec<(usize, f32)>) {
         let pk = packet(&ad, &mc, t as u32);
         bot.tick(&pk, &mut queue);
         bot.tick(&pk, &mut queue);
-        let ct = train_applied(held, &prev_held, at.get_car_state(1), decide, &win);
+        let ct = train_applied(held, &prev_held, at.get_car_state(1), decide, &win, &mut age);
         let cd = bot.0.last_sent();
         assert_eq!(key(&ct), key(&cd), "V2f control parity: tick {t} (decision {}) trainer {ct:?} vs RLBot {cd:?}", t / 8);
         let before = at.get_car_state(1).has_flipped;
