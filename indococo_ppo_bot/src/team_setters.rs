@@ -1673,5 +1673,41 @@ mod v2d_setter_tests {
         let o: crate::rewards::RewardConfig = toml::from_str(include_str!("../experiments/v2e.toml")).expect("v2e.toml");
         assert_eq!(o.weights.air_dribble_carry, 0.0, "V2e itself unchanged");
     }
+
+    /// V2f templates: chain setters 0.20 (mid_chain 0.10), low_air_turn / low_boost_live gone, every other setter as
+    /// train_v2e_ad.toml (listed sum 1.01, normalized at load). v2f.toml = v2e_ad.toml with chain_dash 80 and the v2f
+    /// keys; air-dribble reward kept.
+    #[test]
+    fn v2f_templates() {
+        let fill = |t: &str| {
+            let mut text = t.to_string();
+            for (k, v) in [("@RUN@", "/tmp/x"), ("@ITERATIONS@", "1"), ("@WARM@", "0"), ("@HOLD@", "0"), ("@KEEP@", "3")] {
+                text = text.replace(k, v);
+            }
+            text
+        };
+        let parse = |t: &str| -> Vec<crate::setters::WeightedSetter> {
+            let v: toml::Value = toml::from_str(&fill(t)).expect("train toml");
+            v["state_setters"].clone().try_into().expect("state_setters")
+        };
+        let new = parse(include_str!("../experiments/train_v2f.toml"));
+        let old = parse(include_str!("../experiments/train_v2e_ad.toml"));
+        let w = |l: &[crate::setters::WeightedSetter], k: &str| l.iter().filter(|s| s.kind.label() == k).map(|s| s.weight).sum::<f32>();
+        assert!((w(&new, "chain_dash") - 0.20).abs() < 1e-6, "{}", w(&new, "chain_dash"));
+        assert_eq!((w(&new, "low_air_turn"), w(&new, "low_boost_live")), (0.0, 0.0));
+        let total: f32 = new.iter().map(|s| s.weight).sum();
+        assert!((total - 1.01).abs() < 1e-5, "{total}");
+        for k in ["kickoff", "aerial_defense", "air_dribble_roof", "air_near_ball", "aerial_pass", "two_v_one", "replay", "recovery"] {
+            assert!((w(&new, k) - w(&old, k)).abs() < 1e-6, "{k} changed");
+        }
+        let r: crate::rewards::RewardConfig = toml::from_str(include_str!("../experiments/v2f.toml")).expect("v2f.toml");
+        let o: crate::rewards::RewardConfig = toml::from_str(include_str!("../experiments/v2e_ad.toml")).expect("v2e_ad.toml");
+        assert_eq!((r.weights.chain_dash, o.weights.chain_dash), (80.0, 40.0));
+        let c = &r.chain_dash;
+        assert_eq!((c.v2e_wavedash_scale, c.v2f_link_bonus, c.v2f_link_bonus_cap, c.v2f_no_dodge_armed_only), (0.375, 0.5, 6.0, true));
+        assert_eq!((c.v2f_link_min_gain, c.v2f_link_max_speed, c.v2f_clawback_drop, c.v2e_no_dodge_cost), (50.0, 2200.0, 200.0, 0.001));
+        assert_eq!(r.weights.air_dribble_carry, o.weights.air_dribble_carry);
+        assert_eq!(r.weights.goal, o.weights.goal);
+    }
 }
 

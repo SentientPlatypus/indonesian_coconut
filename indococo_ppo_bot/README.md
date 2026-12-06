@@ -195,6 +195,44 @@ V2 is one policy for 1v1 / 2v2 / 3v3 (obs270 = team-ext + prediction obs, the 90
 the same 2048-2048-1024-1024 MLP and plain critic as TM13), trained on the RocketGPU simulator. EXPERIMENTS.md "V2" has
 the run notes and numbers.
 
+**V2f windowed link trigger (built 2026-12-06; EXPERIMENTS.md "V2f").** V2e's trigger was on for every jump + direction
+choice, so it ate kickoff flips, front flips from flat ground, half-flips and dodges after a jump (it only pressed with
+`has_jumped = false` and < 3 wheels). V2f arms it only within 36 ticks (0.3 s) of a dash landing:
+- RocketGPU (`v2/patches/rocketgpu-v2f-window.patch`, layered on the v2e patches): `V2eRecordTick` keeps per car
+  `v2f_dodge_air` (a dodge started since the last floor contact) and `v2f_dash_land_seq` (the tick a dodging car got
+  >= 3 floor wheels back). `StepEnvPreTickCar`: a jump + direction choice is armed when the car's team bit is in
+  `cfg.v2e_link_trigger` and `v2e_seq - v2f_dash_land_seq < 36`; then (and records `v2f_armed_press_seq`) jump passes
+  through if `has_jumped` with the flip left (aerial dodge), else the old link rule (release until < 3 wheels,
+  `has_jumped = false`, flip available, z < 150; a press whose window never opens is dropped). Unarmed: raw controls.
+  `cfg.v2e_link_trigger` is a team mask (env -> 3; `Arena::v2f_set_link_teams(mask)` sets it for arenas created next on
+  the thread); `rg_v2e_cars` exposes `v2f_dash_land_seq` / `v2f_armed_press_seq`.
+- Host: the V2 1-tick release (`dash_macro::release`) runs for every car again (V2e skipped link candidates).
+  `dash_macro::link_jump(chosen, st, prev_jump, armed)` is the CPU mirror; RLBot `LinkWindow` (fork
+  `rlgymppo-rlbot/src/dash_macro.rs`, floor = wheel hit normal z > 0.5) tracks the window per frame in `agent.rs`;
+  `--parity` (`src/rlbot_parity.rs`) replays training's release + windowed trigger.
+- h2h (`train.rs h2h_worker`): per arena mask = the 348-wide sides only (`h2h_link_side`), so V2d / TM13 play their
+  normal controls. New h2h counters (`h2h_counters::FlipCounter`, slots 69-76): `dodges_per_car_min_{a,b}`,
+  `kickoff_flip_rate_{a,b}` (car-kickoffs with a dodge before the first touch), `half_flips_per_car_min_{a,b}` (dodge
+  then grounded facing reversed, dot < -0.7, within 15 steps).
+- Reward (`v2f.toml`): chain_dash 80, lone wavedash x0.375 (= 75% of V2d's pay), flat link bonus `v2f_link_bonus` 0.5
+  per 2nd+ link (cap 6, gain >= 50 uu/s, < 2200 at the link, chain start < 1600, clawback if the chain ends > 200 uu/s
+  below entry), no-dodge cost only for a press failing inside an armed window (`V2eStep::armed_press`).
+- Launcher `experiments/v2f_launch.sh`: KL anchor (V2d) held at 0.1 until +0.5B (T0 shifted), then halves every
+  200M; V2d flip baseline once (`logs/v2d_flip_baseline.json`); after each mid-eval, dodges/min < 70% of V2d's writes
+  `PAUSED` and stops.
+Tests: `env::tests::v2f_unarmed_flips_are_raw` (kickoff flip, 4-wheel front flip, half-flip: one dodge each, trace
+identical with the trigger off), `v2f_armed_window_aerial_dodge_and_flat_drop`, `v2f_link_trigger_chain_link_in_window`,
+`chain_dash::v2f_link_bonus_guards_cap_and_clawback`, `h2h_counters::flip_counter_kickoff_front_and_half_flip`.
+RLBot agent: the 1-tick release now compares against `last_sent` (the controls applied on the previous frame, =
+training's `last_controls`) instead of the previous held choice. `indococo-rlbot --parity` starts with a scripted
+control gate (`script_gate`: kickoff flip, ground front flip, half-flip, aerial dodge, chain entry; `Bot::set_script`
+replaces the policy) that requires identical applied controls trainer vs agent (2 packets per frame) on every tick.
+Per-tick trace: `indococo-train trace-v2f <ckpt A> <ckpt B> <out.csv> <decisions>` (one kickoff game at a time on the
+RocketGPU CPU arena, the trainer's step split per tick; one CSV row per car per tick with raw / released / applied
+controls, kernel window state and car state; columns `TRACE_V2F_COLS`).
+Known limits: the kernel window is not cleared on a state reset (<= 36 ticks of stale arming); RLBot counts any upward
+contact as a floor wheel.
+
 **Sources.** On this branch the fork crates and the simulator are patched local copies under `third_party/` (git-ignored),
 not cargo git deps. `v2/setup_third_party.sh` (idempotent, never deletes) builds them:
 
@@ -241,6 +279,8 @@ phase 2 (experiments/v2_launch.sh, tmux `v2`; START_CK default TM13)
   learn: PPO + KL(phase-1 actor || pi) (RLGYMPPO_KL_ANCHOR*, coef halves every KL_HALF steps)
   every 100M: checkpoint -> h2h vs TM13 1v1/2v2/3v3 -> logs/mid.jsonl; logs/run_config.jsonl = env + toml hashes per chunk
 
+V2f (experiments/v2f_launch.sh): the V2e pipeline with the trigger armed only 0.3 s after a dash landing (kernel
+window state in WheelRuntimeState), h2h arming only 348-wide sides, flip counters in the h2h JSON -> mid.jsonl -> dodge gate.
 V2e (experiments/v2e_launch.sh): same phase-2 pipeline. Differences in the data path: the RocketGPU tick applies the
 in-step link trigger before each physics tick (`INDOCOCO_V2E_LINK_TRIGGER=1`); the 8-tick per-car trace (wheel contacts,
 flip flags) feeds the V2e chain reward on the CPU; obs rows are 348 wide (270 + 78 V2e columns); init = a V2d checkpoint

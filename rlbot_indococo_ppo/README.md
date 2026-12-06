@@ -12,6 +12,17 @@ in-step link trigger. The pack binary reads the actor's input width: a
 link trigger on, with no flags. The display name, loadout and other
 cosmetics are unchanged.
 
+V2f (2026-12-06): the link trigger is windowed. It is armed only for
+0.3 s (36 physics frames) after a dash landing (a dodge, then 3+ wheels
+back on the floor, tracked on the shadow sim). Outside that window, and
+for a dodge after a jump with the flip left, the agent sends the raw
+controls (kickoff flips, ground flips and half-flips work as in V2d). The
+1-tick jump release compares against the controls the agent sent on the
+previous frame (what the physics applied). `--parity` now starts with a
+scripted gate (kickoff flip, ground front flip, half-flip, aerial dodge,
+chain entry) that requires trainer and agent controls (two packets per
+frame) to match on every tick.
+
 To try a checkpoint, paste the `.bpk` into `weights/` and restart the
 bot. No flags.
 

@@ -1,0 +1,259 @@
+diff -ruN -x target -x '.v2*' -x '*.rej' -x '*.orig' RocketGPU/include/rocketgpu/detail/step/arena_geometry.hpp /workspace/v2wt/indococo_ppo_bot/third_party/RocketGPU/include/rocketgpu/detail/step/arena_geometry.hpp
+--- RocketGPU/include/rocketgpu/detail/step/arena_geometry.hpp	2026-12-03 22:55:45.396482531 -0500
++++ RocketGPU/include/rocketgpu/detail/step/arena_geometry.hpp	2026-12-06 01:11:41.346725842 -0500
+@@ -1555,6 +1555,9 @@
+     float forward_speed = 0.0f;  // vel . forward (uu/s), for the toward-play gate
+ };
+ constexpr int kV2eRing = 8;
++// V2f: the link trigger is armed for this many ticks after a dash landing (0.3 s at 120 Hz), the chain reward's
++// `[chain_dash] v2e_link_window_s` (indococo_bot rewards/chain_dash.rs) and `dash_macro::V2F_LINK_WINDOW_TICKS`.
++constexpr uint32_t kV2fLinkWindowTicks = 36;
+ 
+ struct WheelRuntimeState {
+     int32_t event_world_ids[4] = {-1, -1, -1, -1};
+@@ -1596,6 +1599,19 @@
+     float v2e_contact_normal[3] = {0.0f, 0.0f, 0.0f};
+     uint32_t v2e_seq = 0;  // ticks recorded into v2e_ring
+     V2eTickSnap v2e_ring[kV2eRing] = {};
++    // V2f windowed link trigger (appended): v2e_seq after the last dash landing (a floor landing, >= 3 floor wheels,
++    // after a dodge since the previous floor contact; 0 = none), v2e_seq + 1 at the last tick the trigger saw a
++    // jump + direction press while armed (0 = none), and "dodged since the last floor contact".
++    uint32_t v2f_dash_land_seq = 0;
++    uint32_t v2f_armed_press_seq = 0;
++    uint8_t v2f_dodge_air = 0;
++    // jump bit the physics applied on the last tick (after the trigger; RocketGPU's car.last_controls keeps the
++    // host input, so the trigger's rising edge is measured against this).
++    uint8_t v2f_prev_jump = 0;
++    // 1 = the trigger changed the jump bit on the last tick; the next pre-tick writes the applied bit into
++    // car.last_controls.jump so the physics' jump / flip rising edge sees what was applied.
++    uint8_t v2f_overrode = 0;
++    uint8_t v2f_pad[1] = {0};
+ };
+ 
+ struct KickoffSettledRow {
+diff -ruN -x target -x '.v2*' -x '*.rej' -x '*.orig' RocketGPU/include/rocketgpu/detail/step/env_step.hpp /workspace/v2wt/indococo_ppo_bot/third_party/RocketGPU/include/rocketgpu/detail/step/env_step.hpp
+--- RocketGPU/include/rocketgpu/detail/step/env_step.hpp	2026-12-04 13:13:37.118033283 -0500
++++ RocketGPU/include/rocketgpu/detail/step/env_step.hpp	2026-12-06 01:12:00.466910103 -0500
+@@ -6882,17 +6882,45 @@
+     const bool respawned =
+         StepEnvPreTickCarStart(env_idx, i, cfg, teams, cars, env, respawn_slot_overrides, seed, car_cfg, spawn_rot);
+     CalTickStartLimitAndQuantizeCar(cars[env_idx * cfg.max_cars_per_env + i], cfg.mutator);
+-    // V2e in-step link trigger: for a jump + dodge-direction choice, hold jump released until the first tick where the
+-    // car has < 3 wheels in contact, has_jumped == false and the flip is available (low, z < 150), then press it, so the
+-    // jump rising edge lands inside the 8-tick step. Any pitch sign (backward / sideways links).
+-    if (cfg.v2e_link_trigger && controls.jump &&
++    // V2f windowed link trigger (cfg.v2e_link_trigger = team mask, bit 0 Blue / bit 1 Orange): only armed within
++    // kV2fLinkWindowTicks of this car's last dash landing. Outside the window every input passes through raw (V2d).
++    // Inside it, a jump + dodge-direction choice with the car's jump already used but its flip left also passes
++    // through (aerial dodge); otherwise jump is held released until the first tick where the car has < 3 wheels in
++    // contact, has_jumped == false and the flip is available (low, z < 150), then pressed (rising edge inside the
++    // 8-tick step); if that never happens the press is dropped. Mirrors rlgymppo `dash_macro::link_jump`.
++    // RocketGPU's car.last_controls is the host input (PostTickCar); after a tick where the trigger changed the jump
++    // bit, put the applied bit back so this tick's jump / flip press edge (and the trigger's own) match RocketSim.
++    if (cfg.v2e_link_trigger != 0 && wheel_runtime_state != nullptr && wheel_runtime_state->v2f_overrode) {
++        CarRefT oc = cars[env_idx * cfg.max_cars_per_env + i];
++        CarControls last = oc.last_controls;
++        last.jump = wheel_runtime_state->v2f_prev_jump;
++        oc.last_controls = last;
++        wheel_runtime_state->v2f_overrode = 0;
++    }
++    const uint8_t v2f_in_jump = controls.jump ? 1 : 0;
++    if (cfg.v2e_link_trigger != 0 && wheel_runtime_state != nullptr && controls.jump &&
+         (controls.pitch < 0.0f ? -controls.pitch : controls.pitch) + (controls.yaw < 0.0f ? -controls.yaw : controls.yaw) + (controls.roll < 0.0f ? -controls.roll : controls.roll) >= 0.5f) {
+-        CarRefT lc = cars[env_idx * cfg.max_cars_per_env + i];
+-        const int lw = static_cast<int>(lc.wheels_with_contact[0] != 0) + static_cast<int>(lc.wheels_with_contact[1] != 0) +
+-                       static_cast<int>(lc.wheels_with_contact[2] != 0) + static_cast<int>(lc.wheels_with_contact[3] != 0);
+-        const bool link_ready = lw < 3 && !lc.has_jumped && !lc.has_flipped && !lc.has_double_jumped &&
+-                                !lc.is_demoed && lc.pos.z < 150.0f;
+-        controls.jump = (link_ready && !lc.last_controls.jump) ? 1 : 0;
++        const uint8_t team_bit = static_cast<uint8_t>(1u << static_cast<uint8_t>(teams[env_idx * cfg.max_cars_per_env + i]));
++        WheelRuntimeState& lwr = *wheel_runtime_state;
++        const bool armed = (cfg.v2e_link_trigger & team_bit) != 0 && lwr.v2f_dash_land_seq != 0 &&
++                           lwr.v2e_seq - lwr.v2f_dash_land_seq < kV2fLinkWindowTicks;
++        if (armed) {
++            lwr.v2f_armed_press_seq = lwr.v2e_seq + 1;
++            CarRefT lc = cars[env_idx * cfg.max_cars_per_env + i];
++            const bool flip_left = lc.has_jumped && !lc.has_flipped && !lc.has_double_jumped && !lc.is_demoed &&
++                                   lc.air_time_since_jump < 1.25f;
++            if (!flip_left) {
++                const int lw = static_cast<int>(lc.wheels_with_contact[0] != 0) + static_cast<int>(lc.wheels_with_contact[1] != 0) +
++                               static_cast<int>(lc.wheels_with_contact[2] != 0) + static_cast<int>(lc.wheels_with_contact[3] != 0);
++                const bool link_ready = lw < 3 && !lc.has_jumped && !lc.has_flipped && !lc.has_double_jumped &&
++                                        !lc.is_demoed && lc.pos.z < 150.0f;
++                controls.jump = (link_ready && !lc.last_controls.jump) ? 1 : 0;
++            }
++        }
++    }
++    if (wheel_runtime_state != nullptr) {
++        wheel_runtime_state->v2f_prev_jump = controls.jump ? 1 : 0;
++        if (wheel_runtime_state->v2f_prev_jump != v2f_in_jump) wheel_runtime_state->v2f_overrode = 1;
+     }
+     StepEnvPreTickCarFinish(env_idx, i, cfg, cars, tc, controls, car_cfg, wheel_runtime_state, respawned,
+                             spawn_rot);
+@@ -6955,6 +6983,24 @@
+     }
+     s.wheel_contact = contact;
+     s.wheel_floor = floor;
++    // V2f link window: a dash landing = the first tick with >= 3 floor wheels after a dodge (internal has_flipped seen
++    // while off the floor). Read by the pre-tick link trigger (StepEnvPreTickCar).
++    {
++        const auto floor_n = [](uint8_t m) {
++            return static_cast<int>((m & 1u) != 0) + static_cast<int>((m & 2u) != 0) + static_cast<int>((m & 4u) != 0) +
++                   static_cast<int>((m & 8u) != 0);
++        };
++        const bool on_floor = floor_n(floor) >= 3;
++        const bool prev_floor = w.v2e_seq > 0 && floor_n(w.v2e_ring[(w.v2e_seq - 1) % kV2eRing].wheel_floor) >= 3;
++        if (car.is_demoed) {
++            w.v2f_dodge_air = 0;
++            w.v2f_dash_land_seq = 0;
++        } else {
++            if (!on_floor && car.has_flipped) w.v2f_dodge_air = 1;
++            if (on_floor && !prev_floor && w.v2f_dodge_air) w.v2f_dash_land_seq = w.v2e_seq + 1;
++            if (on_floor) w.v2f_dodge_air = 0;
++        }
++    }
+     s.flip_time = car.flip_time;
+     s.hspeed = sqrtf(car.vel.x * car.vel.x + car.vel.y * car.vel.y);
+     s.boost = car.boost;
+diff -ruN -x target -x '.v2*' -x '*.rej' -x '*.orig' RocketGPU/include/rocketgpu/rocketgpu.h /workspace/v2wt/indococo_ppo_bot/third_party/RocketGPU/include/rocketgpu/rocketgpu.h
+--- RocketGPU/include/rocketgpu/rocketgpu.h	2026-12-04 13:13:27.721942733 -0500
++++ RocketGPU/include/rocketgpu/rocketgpu.h	2026-12-06 00:28:35.637901253 -0500
+@@ -906,7 +906,8 @@
+     // Set by BatchSim from an ArenaLayout whose goals or spawns differ from the official arena's; null: official.
+     // BatchSim rejects a config that has it set: pass the layout again instead of a config() copy alone.
+     const detail::ArenaRules* arena_rules = nullptr;
+-    // V2e in-step link trigger (INDOCOCO_V2E_LINK_TRIGGER=1): see StepEnvPreTickCar.
++    // V2e/V2f in-step link trigger, team mask (bit 0 Blue, bit 1 Orange; INDOCOCO_V2E_LINK_TRIGGER=1 -> 3): see
++    // StepEnvPreTickCar.
+     uint8_t v2e_link_trigger = 0;
+ };
+ 
+diff -ruN -x target -x '.v2*' -x '*.rej' -x '*.orig' RocketGPU/include/rocketgpu/rocketsim_compat.h /workspace/v2wt/indococo_ppo_bot/third_party/RocketGPU/include/rocketgpu/rocketsim_compat.h
+--- RocketGPU/include/rocketgpu/rocketsim_compat.h	2026-12-01 02:07:29.710540207 -0500
++++ RocketGPU/include/rocketgpu/rocketsim_compat.h	2026-12-06 00:28:35.637901253 -0500
+@@ -37,6 +37,9 @@
+ };
+ 
+ RotMat RotMatFromQuat(const Quat& q);
++// V2f: link-trigger team mask (bit 0 Blue, bit 1 Orange) for Arenas created later on the calling thread; -1 (default)
++// = INDOCOCO_V2E_LINK_TRIGGER=1 -> both teams, else none. Lets an h2h eval arm the trigger for one side only.
++void SetV2eLinkTeamsForNewArenas(int mask);
+ Quat QuatFromRotMat(const RotMat& m);
+ 
+ void SeedCarBasisFromRotMat(CarState& s, const RotMat& m);
+diff -ruN -x target -x '.v2*' -x '*.rej' -x '*.orig' RocketGPU/rust/shim/shim.cpp /workspace/v2wt/indococo_ppo_bot/third_party/RocketGPU/rust/shim/shim.cpp
+--- RocketGPU/rust/shim/shim.cpp	2026-12-03 23:03:34.669004898 -0500
++++ RocketGPU/rust/shim/shim.cpp	2026-12-06 01:00:50.220544775 -0500
+@@ -1030,6 +1030,8 @@
+ // ---------------------------------------------------------------------------------------------------------------
+ // V2e: per-car suspension compression, contact normal and per-tick trace.
+ // ---------------------------------------------------------------------------------------------------------------
++void rg_v2f_set_link_teams(int mask) { rocketgpu::compat::SetV2eLinkTeamsForNewArenas(mask); }
++
+ int rg_v2e_cars(RgArena* arena, RgV2eCar* out, uint32_t n) {
+     int result = 0;
+     const int rc = Guard([&] {
+@@ -1050,6 +1052,9 @@
+             for (int k = 0; k < 4; ++k) o.susp_comp_uu[k] = w.v2e_susp_comp_uu[k];
+             for (int k = 0; k < 3; ++k) o.contact_normal[k] = w.v2e_contact_normal[k];
+             o.seq = w.v2e_seq;
++            o.v2f_dash_land_seq = w.v2f_dash_land_seq;
++            o.v2f_armed_press_seq = w.v2f_armed_press_seq;
++            o.v2f_applied_jump = w.v2f_prev_jump;
+             for (int t = 0; t < 8; ++t) {
+                 o.ring[t].reported_has_flipped = w.v2e_ring[t].reported_has_flipped;
+                 o.ring[t].demoed = w.v2e_ring[t].demoed;
+diff -ruN -x target -x '.v2*' -x '*.rej' -x '*.orig' RocketGPU/rust/shim/shim.h /workspace/v2wt/indococo_ppo_bot/third_party/RocketGPU/rust/shim/shim.h
+--- RocketGPU/rust/shim/shim.h	2026-12-03 22:55:45.396482531 -0500
++++ RocketGPU/rust/shim/shim.h	2026-12-06 01:00:50.220544775 -0500
+@@ -108,7 +108,12 @@
+     float contact_normal[3];
+     uint32_t seq;      // ticks recorded since this arena was created (ring index = (seq - 1) % 8)
+     RgV2eSnap ring[8];
++    uint32_t v2f_dash_land_seq;    // V2f: seq after the last dash landing (0 = none)
++    uint32_t v2f_armed_press_seq;  // V2f: seq of the last tick with a jump + direction press while armed (0 = none)
++    uint32_t v2f_applied_jump;     // V2f: jump bit the physics applied on the last tick (after the trigger)
+ };
++/* V2f: link-trigger team mask for arenas created later on this thread (-1 = env default). */
++void rg_v2f_set_link_teams(int mask);
+ /* Fills out[0..n) with arena slots in slot order (n <= 8). Returns the number filled, -1 on error. */
+ int rg_v2e_cars(RgArena* arena, RgV2eCar* out, uint32_t n);
+ }
+diff -ruN -x target -x '.v2*' -x '*.rej' -x '*.orig' RocketGPU/rust/src/ffi.rs /workspace/v2wt/indococo_ppo_bot/third_party/RocketGPU/rust/src/ffi.rs
+--- RocketGPU/rust/src/ffi.rs	2026-12-03 22:55:45.400482569 -0500
++++ RocketGPU/rust/src/ffi.rs	2026-12-06 01:00:50.220544775 -0500
+@@ -221,6 +221,7 @@
+ 
+     // V2e (shim.h RgV2eCar)
+     pub fn rg_v2e_cars(arena: *mut RgArena, out: *mut RgV2eCar, n: u32) -> c_int;
++    pub fn rg_v2f_set_link_teams(mask: c_int);
+ }
+ 
+ /// V2e: one physics tick of one car (v3 wheel order bitmasks).
+@@ -245,4 +246,10 @@
+     pub contact_normal: [f32; 3],
+     pub seq: u32,
+     pub ring: [RgV2eSnap; 8],
++    /// V2f: `seq` after the last dash landing (0 = none).
++    pub v2f_dash_land_seq: u32,
++    /// V2f: `seq` of the last tick on which the trigger saw a jump + direction press while armed (0 = none).
++    pub v2f_armed_press_seq: u32,
++    /// V2f: jump bit the physics applied on the last tick (after the link trigger; 0 / 1).
++    pub v2f_applied_jump: u32,
+ }
+diff -ruN -x target -x '.v2*' -x '*.rej' -x '*.orig' RocketGPU/rust/src/lib.rs /workspace/v2wt/indococo_ppo_bot/third_party/RocketGPU/rust/src/lib.rs
+--- RocketGPU/rust/src/lib.rs	2026-12-03 23:14:33.960958577 -0500
++++ RocketGPU/rust/src/lib.rs	2026-12-06 00:28:35.641901292 -0500
+@@ -968,6 +968,12 @@
+         out
+     }
+ 
++    /// V2f: link-trigger team mask (bit 0 Blue, bit 1 Orange) for arenas created later on the calling thread; -1 =
++    /// the `INDOCOCO_V2E_LINK_TRIGGER` default (1 -> both teams). An existing arena keeps its mask.
++    pub fn v2f_set_link_teams(mask: i32) {
++        unsafe { ffi::rg_v2f_set_link_teams(mask) }
++    }
++
+     /// Steps one tick and returns its events.
+     pub fn step_tick(&mut self) -> &[ArenaEvent] {
+         let mut count = 0;
+diff -ruN -x target -x '.v2*' -x '*.rej' -x '*.orig' RocketGPU/src/cpu_ispc/rg_types.isph /workspace/v2wt/indococo_ppo_bot/third_party/RocketGPU/src/cpu_ispc/rg_types.isph
+--- RocketGPU/src/cpu_ispc/rg_types.isph	2026-12-03 22:55:45.396482531 -0500
++++ RocketGPU/src/cpu_ispc/rg_types.isph	2026-12-06 01:11:41.342725803 -0500
+@@ -278,4 +278,10 @@
+     float v2e_contact_normal[3];
+     int32 v2e_seq;
+     V2eTickSnap v2e_ring[8];
++    int32 v2f_dash_land_seq;
++    int32 v2f_armed_press_seq;
++    uint8 v2f_dodge_air;
++    uint8 v2f_prev_jump;
++    uint8 v2f_overrode;
++    uint8 v2f_pad[1];
+ };
+diff -ruN -x target -x '.v2*' -x '*.rej' -x '*.orig' RocketGPU/src/rocketsim_compat.cpp /workspace/v2wt/indococo_ppo_bot/third_party/RocketGPU/src/rocketsim_compat.cpp
+--- RocketGPU/src/rocketsim_compat.cpp	2026-12-04 13:13:27.721942733 -0500
++++ RocketGPU/src/rocketsim_compat.cpp	2026-12-06 00:28:35.637901253 -0500
+@@ -20,6 +20,10 @@
+ 
+ namespace rocketgpu {
+ namespace compat {
++namespace {
++thread_local int g_v2e_link_teams = -1;
++}
++void SetV2eLinkTeamsForNewArenas(int mask) { g_v2e_link_teams = mask; }
+ RotMat RotMatFromQuat(const Quat& q) {
+     const float n = std::sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
+     const float s = (n > 0.0f) ? (1.0f / n) : 1.0f;
+@@ -112,9 +116,9 @@
+     cfg.enable_demos = 1;
+     cfg.enable_car_car_collisions = 1;
+     {
+-        // V2e link trigger: read once per process.
++        // V2e/V2f link trigger team mask: env read once per process (both teams), or this thread's override (V2f).
+         static const bool v2e_link = [] { const char* v = std::getenv("INDOCOCO_V2E_LINK_TRIGGER"); return v && v[0] == '1'; }();
+-        cfg.v2e_link_trigger = v2e_link ? 1 : 0;
++        cfg.v2e_link_trigger = static_cast<uint8_t>(g_v2e_link_teams >= 0 ? (g_v2e_link_teams & 3) : (v2e_link ? 3 : 0));
+     }
+ #if defined(ROCKETGPU_USE_CUDA)
+     // KWI-45 scratch: KWI45_SHARE_MESH=1 points every compat Arena's BatchSim at one process-wide device copy of

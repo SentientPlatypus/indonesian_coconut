@@ -619,73 +619,186 @@ mod tests {
         assert_eq!((run(false), run(true)), (false, true));
     }
 
-    /// V2e in-step link trigger, mid-chain at ts8. Setup (exact per-tick inputs, as `/workspace/jumpless_chain`): jump
-    /// 1 tick @0, backward jump+dodge @106, short jump @110, forward jump+dodge @121 (RocketGPU's version of the stock
-    /// burst in `/workspace/jumpless_chain/burst4_120hz.csv`, whose short jump @108 does not rock the car here). From
-    /// tick 122 the ts8 policy (8-tick holds) chooses "jump + forward" for every step. The trigger (applied per tick as the
-    /// RocketGPU kernel `StepEnvPreTickCar` override does, via `dash_macro::link_jump`, because the kernel reads its env
-    /// flag once per process) adds a low link at 133 (z 29.5, 739 -> 1239 uu/s); without it the held jump wastes the
-    /// edge. shortcut: the backward entry itself needs has_jumped = true, so the trigger cannot place it; this test
-    /// covers links after a scripted entry.
+    /// V2f: one Blue car on an arena whose RocketGPU windowed link trigger is armed for Blue (`mask` 1) or off (0),
+    /// stepped like the trainer: `plan` = (controls, steps) held 8 ticks per step, the V2 1-tick release at each
+    /// decision (`dash_macro::release`), the kernel trigger per tick. Returns per tick (z, has_flipped, has_jumped).
+    #[cfg(feature = "train")]
+    fn v2f_drive(
+        mask: i32,
+        init_car: &dyn Fn(&mut rlgymppo_utils::rlgym::rocketsim::CarState),
+        plan: &[(rlgymppo_utils::rlgym::rocketsim::CarControls, usize)],
+    ) -> Vec<(f32, bool, bool)> {
+        use rlgymppo::dash_macro;
+        use rlgymppo_utils::rlgym::rocketsim::{Arena, CarBodyConfig, GameMode, Team, Vec3A};
+        init(concat!(env!("CARGO_MANIFEST_DIR"), "/../collision_meshes"), true).expect("collision meshes");
+        Arena::v2f_set_link_teams(mask);
+        let mut a = Arena::new(GameMode::Soccar);
+        Arena::v2f_set_link_teams(-1);
+        let c = a.add_car(Team::Blue, CarBodyConfig::OCTANE);
+        a.sleep_ball();
+        a.edit_ball_state(|b| b.phys.pos = Vec3A::new(3000.0, 4000.0, 93.0));
+        a.edit_car_state_full(c, init_car);
+        let mut out = Vec::new();
+        for &(ctl, steps) in plan {
+            for _ in 0..steps {
+                a.set_car_controls(c, ctl);
+                let released = dash_macro::release(&mut a);
+                for k in 0..crate::consts::TICK_SKIP {
+                    a.step_tick();
+                    if k == 0 {
+                        dash_macro::restore(&mut a, &released);
+                    }
+                    let st = a.get_car_state(c);
+                    out.push((st.phys.pos.z, st.has_flipped, st.has_jumped));
+                }
+            }
+        }
+        out
+    }
+
+    /// Ticks where `has_flipped` rises (dodge starts), with z.
+    #[cfg(feature = "train")]
+    fn v2f_dodges(trace: &[(f32, bool, bool)]) -> Vec<(usize, f32)> {
+        let mut prev = false;
+        let mut d = Vec::new();
+        for (t, &(z, flipped, _)) in trace.iter().enumerate() {
+            if flipped && !prev {
+                d.push((t, z));
+            }
+            prev = flipped;
+        }
+        d
+    }
+
+    #[cfg(feature = "train")]
+    fn v2f_ground(s: &mut rlgymppo_utils::rlgym::rocketsim::CarState, speed: f32) {
+        use rlgymppo_utils::rlgym::rocketsim::{Mat3A, Vec3A};
+        s.phys.pos = Vec3A::new(0.0, -2000.0, 17.01);
+        s.phys.rot_mat = Mat3A::from_rotation_z(std::f32::consts::FRAC_PI_2);
+        s.phys.vel = Vec3A::new(0.0, speed, 0.0);
+    }
+
+    /// V2f windowed link trigger, the flips V2e's always-on trigger blocked. With no dash landing before them the car
+    /// is never armed, so with the trigger on every trace equals the trigger-off (V2d) trace tick for tick, and:
+    /// * kickoff flip: drive + boost, jump, then jump + forward -> one dodge;
+    /// * front flip from flat ground (4 wheels down): jump + forward pressed on the ground jumps, held -> dodges;
+    /// * half-flip: driving backward, jump, let go, jump + nose-up (backflip) -> one dodge.
     #[cfg(feature = "train")]
     #[test]
-    fn v2e_link_trigger_multi_link_burst_at_ts8() {
-        use rlgymppo::dash_macro;
+    fn v2f_unarmed_flips_are_raw() {
+        use rlgymppo_utils::rlgym::rocketsim::{CarControls, Mat3A, Vec3A};
+        let c = |jump: bool, pitch: f32, throttle: f32, boost: bool| CarControls { jump, pitch, throttle, boost, ..CarControls::DEFAULT };
+        let kickoff_init = |s: &mut rlgymppo_utils::rlgym::rocketsim::CarState| {
+            s.phys.pos = Vec3A::new(-256.0, -3840.0, 17.01);
+            s.phys.rot_mat = Mat3A::from_rotation_z(std::f32::consts::FRAC_PI_2);
+            s.phys.vel = Vec3A::ZERO;
+            s.boost = 33.3;
+        };
+        let cases: Vec<(&str, Box<dyn Fn(&mut rlgymppo_utils::rlgym::rocketsim::CarState)>, Vec<(CarControls, usize)>)> = vec![
+            ("kickoff flip", Box::new(kickoff_init), vec![(c(false, 0.0, 1.0, true), 6), (c(true, 0.0, 1.0, true), 1), (c(true, -1.0, 1.0, true), 1), (c(false, 0.0, 1.0, false), 12)]),
+            ("front flip, 4 wheels down", Box::new(|s| v2f_ground(s, 600.0)), vec![(c(false, 0.0, 1.0, false), 4), (c(true, -1.0, 1.0, false), 2), (c(false, 0.0, 1.0, false), 12)]),
+            ("half-flip", Box::new(|s| v2f_ground(s, -900.0)), vec![(c(false, 0.0, -1.0, false), 4), (c(true, 0.0, 0.0, false), 1), (c(false, 0.0, 0.0, false), 1), (c(true, 1.0, 0.0, false), 1), (c(false, -1.0, 0.0, false), 12)]),
+        ];
+        for (name, init_car, plan) in &cases {
+            let on = v2f_drive(1, init_car.as_ref(), plan);
+            let off = v2f_drive(0, init_car.as_ref(), plan);
+            let d = v2f_dodges(&on);
+            println!("V2F {name}: dodges {d:?}");
+            assert_eq!(d.len(), 1, "{name}: one dodge with the trigger on: {d:?}");
+            assert_eq!(on, off, "{name}: unarmed trigger must not change a tick");
+        }
+    }
+
+    /// V2f inside an armed window: a front flip from a jump lands (a dash landing arms the car), then within 0.3 s
+    /// * aerial dodge after a jump: jump, then jump + forward -> dodges (has_jumped + flip left passes through; V2e's
+    ///   trigger dropped it);
+    /// * jump + direction with 4 wheels down (no bounce) is dropped: no jump at all while armed (trigger off: it jumps).
+    #[cfg(feature = "train")]
+    #[test]
+    fn v2f_armed_window_aerial_dodge_and_flat_drop() {
+        use rlgymppo_utils::rlgym::rocketsim::CarControls;
+        let c = |jump: bool, pitch: f32| CarControls { jump, pitch, throttle: 1.0, ..CarControls::DEFAULT };
+        // entry flip: jump, jump + forward (V2 release -> dodge), then drive until it lands
+        let entry = [(c(false, 0.0), 4), (c(true, 0.0), 1), (c(true, -1.0), 1)];
+        let landed_at = |tr: &[(f32, bool, bool)]| tr.iter().enumerate().skip(48).find(|(_, s)| !s.1 && s.0 < 25.0).map(|(t, _)| t);
+        let probe = v2f_drive(1, &|s| v2f_ground(s, 800.0), &[entry.as_slice(), &[(c(false, 0.0), 20)]].concat());
+        let land = landed_at(&probe).expect("entry flip lands");
+        // steps of driving after the entry so the next press starts right after the landing (window 36 ticks)
+        let wait = (land + 1).div_ceil(8) - 6;
+        let after = |tail: &[(CarControls, usize)]| [entry.as_slice(), &[(c(false, 0.0), wait)], tail].concat();
+        let aerial = after(&[(c(true, 0.0), 1), (c(true, -1.0), 1), (c(false, 0.0), 8)]);
+        let on = v2f_drive(1, &|s| v2f_ground(s, 800.0), &aerial);
+        let d = v2f_dodges(&on);
+        println!("V2F aerial dodge in window: land {land} dodges {d:?}");
+        assert_eq!(d.len(), 2, "entry flip + aerial dodge inside the window: {d:?}");
+        assert!(d[1].0 > land && d[1].0 <= land + 36 + 16, "second dodge right after the landing: {d:?}");
+        assert_eq!(on, v2f_drive(0, &|s| v2f_ground(s, 800.0), &aerial), "pass-through: same as the raw controls");
+        // flat ground, armed: jump + forward with 4 wheels down never fires (dropped), trigger off it jumps
+        let flat = after(&[(c(true, -1.0), 1), (c(false, 0.0), 2)]);
+        let jumped = |tr: &[(f32, bool, bool)]| tr[land + 1..].iter().any(|s| s.2);
+        let on = v2f_drive(1, &|s| v2f_ground(s, 800.0), &flat);
+        let off = v2f_drive(0, &|s| v2f_ground(s, 800.0), &flat);
+        assert!(!jumped(&on) && jumped(&off), "armed flat press dropped (on {} off {})", jumped(&on), jumped(&off));
+    }
+
+    /// V2f chain link inside the window, on the RocketGPU kernel. A front flip from a jump lands (>= 3 wheels: a dash
+    /// landing opens the 36-tick window); from that tick the policy holds "jump + forward". With the trigger on the
+    /// press waits (4 wheels down, link not ready); 4 ticks later the car is tipped onto 2 wheels (26 deg roll, +20 uu,
+    /// standing in for a landing bounce) and the trigger presses: one low link dodge (z < 40) inside the window. Off:
+    /// the held press is a plain ground jump at the landing, so no low dodge.
+    #[cfg(feature = "train")]
+    #[test]
+    fn v2f_link_trigger_chain_link_in_window() {
         use rlgymppo_utils::rlgym::rocketsim::{Arena, CarBodyConfig, CarControls, GameMode, Mat3A, Team, Vec3A};
         init(concat!(env!("CARGO_MANIFEST_DIR"), "/../collision_meshes"), true).expect("collision meshes");
-        let drive = CarControls { throttle: 1.0, ..CarControls::DEFAULT };
-        let setup: &[(usize, usize, bool, f32)] = &[(0, 1, true, 0.0), (106, 107, true, 1.0), (110, 111, true, 0.0), (121, 122, true, -1.0)];
-        const SETUP_END: usize = 122;
-        let run = |trigger: bool| -> Vec<(usize, f32)> {
+        let run = |mask: i32| -> (Option<usize>, Vec<(usize, f32)>) {
+            Arena::v2f_set_link_teams(mask);
             let mut a = Arena::new(GameMode::Soccar);
+            Arena::v2f_set_link_teams(-1);
             let c = a.add_car(Team::Blue, CarBodyConfig::OCTANE);
             a.sleep_ball();
             a.edit_ball_state(|b| b.phys.pos = Vec3A::new(3000.0, 4000.0, 93.0));
-            a.edit_car_state_full(c, |s| {
-                s.phys.pos = Vec3A::new(0.0, -3000.0, 17.01);
-                s.phys.rot_mat = Mat3A::from_rotation_z(std::f32::consts::FRAC_PI_2);
-                s.phys.vel = Vec3A::new(0.0, 1000.0, 0.0);
-            });
-            for _ in 0..10 {
-                a.set_car_controls(c, drive);
-                a.step_tick();
-            }
-            let mut dodges = Vec::new();
-            let mut prev_flipped = a.get_car_state(c).has_flipped;
-            for t in 0..200 {
-                let mut held = drive;
-                if t < SETUP_END {
-                    for &(f, to, j, p) in setup {
-                        if t >= f && t < to {
-                            held.jump |= j;
-                            held.pitch = p;
-                        }
-                    }
-                } else {
-                    held.jump = true;
-                    held.pitch = -1.0;
+            a.edit_car_state_full(c, |s| v2f_ground(s, 800.0));
+            let ctl = |jump: bool, pitch: f32| CarControls { jump, pitch, throttle: 1.0, ..CarControls::DEFAULT };
+            let (mut land, mut dodges) = (None, Vec::new());
+            let mut prev_flipped = false;
+            for t in 0..260 {
+                let held = match (t, land) {
+                    (0..8, _) => ctl(true, 0.0),       // jump
+                    (8..10, _) => ctl(false, 0.0),     // let go
+                    (10..12, _) => ctl(true, -1.0),    // front flip
+                    (_, Some(l)) if t >= l => ctl(true, -1.0),
+                    _ => ctl(false, 0.0),
+                };
+                if land.is_some_and(|l| t == l + 4) {
+                    a.edit_car_state_full(c, |s| {
+                        let fwd = s.phys.rot_mat.x_axis;
+                        s.phys.rot_mat = Mat3A::from_axis_angle(fwd.into(), 0.45) * s.phys.rot_mat;
+                        s.phys.pos.z += 20.0;
+                    });
                 }
-                let mut applied = held;
-                if trigger && t >= SETUP_END && dash_macro::link_candidate(&held) {
-                    let st = a.get_car_state(c);
-                    applied.jump = dash_macro::link_jump(&held, st, st.prev_controls().jump);
-                }
-                a.set_car_controls(c, applied);
+                a.set_car_controls(c, held);
                 a.step_tick();
                 let st = a.get_car_state(c);
                 if st.has_flipped && !prev_flipped {
                     dodges.push((t, st.phys.pos.z));
                 }
                 prev_flipped = st.has_flipped;
+                let wheels = st.wheels_with_contact().iter().filter(|w| w.is_some()).count();
+                if land.is_none() && t > 40 && !dodges.is_empty() && wheels >= 3 && st.phys.pos.z < 25.0 {
+                    land = Some(t + 1);
+                }
             }
-            dodges
+            (land, dodges)
         };
-        let on = run(true);
-        let off = run(false);
-        let low_after = |d: &[(usize, f32)]| d.iter().filter(|&&(t, z)| t >= SETUP_END && z < 40.0).count();
-        println!("V2E_BURST ts8 trigger on={on:?} off={off:?}");
-        assert_eq!(low_after(&on), 1, "trigger on: one low link after the setup: {on:?}");
-        assert_eq!(low_after(&off), 0, "trigger off: no low link after the setup: {off:?}");
+        let (land_on, on) = run(1);
+        let (land_off, off) = run(0);
+        println!("V2F_LINK land on {land_on:?} off {land_off:?} dodges on={on:?} off={off:?}");
+        let l = land_on.expect("entry flip lands");
+        assert_eq!(land_on, land_off, "same entry");
+        let link = |d: &[(usize, f32)]| d.iter().filter(|&&(t, z)| t >= l && t < l + 36 && z < 40.0).count();
+        assert_eq!(link(&on), 1, "trigger on: one low link inside the window: {on:?}");
+        assert_eq!(link(&off), 0, "trigger off: no low link: {off:?}");
     }
 
     /// `create_env_sized` adds cars Blue, Orange, Blue, Orange, … so

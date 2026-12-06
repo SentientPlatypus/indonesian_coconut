@@ -1,7 +1,8 @@
 //! `indococo-rlbot --parity <seconds>`: offline deploy-vs-training check, no Rocket League.
 //!
 //! A reference RocketSim 1v1 (car 0 Blue, car 1 Orange, the RLBot slot order of a bot-vs-bot match) is stepped at
-//! 120 Hz. Car 0 is driven like the trainer drives it (8-tick holds, per-tick V2e link trigger on the true sim state,
+//! 120 Hz. Car 0 is driven like the trainer drives it (8-tick holds, V2 1-tick release, per-tick V2f windowed link
+//! trigger on the true sim state,
 //! obs from the true arena). Car 1 is driven by the real RLBot agent (`Bot`): every tick the reference arena becomes a
 //! `GamePacket`, the agent ticks on it (enricher shadow sim, obs, dash macro / link trigger) and the controls it pushes
 //! are applied to car 1. At every decision the agent's obs row is diffed against the trainer obs of the same car, and
@@ -105,11 +106,18 @@ fn state(arena: &Arena) -> GameState {
     }
 }
 
-/// Per-tick trainer jump override (`env.rs` / RocketGPU `StepEnvPreTickCar`).
-fn train_applied(held: CarControls, st: &CarState) -> CarControls {
+/// Per-tick trainer controls: the V2 1-tick jump release on a decision tick (`dash_macro::release`, host side, against
+/// the previous step's held controls = RocketGPU `last_controls`, which keeps the host input), then the V2f windowed
+/// link trigger (RocketGPU `StepEnvPreTickCar`; rising edge vs the jump actually applied last tick = stock RocketSim
+/// `prev_controls` here) with this car's link window.
+fn train_applied(held: CarControls, prev_held: &CarControls, st: &CarState, decide: bool, win: &rlgymppo_rlbot::dash_macro::LinkWindow) -> CarControls {
+    use rlgymppo_rlbot::dash_macro as dm;
     let mut a = held;
-    if rlgymppo_rlbot::dash_macro::link_trigger_enabled() && rlgymppo_rlbot::dash_macro::link_candidate(&held) {
-        a.jump = rlgymppo_rlbot::dash_macro::link_jump(&held, st, st.prev_controls().jump);
+    if decide && dm::enabled() && dm::wants_release(prev_held, &held, st) {
+        a.jump = false;
+    }
+    if dm::link_trigger_enabled() && dm::link_candidate(&a) {
+        a.jump = dm::link_jump(&a, st, st.prev_controls().jump, win.armed());
     }
     a
 }
@@ -161,6 +169,7 @@ fn one_pass(seconds: usize, deploy: bool, dup: usize, lag: usize, seed: u64) -> 
     let mut ref_obs = V2DefaultObs::default();
     let mut si = SharedInfo::default();
     let mut held = [CarControls::default(); 2];
+    let mut prev_held = [CarControls::default(); 2];
     let mut pass = Pass {
         counts: Counts::default(),
         decisions: 0,
@@ -171,6 +180,7 @@ fn one_pass(seconds: usize, deploy: bool, dup: usize, lag: usize, seed: u64) -> 
         link_ticks: 0,
     };
     let mut prev: [CarState; 2] = [*arena.get_car_state(0), *arena.get_car_state(1)];
+    let mut win = [rlgymppo_rlbot::dash_macro::LinkWindow::default(); 2];
     let ticks = seconds * 120;
     // Input latency: the controls the agent pushes for packet t reach the physics `lag` ticks later.
     let mut in_flight: std::collections::VecDeque<CarControls> = std::collections::VecDeque::new();
@@ -182,6 +192,7 @@ fn one_pass(seconds: usize, deploy: bool, dup: usize, lag: usize, seed: u64) -> 
             rlgymppo_rlbot::v2e_rlbot::store_wheels_arena(&arena);
             let rows = ref_obs.build_obs(&gs, &mut si);
             let acts = argmax(&policy, &rows, &dev);
+            prev_held = held;
             held[0] = lookup.controls(acts[0]);
             held[1] = lookup.controls(acts[1]);
             // The trainer reads RocketSim's own flip_time; the pack builder rebuilds it (`obs::pack_flip_time`).
@@ -216,23 +227,24 @@ fn one_pass(seconds: usize, deploy: bool, dup: usize, lag: usize, seed: u64) -> 
         // Link-trigger readiness on the agent's shadow state vs the true state (car 1).
         if let Some(sh) = bot.0.shadow_arena_car(1) {
             let probe = CarControls { jump: true, pitch: -1.0, ..CarControls::DEFAULT };
-            let truth = rlgymppo_rlbot::dash_macro::link_jump(&probe, arena.get_car_state(1), false);
-            let shadow = rlgymppo_rlbot::dash_macro::link_jump(&probe, sh, false);
+            let truth = rlgymppo_rlbot::dash_macro::link_jump(&probe, arena.get_car_state(1), false, true);
+            let shadow = rlgymppo_rlbot::dash_macro::link_jump(&probe, sh, false, true);
             pass.link_ticks += 1;
             pass.link_ready_diff += usize::from(truth != shadow);
         }
-        let c0 = train_applied(held[0], arena.get_car_state(0));
+        let c0 = train_applied(held[0], &prev_held[0], arena.get_car_state(0), decide, &win[0]);
         let c1 = if deploy {
             in_flight.push_back(bot.0.last_sent());
             if in_flight.len() > lag { in_flight.pop_front().unwrap_or_default() } else { CarControls::default() }
         } else {
-            train_applied(held[1], arena.get_car_state(1))
+            train_applied(held[1], &prev_held[1], arena.get_car_state(1), decide, &win[1])
         };
         arena.set_car_controls(0, c0);
         arena.set_car_controls(1, c1);
         arena.step_tick();
         for c in 0..2 {
             let now = *arena.get_car_state(c);
+            win[c].after_tick(&now);
             let p = &prev[c];
             if now.has_flipped && !p.has_flipped {
                 pass.counts.dodges[c] += 1;
@@ -248,14 +260,99 @@ fn one_pass(seconds: usize, deploy: bool, dup: usize, lag: usize, seed: u64) -> 
         if b.y.abs() > 5150.0 || t % (120 * 60) == 120 * 60 - 1 {
             arena.reset_to_random_kickoff(None);
             prev = [*arena.get_car_state(0), *arena.get_car_state(1)];
+            win = Default::default();
         }
     }
     pass
 }
 
+/// V2f scripted control-parity gate: one held-control script (kickoff flip, ground front flip, half-flip, aerial dodge
+/// after a jump, chain link after a dash landing), one entry per 8-tick decision, drives car 1 of two identical 1v1
+/// arenas: the trainer way (`train_applied`, V2 release + windowed trigger) and through the RLBot agent
+/// (`Bot::set_script`, two packets per frame = the frame-dedup path). Every tick the applied controls must be
+/// identical (throttle, steer, pitch, yaw, roll, jump, boost, handbrake). Returns (ticks, dodges of the trainer car).
+fn script_gate() -> (usize, Vec<(usize, f32)>) {
+    let c = |throttle: f32, pitch: f32, roll: f32, jump: bool, boost: bool| CarControls { throttle, pitch, roll, jump, boost, ..CarControls::DEFAULT };
+    let mut script = Vec::new();
+    let mut seg = |ctl: CarControls, n: usize| script.extend(std::iter::repeat_n(ctl, n));
+    // kickoff flip
+    seg(c(1.0, 0.0, 0.0, false, true), 6);
+    seg(c(1.0, 0.0, 0.0, true, true), 1);
+    seg(c(1.0, -1.0, 0.0, true, true), 1);
+    seg(c(1.0, 0.0, 0.0, false, false), 24);
+    // ground front flip (4 wheels down)
+    seg(c(1.0, -1.0, 0.0, true, false), 2);
+    seg(c(1.0, 0.0, 0.0, false, false), 24);
+    // half-flip: reverse, jump, let go, backflip, cancel + roll
+    seg(c(-1.0, 0.0, 0.0, false, false), 6);
+    seg(c(0.0, 0.0, 0.0, true, false), 1);
+    seg(c(0.0, 0.0, 0.0, false, false), 1);
+    seg(c(0.0, 1.0, 0.0, true, false), 1);
+    seg(c(0.0, -1.0, 1.0, false, false), 3);
+    seg(c(1.0, 0.0, 0.0, false, false), 24);
+    // aerial dodge after a held jump
+    seg(c(1.0, 0.0, 0.0, true, false), 3);
+    seg(c(1.0, 0.0, 0.0, false, false), 1);
+    seg(c(1.0, -1.0, 0.0, true, false), 1);
+    seg(c(1.0, 0.0, 0.0, false, false), 24);
+    // chain: wavedash entry (jump, jump + forward), then jump + forward held through the landing window
+    seg(c(1.0, 0.0, 0.0, true, false), 1);
+    seg(c(1.0, -1.0, 0.0, true, false), 1);
+    seg(c(1.0, 0.0, 0.0, false, false), 5);
+    seg(c(1.0, -1.0, 0.0, true, false), 8);
+    seg(c(1.0, 0.0, 0.0, false, false), 10);
+    let mk = || {
+        let mut a = Arena::new(GameMode::Soccar);
+        a.add_car(Team::Blue, CarBodyConfig::OCTANE);
+        a.add_car(Team::Orange, CarBodyConfig::OCTANE);
+        a.reset_to_random_kickoff(Some(11));
+        a
+    };
+    let (mut at, mut ad) = (mk(), mk());
+    let mc = match_config();
+    let mut queue = PacketQueue::default();
+    let mut bot = Bot::new(1, ControllableInfo { index: 1, identifier: IDS[1] }, Arc::new(mc.clone()), Arc::new(FieldInfo::default()), &mut queue);
+    bot.0.set_script(script.iter().copied());
+    let mut win = rlgymppo_rlbot::dash_macro::LinkWindow::default();
+    let (mut held, mut prev_held) = (CarControls::default(), CarControls::default());
+    let ticks = script.len() * TICK_SKIP as usize;
+    let mut dodges = Vec::new();
+    let key = |c: &CarControls| (c.throttle, c.steer, c.pitch, c.yaw, c.roll, c.jump, c.boost, c.handbrake);
+    for t in 0..ticks {
+        let decide = t % TICK_SKIP as usize == 0;
+        if decide {
+            prev_held = held;
+            held = script[t / TICK_SKIP as usize];
+        }
+        rlgymppo_rlbot::v2e_rlbot::store_wheels_arena(bot.0.shadow_arena());
+        let pk = packet(&ad, &mc, t as u32);
+        bot.tick(&pk, &mut queue);
+        bot.tick(&pk, &mut queue);
+        let ct = train_applied(held, &prev_held, at.get_car_state(1), decide, &win);
+        let cd = bot.0.last_sent();
+        assert_eq!(key(&ct), key(&cd), "V2f control parity: tick {t} (decision {}) trainer {ct:?} vs RLBot {cd:?}", t / 8);
+        let before = at.get_car_state(1).has_flipped;
+        at.set_car_controls(1, ct);
+        ad.set_car_controls(1, cd);
+        at.step_tick();
+        ad.step_tick();
+        let now = *at.get_car_state(1);
+        win.after_tick(&now);
+        if now.has_flipped && !before {
+            dodges.push((t / TICK_SKIP as usize, now.phys.pos.z));
+        }
+    }
+    (ticks, dodges)
+}
+
 pub fn run(seconds: usize) {
     let width = choose_model(1);
     init_meshes();
+    if rlgymppo_rlbot::dash_macro::link_trigger_enabled() {
+        let (ticks, dodges) = script_gate();
+        println!("V2f control parity gate: {ticks} ticks identical (trainer vs RLBot agent, 2 packets per frame); trainer car dodges (decision, z) {dodges:?}");
+        assert!(dodges.len() >= 5, "scripted kickoff / front / half / aerial dodges: only {dodges:?}");
+    }
     let names: Vec<String> = (0..width).map(col_name).collect();
     let mut control_dodges = 0;
     let lag: usize = std::env::var("INDOCOCO_PARITY_LAG").ok().and_then(|v| v.parse().ok()).unwrap_or(0);

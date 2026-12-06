@@ -103,6 +103,12 @@ impl V2eStep {
         Self { cars: arena.v2e_cars() }
     }
 
+    /// V2f: car `c`'s windowed link trigger saw a jump + direction press while armed during the last decision (8 ticks).
+    #[must_use]
+    pub fn armed_press(&self, c: usize) -> bool {
+        self.cars.get(c).is_some_and(|car| car.v2f_armed_press_seq != 0 && car.seq.wrapping_sub(car.v2f_armed_press_seq) < 8)
+    }
+
     /// The ticks of the last decision for car `c`, oldest first (at most 8).
     #[must_use]
     pub fn ticks(&self, c: usize) -> Vec<RgV2eSnap> {

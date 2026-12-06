@@ -57,6 +57,22 @@ if [[ ${V2E_LINK_PATCH:-1} == 1 && ! -e $T/RocketGPU/.v2e_link_patched ]]; then
   echo "rocketgpu-v2e-link.patch $(sha256sum "$P/rocketgpu-v2e-link.patch" | cut -c1-12)" > "$T/RocketGPU/.v2e_link_patched"
   echo "applied rocketgpu-v2e-link.patch"
 fi
+# V2f windowed link trigger (on top of the V2e link patches): the RocketGPU override arms a car only within 36 ticks
+# (0.3 s) of a dash landing and passes a jump through while the flip is left; per-arena team mask
+# (Arena::v2f_set_link_teams) for h2h; the fork's dash_macro::link_jump + RLBot LinkWindow mirror it. V2F_WINDOW_PATCH=0
+# skips it (V2e trees).
+if [[ ${V2E_LINK_PATCH:-1} == 1 && ${V2F_WINDOW_PATCH:-1} == 1 ]]; then
+  if [[ ! -e $T/RocketGPU/.v2f_window_patched ]]; then
+    git -C "$T/RocketGPU" apply --whitespace=nowarn "$P/rocketgpu-v2f-window.patch" || exit 1
+    echo "rocketgpu-v2f-window.patch $(sha256sum "$P/rocketgpu-v2f-window.patch" | cut -c1-12)" > "$T/RocketGPU/.v2f_window_patched"
+    echo "applied rocketgpu-v2f-window.patch"
+  fi
+  if [[ ! -e $T/indococo-ppo/.v2f_window_patched ]]; then
+    ( cd "$T/indococo-ppo" && patch -p1 --no-backup-if-mismatch < "$P/indococo-ppo-v2f-window.patch" ) || exit 1
+    echo "indococo-ppo-v2f-window.patch $(sha256sum "$P/indococo-ppo-v2f-window.patch" | cut -c1-12)" > "$T/indococo-ppo/.v2f_window_patched"
+    echo "applied indococo-ppo-v2f-window.patch"
+  fi
+fi
 if [[ ! -e $T/rocketsim_cpu/Cargo.toml ]]; then
   cp -r "$B/vendor/rocketsim" "$T/rocketsim_cpu"
   python3 - "$T/rocketsim_cpu/Cargo.toml" <<'PY'

@@ -86,6 +86,11 @@ impl V2eStep {
     pub fn ticks(&self, _c: usize) -> Vec<StubSnap> {
         Vec::new()
     }
+
+    #[must_use]
+    pub fn armed_press(&self, _c: usize) -> bool {
+        false
+    }
 }
 
 /// Field names match the trainer trace so `samples_from_trace` still compiles.

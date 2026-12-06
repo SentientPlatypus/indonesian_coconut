@@ -1,4 +1,4 @@
-//! Named layout of the 69-slot `h2h` counter array in `src/bin/train.rs`.
+//! Named layout of the 77-slot `h2h` counter array in `src/bin/train.rs`, and the V2f [`FlipCounter`].
 //!
 //! The train binary still writes and reads raw indices (`tot[9 + k]`, …).
 //! Wiring [`H2hCounters`] into `h2h` / `h2h_worker` is deferred until after
@@ -7,7 +7,7 @@
 //! later mechanical swap can be checked.
 
 /// Length of the `h2h_worker` output array (`train.rs` `N_H2H`).
-pub const N_H2H: usize = 69;
+pub const N_H2H: usize = 77;
 
 /// One named field of the `h2h` counter array.
 ///
@@ -46,7 +46,7 @@ impl H2hField {
     }
 }
 
-/// The 69-slot `h2h` layout, one entry per named field.
+/// The 77-slot `h2h` layout, one entry per named field.
 ///
 /// Index map (matches `h2h` JSON / `h2h_worker` writes in `train.rs`):
 /// 0 wins, 1 losses, 2 draws, 3–4 resets a/b, 5–6 uses a/b, 7–8 demos_against
@@ -59,7 +59,8 @@ impl H2hField {
 /// opp_ball_own_half, 47–48 touches, 49–50 car_steps, 51–52 depth_count,
 /// 53–54 deepest_car_depth (sum), 55–56 bumps, 57–58 demos, 59–60 wavedashes,
 /// 61–62 chain_dashes, 63–64 regain_steps (sum), 65–66 regains, 67–68 all_car_steps
-/// (V2c: every mode, kickoffs included).
+/// (V2c: every mode, kickoffs included), 69–70 dodges, 71–72 kickoff_cars (car-kickoffs), 73–74 kickoff_flips,
+/// 75–76 half_flips (V2f, [`FlipCounter`]).
 pub const H2H_FIELDS: &[H2hField] = &[
     H2hField::shared("wins", 0),
     H2hField::shared("losses", 1),
@@ -98,6 +99,10 @@ pub const H2H_FIELDS: &[H2hField] = &[
     H2hField::sides("regain_steps", 63),
     H2hField::sides("regains", 65),
     H2hField::sides("all_car_steps", 67),
+    H2hField::sides("dodges", 69),
+    H2hField::sides("kickoff_cars", 71),
+    H2hField::sides("kickoff_flips", 73),
+    H2hField::sides("half_flips", 75),
 ];
 
 /// Named `h2h` counters, one field per metric. Convertible to and from the
@@ -141,6 +146,10 @@ pub struct H2hCounters {
     pub regain_steps: [u64; 2],
     pub regains: [u64; 2],
     pub all_car_steps: [u64; 2],
+    pub dodges: [u64; 2],
+    pub kickoff_cars: [u64; 2],
+    pub kickoff_flips: [u64; 2],
+    pub half_flips: [u64; 2],
 }
 
 impl H2hCounters {
@@ -186,6 +195,10 @@ impl H2hCounters {
             regain_steps: side(63),
             regains: side(65),
             all_car_steps: side(67),
+            dodges: side(69),
+            kickoff_cars: side(71),
+            kickoff_flips: side(73),
+            half_flips: side(75),
         }
     }
 
@@ -252,8 +265,18 @@ impl H2hCounters {
         tot[56] = self.bumps[1];
         tot[57] = self.demos[0];
         tot[58] = self.demos[1];
-        for (i, s) in [self.wavedashes, self.chain_dashes, self.regain_steps, self.regains, self.all_car_steps]
-            .into_iter()
+        for (i, s) in [
+            self.wavedashes,
+            self.chain_dashes,
+            self.regain_steps,
+            self.regains,
+            self.all_car_steps,
+            self.dodges,
+            self.kickoff_cars,
+            self.kickoff_flips,
+            self.half_flips,
+        ]
+        .into_iter()
             .enumerate()
         {
             tot[59 + 2 * i] = s[0];
@@ -297,8 +320,133 @@ impl PossessionClock {
     }
 }
 
+/// V2f flip metrics, once per 8-tick step per car (h2h mid-evals; the V2d baseline and the dodge gate read them):
+/// * dodge: `has_flipped` rises, or `flip_time` drops while `has_flipped` was off (the chain detector's rule).
+/// * kickoff flip: a car that dodged between the kickoff state and the kickoff's first touch.
+/// * half-flip: a dodge after which the car is back on the ground within [`HALF_FLIP_STEPS`] facing more than ~135 deg
+///   away from where it faced at the dodge.
+/// shortcut: state-only heuristics at 8-tick resolution (no input direction); upgrade to the per-tick trace if a
+/// replay audit disagrees.
+#[derive(Clone, Debug, Default)]
+pub struct FlipCounter {
+    cars: Vec<FlipCar>,
+    kickoff: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct FlipCar {
+    prev_flipped: bool,
+    prev_flip_time: f64,
+    /// Facing (xy) at the last dodge and steps left to land turned around.
+    half: Option<(glam::DVec2, u32)>,
+    kickoff_dodged: bool,
+}
+
+/// One [`FlipCounter::step`]: per car (state order).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FlipEvents {
+    pub dodges: Vec<bool>,
+    pub half_flips: Vec<bool>,
+    /// The kickoff ended this step (first touch): per car, it dodged during the kickoff.
+    pub kickoff_done: Option<Vec<bool>>,
+}
+
+/// Steps (8 ticks each, 1.0 s) a half-flip has from its dodge to the ground.
+pub const HALF_FLIP_STEPS: u32 = 15;
+
+impl FlipCounter {
+    pub fn reset(&mut self, s: &crate::state::StateView) {
+        self.cars = s
+            .cars
+            .iter()
+            .map(|c| FlipCar { prev_flipped: c.has_flipped, prev_flip_time: c.flip_time, ..FlipCar::default() })
+            .collect();
+        self.kickoff = crate::team::kickoff_pending(s);
+    }
+
+    pub fn step(&mut self, s: &crate::state::StateView) -> FlipEvents {
+        if self.cars.len() != s.cars.len() {
+            self.reset(s);
+        }
+        let mut ev = FlipEvents::default();
+        for (c, f) in s.cars.iter().zip(self.cars.iter_mut()) {
+            let face = c.forward.truncate().normalize_or_zero();
+            let dodged = !c.is_demoed() && !f.prev_flipped && (c.has_flipped || c.flip_time + 1e-6 < f.prev_flip_time);
+            let mut half = false;
+            if let Some((f0, left)) = f.half {
+                if c.on_ground() && face.dot(f0) < -0.7 {
+                    half = true;
+                    f.half = None;
+                } else {
+                    f.half = (left > 1).then_some((f0, left - 1));
+                }
+            }
+            if dodged {
+                f.half = Some((face, HALF_FLIP_STEPS));
+                f.kickoff_dodged |= self.kickoff;
+            }
+            f.prev_flipped = c.has_flipped;
+            f.prev_flip_time = c.flip_time;
+            ev.dodges.push(dodged);
+            ev.half_flips.push(half);
+        }
+        if self.kickoff && !crate::team::kickoff_pending(s) {
+            self.kickoff = false;
+            ev.kickoff_done = Some(self.cars.iter_mut().map(|f| std::mem::take(&mut f.kickoff_dodged)).collect());
+        }
+        ev
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use crate::state::{BallView, CarView, StateView};
+    use glam::DVec3;
+
+    fn view(ball: DVec3, cars: Vec<CarView>) -> StateView {
+        StateView { tick_count: 0, ball: BallView { pos: ball, ..BallView::default() }, cars }
+    }
+    fn car(forward: DVec3, ground: bool, flipped: bool, flip_time: f64) -> CarView {
+        CarView { forward, wheels_with_contact: [ground; 4], has_flipped: flipped, flip_time, ..CarView::default() }
+    }
+
+    /// Kickoff flip, front flip (no turn), half-flip (lands turned around within 1 s), and no false dodge on the
+    /// `flip_time` wrap while `has_flipped` stays on.
+    #[test]
+    fn flip_counter_kickoff_front_and_half_flip() {
+        let mid = DVec3::new(0.0, 0.0, 93.0);
+        let away = DVec3::new(0.0, 500.0, 93.0);
+        let (y, ny) = (DVec3::Y, -DVec3::Y);
+        let mut fc = super::FlipCounter::default();
+        fc.reset(&view(mid, vec![car(y, true, false, 0.0), car(y, true, false, 0.0)]));
+        // car 0 dodges during the kickoff; car 1 does not
+        let e = fc.step(&view(mid, vec![car(y, false, true, 0.05), car(y, true, false, 0.0)]));
+        assert_eq!((e.dodges.clone(), e.kickoff_done.clone()), (vec![true, false], None));
+        // first touch: the kickoff ends
+        let e = fc.step(&view(away, vec![car(y, false, true, 0.3), car(y, true, false, 0.0)]));
+        assert_eq!(e.kickoff_done, Some(vec![true, false]));
+        assert_eq!(e.dodges, vec![false, false], "flip still on: no new dodge");
+        // car 0 lands facing the same way: a front flip, not a half-flip
+        let e = fc.step(&view(away, vec![car(y, true, false, 0.0), car(y, true, false, 0.0)]));
+        assert_eq!(e.half_flips, vec![false, false]);
+        // car 1 dodges (backflip), then lands turned around 3 steps later: half-flip
+        let e = fc.step(&view(away, vec![car(y, true, false, 0.0), car(y, false, true, 0.05)]));
+        assert_eq!(e.dodges, vec![false, true]);
+        fc.step(&view(away, vec![car(y, true, false, 0.0), car(DVec3::X, false, true, 0.3)]));
+        let e = fc.step(&view(away, vec![car(y, true, false, 0.0), car(ny, true, false, 0.0)]));
+        assert_eq!(e.half_flips, vec![false, true]);
+        assert_eq!(e.kickoff_done, None, "one kickoff per reset");
+        // a turn-around later than 1 s after the dodge is not a half-flip
+        fc.step(&view(away, vec![car(y, false, true, 0.05), car(ny, true, false, 0.0)]));
+        let mut last = Vec::new();
+        for _ in 0..super::HALF_FLIP_STEPS {
+            last = fc.step(&view(away, vec![car(y, false, true, 0.5), car(ny, true, false, 0.0)])).half_flips;
+        }
+        assert_eq!(last, vec![false, false]);
+        let e = fc.step(&view(away, vec![car(ny, true, false, 0.0), car(ny, true, false, 0.0)]));
+        assert_eq!(e.half_flips, vec![false, false], "too late");
+    }
+
     #[test]
     fn possession_clock_times_regains() {
         let mut c = super::PossessionClock::new();
@@ -360,5 +508,6 @@ mod tests {
         assert_eq!(named.bumps, [56 * 3, 57 * 3]);
         assert_eq!(named.demos, [58 * 3, 59 * 3]);
         assert_eq!(named.all_car_steps, [68 * 3, 69 * 3]);
+        assert_eq!(named.half_flips, [76 * 3, 77 * 3]);
     }
 }

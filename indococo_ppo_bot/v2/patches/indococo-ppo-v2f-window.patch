@@ -1,0 +1,272 @@
+diff -ruN -x target -x '.v2*' -x '*.rej' -x '*.orig' indococo-ppo/rlgymppo/src/environment/dash_macro.rs /workspace/v2wt/indococo_ppo_bot/third_party/indococo-ppo/rlgymppo/src/environment/dash_macro.rs
+--- indococo-ppo/rlgymppo/src/environment/dash_macro.rs	2026-12-04 13:22:24.243113172 -0500
++++ indococo-ppo/rlgymppo/src/environment/dash_macro.rs	2026-12-06 00:29:25.754384225 -0500
+@@ -41,11 +41,15 @@
+         && now.pitch.abs() + now.yaw.abs() + now.roll.abs() >= DODGE_DEADZONE
+ }
+ 
+-/// V2e in-step link trigger (`INDOCOCO_V2E_LINK_TRIGGER=1`, default off). The physics (RocketGPU kernel for training /
++/// V2f windowed link trigger (`INDOCOCO_V2E_LINK_TRIGGER=1`, default off). The physics (RocketGPU kernel for training /
+ /// evals, the RLBot agent on its shadow sim for the pack) overrides the jump bit of a jump + dodge-direction choice on
+-/// every tick: jump is held released until the first tick where the car has < 3 wheels in contact, `has_jumped == false`
+-/// and its flip is available (and z < MAX_Z), and pressed from that tick on, which makes the rising edge there. No
+-/// pitch restriction, so backward / sideways links work. When on, the V2 1-tick release below skips those cars.
++/// every tick, but only while the car is *armed*: within [`V2F_LINK_WINDOW_TICKS`] of its last dash landing (a floor
++/// landing after a dodge). Outside the window every input passes through raw, so kickoff flips, ground flips,
++/// half-flips and aerial dodges are V2d's (V2e armed it always and blocked every flip after a jump). Inside it, a car
++/// whose jump is used but whose flip is left also passes through (aerial dodge); otherwise jump is held released until
++/// the first tick where the car has < 3 wheels in contact, `has_jumped == false` and its flip is available (and
++/// z < MAX_Z), then pressed (rising edge); no such tick = the press is dropped. The V2 1-tick release below applies to
++/// every car as in V2d.
+ pub fn link_trigger_enabled() -> bool {
+     static ON: OnceLock<bool> = OnceLock::new();
+     *ON.get_or_init(|| std::env::var("INDOCOCO_V2E_LINK_TRIGGER").is_ok_and(|v| v == "1"))
+@@ -57,15 +61,25 @@
+     now.jump && now.pitch.abs() + now.yaw.abs() + now.roll.abs() >= DODGE_DEADZONE
+ }
+ 
+-/// V2e link trigger, one physics tick: given the policy's choice `chosen` (held for the 8-tick step) and the car state
+-/// before this tick, returns the jump bit to apply this tick. Causal (no lookahead): for a jump + dodge-direction
+-/// choice, jump stays released until the first tick where the car has < 3 wheels in contact, `has_jumped == false` and
+-/// its flip is available (`!has_flipped && !has_double_jumped`), low (z < MAX_Z) and not demoed; if that tick follows a
+-/// tick with jump applied, jump is released one more tick so the next one is a rising edge. Other choices pass through.
+-/// Mirrors the RocketGPU kernel override in `StepEnvPreTickCar` (v2/patches/rocketgpu-v2e-link.patch).
++/// V2f link window: ticks after a dash landing during which the trigger is armed (0.3 s at 120 Hz, the chain reward's
++/// `v2e_link_window_s`; RocketGPU `kV2fLinkWindowTicks`).
++pub const V2F_LINK_WINDOW_TICKS: u32 = 36;
++
++/// V2f link trigger, one physics tick: given the applied choice `chosen` (the step's controls after the V2 1-tick
++/// release), the car state before this tick and whether the car is `armed` (within [`V2F_LINK_WINDOW_TICKS`] of its
++/// last dash landing), returns the jump bit to apply this tick. Not armed, not a jump + direction choice, or jump used
++/// with the flip left: `chosen.jump` (raw). Otherwise causal (no lookahead): jump stays released until the first tick
++/// where the car has < 3 wheels in contact, `has_jumped == false` and its flip is available
++/// (`!has_flipped && !has_double_jumped`), low (z < MAX_Z) and not demoed; if that tick follows a tick with jump applied,
++/// jump is released one more tick so the next one is a rising edge. Mirrors the RocketGPU kernel override in
++/// `StepEnvPreTickCar` (v2/patches/rocketgpu-v2f-window.patch).
+ #[must_use]
+-pub fn link_jump(chosen: &CarControls, st: &CarState, prev_applied_jump: bool) -> bool {
+-    if !link_candidate(chosen) {
++pub fn link_jump(chosen: &CarControls, st: &CarState, prev_applied_jump: bool, armed: bool) -> bool {
++    if !armed || !link_candidate(chosen) {
++        return chosen.jump;
++    }
++    let flip_left = st.has_jumped && !st.has_flipped && !st.has_double_jumped && !st.is_demoed && st.air_time_since_jump < FLIP_WINDOW;
++    if flip_left {
+         return chosen.jump;
+     }
+     let wheels = st.wheels_with_contact().iter().filter(|w| w.is_some()).count();
+@@ -85,7 +99,7 @@
+     for i in 0..arena.num_cars() {
+         let st = arena.get_car_state(i);
+         let now = *arena.get_car_controls(i);
+-        if wants_release(st.prev_controls(), &now, st) && !(link_trigger_enabled() && link_candidate(&now)) {
++        if wants_release(st.prev_controls(), &now, st) {
+             out.push((i, now));
+         }
+     }
+diff -ruN -x target -x '.v2*' -x '*.rej' -x '*.orig' indococo-ppo/rlgymppo-rlbot/src/agent.rs /workspace/v2wt/indococo_ppo_bot/third_party/indococo-ppo/rlgymppo-rlbot/src/agent.rs
+--- indococo-ppo/rlgymppo-rlbot/src/agent.rs	2026-12-06 00:06:41.737505333 -0500
++++ indococo-ppo/rlgymppo-rlbot/src/agent.rs	2026-12-06 01:01:07.444710764 -0500
+@@ -98,6 +98,8 @@
+     /// V2e link trigger: the policy's choice for the current 8-tick step (before any jump override), and the jump bit
+     /// this agent sent on the previous tick (the rising edge is measured against it).
+     link_choice: CarControls,
++    /// V2f link window of this car on the shadow sim (one update per physics frame).
++    link_window: crate::dash_macro::LinkWindow,
+     link_prev_sent_jump: bool,
+     /// Controls pushed on the last tick (after the dash macro / link trigger), for offline parity checks.
+     last_sent: CarControls,
+@@ -110,6 +112,8 @@
+     last_action: usize,
+     /// Obs row of the last decision (offline parity checks).
+     last_obs: Vec<f32>,
++    /// Offline parity gate only: scripted held controls, one per decision, used instead of the policy while non-empty.
++    script: std::collections::VecDeque<CarControls>,
+     _config: std::marker::PhantomData<CFG>,
+ }
+ 
+@@ -156,11 +160,13 @@
+             dash_restore_frame: None,
+             link_choice: CarControls::default(),
+             link_prev_sent_jump: false,
++            link_window: crate::dash_macro::LinkWindow::default(),
+             last_sent: CarControls::default(),
+             last_frame: None,
+             frame_packets: 0,
+             last_action: usize::MAX,
+             last_obs: Vec::new(),
++            script: std::collections::VecDeque::new(),
+             _config: std::marker::PhantomData,
+         }
+     }
+@@ -201,6 +207,8 @@
+                 .next_decision_frame
+                 .is_none_or(|next_frame| frame >= next_frame)
+         {
++            // The release compares against the previous step's held choice: RocketGPU's `last_controls` is the
++            // host input (the kernel link trigger's override is not written back), so training sees the same.
+             let prev = self.held_controls;
+             self.infer(frame);
+             decided = true;
+@@ -219,16 +227,17 @@
+             }
+         }
+ 
+-        // V2e in-step link trigger (`INDOCOCO_V2E_LINK_TRIGGER=1`): every tick, for a jump + dodge-direction choice,
+-        // override the jump bit from the shadow sim's wheel contacts / jump / flip flags (same rule as the RocketGPU
+-        // kernel). `held_controls` keeps the policy choice; only the sent input changes.
++        // V2f windowed link trigger (`INDOCOCO_V2E_LINK_TRIGGER=1`): every physics frame, update this car's link window
++        // from the shadow sim (the state after the last tick), then for a jump + dodge-direction choice inside the
++        // window override the jump bit (same rule as the RocketGPU kernel). Outside the window, or with the jump used
++        // and the flip left, the held controls go out raw (V2d, incl. the 1-tick release above).
+         let mut send = self.held_controls;
+         if crate::dash_macro::link_trigger_enabled() {
+-            let candidate = crate::dash_macro::link_candidate(&self.link_choice);
+-            if candidate {
+-                if let Some(st) = self.enricher.car_state(self.player_index) {
+-                    send = self.link_choice;
+-                    send.jump = crate::dash_macro::link_jump(&self.link_choice, st, self.link_prev_sent_jump);
++            if let Some(st) = self.enricher.car_state(self.player_index) {
++                self.link_window.after_tick(st);
++                if crate::dash_macro::link_candidate(&send) {
++                    let armed = self.link_window.armed();
++                    send.jump = crate::dash_macro::link_jump(&self.held_controls, st, self.link_prev_sent_jump, armed);
+                     crate::v2e_rlbot::log_tick(frame, send.jump, self.link_prev_sent_jump, st, self.enricher.arena());
+                 }
+             }
+@@ -287,7 +296,17 @@
+         self.enricher.arena()
+     }
+ 
++    /// Offline parity gate: queue scripted held controls (one per decision) that replace the policy's choice.
++    pub fn set_script(&mut self, script: impl IntoIterator<Item = CarControls>) {
++        self.script = script.into_iter().collect();
++    }
++
+     fn infer(&mut self, frame: u32) {
++        if let Some(c) = self.script.pop_front() {
++            self.held_controls = c;
++            self.next_decision_frame = Some(frame + ACT::get_tick_skip() as u32);
++            return;
++        }
+         let state = to_rlgym_game_state(self.enricher.arena_state());
+         let observations = self.observation.build_obs(&state, &mut self.shared_info);
+         let masks = self
+diff -ruN -x target -x '.v2*' -x '*.rej' -x '*.orig' indococo-ppo/rlgymppo-rlbot/src/dash_macro.rs /workspace/v2wt/indococo_ppo_bot/third_party/indococo-ppo/rlgymppo-rlbot/src/dash_macro.rs
+--- indococo-ppo/rlgymppo-rlbot/src/dash_macro.rs	2026-12-04 13:22:24.243113172 -0500
++++ indococo-ppo/rlgymppo-rlbot/src/dash_macro.rs	2026-12-06 00:29:48.270601213 -0500
+@@ -32,11 +32,15 @@
+ }
+ 
+ 
+-/// V2e in-step link trigger (`INDOCOCO_V2E_LINK_TRIGGER=1`, default off). The physics (RocketGPU kernel for training /
++/// V2f windowed link trigger (`INDOCOCO_V2E_LINK_TRIGGER=1`, default off). The physics (RocketGPU kernel for training /
+ /// evals, the RLBot agent on its shadow sim for the pack) overrides the jump bit of a jump + dodge-direction choice on
+-/// every tick: jump is held released until the first tick where the car has < 3 wheels in contact, `has_jumped == false`
+-/// and its flip is available (and z < MAX_Z), and pressed from that tick on, which makes the rising edge there. No
+-/// pitch restriction, so backward / sideways links work. When on, the V2 1-tick release below skips those cars.
++/// every tick, but only while the car is *armed*: within [`V2F_LINK_WINDOW_TICKS`] of its last dash landing (a floor
++/// landing after a dodge). Outside the window every input passes through raw, so kickoff flips, ground flips,
++/// half-flips and aerial dodges are V2d's (V2e armed it always and blocked every flip after a jump). Inside it, a car
++/// whose jump is used but whose flip is left also passes through (aerial dodge); otherwise jump is held released until
++/// the first tick where the car has < 3 wheels in contact, `has_jumped == false` and its flip is available (and
++/// z < MAX_Z), then pressed (rising edge); no such tick = the press is dropped. The V2 1-tick release below applies to
++/// every car as in V2d.
+ pub fn link_trigger_enabled() -> bool {
+     static ON: OnceLock<bool> = OnceLock::new();
+     *ON.get_or_init(|| std::env::var("INDOCOCO_V2E_LINK_TRIGGER").is_ok_and(|v| v == "1"))
+@@ -48,15 +52,25 @@
+     now.jump && now.pitch.abs() + now.yaw.abs() + now.roll.abs() >= DODGE_DEADZONE
+ }
+ 
+-/// V2e link trigger, one physics tick: given the policy's choice `chosen` (held for the 8-tick step) and the car state
+-/// before this tick, returns the jump bit to apply this tick. Causal (no lookahead): for a jump + dodge-direction
+-/// choice, jump stays released until the first tick where the car has < 3 wheels in contact, `has_jumped == false` and
+-/// its flip is available (`!has_flipped && !has_double_jumped`), low (z < MAX_Z) and not demoed; if that tick follows a
+-/// tick with jump applied, jump is released one more tick so the next one is a rising edge. Other choices pass through.
+-/// Mirrors the RocketGPU kernel override in `StepEnvPreTickCar` (v2/patches/rocketgpu-v2e-link.patch).
++/// V2f link window: ticks after a dash landing during which the trigger is armed (0.3 s at 120 Hz, the chain reward's
++/// `v2e_link_window_s`; RocketGPU `kV2fLinkWindowTicks`).
++pub const V2F_LINK_WINDOW_TICKS: u32 = 36;
++
++/// V2f link trigger, one physics tick: given the applied choice `chosen` (the step's controls after the V2 1-tick
++/// release), the car state before this tick and whether the car is `armed` (within [`V2F_LINK_WINDOW_TICKS`] of its
++/// last dash landing), returns the jump bit to apply this tick. Not armed, not a jump + direction choice, or jump used
++/// with the flip left: `chosen.jump` (raw). Otherwise causal (no lookahead): jump stays released until the first tick
++/// where the car has < 3 wheels in contact, `has_jumped == false` and its flip is available
++/// (`!has_flipped && !has_double_jumped`), low (z < MAX_Z) and not demoed; if that tick follows a tick with jump applied,
++/// jump is released one more tick so the next one is a rising edge. Mirrors the RocketGPU kernel override in
++/// `StepEnvPreTickCar` (v2/patches/rocketgpu-v2f-window.patch).
+ #[must_use]
+-pub fn link_jump(chosen: &CarControls, st: &CarState, prev_applied_jump: bool) -> bool {
+-    if !link_candidate(chosen) {
++pub fn link_jump(chosen: &CarControls, st: &CarState, prev_applied_jump: bool, armed: bool) -> bool {
++    if !armed || !link_candidate(chosen) {
++        return chosen.jump;
++    }
++    let flip_left = st.has_jumped && !st.has_flipped && !st.has_double_jumped && !st.is_demoed && st.air_time_since_jump < FLIP_WINDOW;
++    if flip_left {
+         return chosen.jump;
+     }
+     let wheels = st.wheels_with_contact().iter().filter(|w| w.is_some()).count();
+@@ -69,6 +83,51 @@
+     link_ready && !prev_applied_jump
+ }
+ 
++/// Wheels touching a surface with an upward normal (n.z > 0.5), the RLBot-side "floor wheel".
++/// shortcut: any upward contact counts (RocketGPU also requires a world surface, so a wheel on the ball's top counts
++/// here only); upgrade if the link log shows ball / car-roof landings arming the window.
++#[must_use]
++pub fn floor_wheels(st: &CarState) -> usize {
++    st.wheels_with_contact().iter().filter(|w| w.as_ref().is_some_and(|h| h.hit_normal.z > 0.5)).count()
++}
++
++/// V2f link window of one car, fed once per physics tick with the state after that tick (the RocketGPU kernel does
++/// the same in `V2eRecordTick`): a dash landing = the first tick with >= 3 floor wheels after a dodge (`has_flipped`
++/// seen off the floor). [`Self::armed`] = the next tick is within [`V2F_LINK_WINDOW_TICKS`] of it.
++#[derive(Clone, Copy, Debug, Default)]
++pub struct LinkWindow {
++    dodge_air: bool,
++    prev_floor: bool,
++    /// Ticks since the last dash landing (0 = it was the last tick).
++    since_land: Option<u32>,
++}
++
++impl LinkWindow {
++    pub fn after_tick(&mut self, st: &CarState) {
++        if st.is_demoed {
++            *self = Self::default();
++            return;
++        }
++        let floor = floor_wheels(st) >= 3;
++        self.since_land = self.since_land.map(|t| t.saturating_add(1));
++        if !floor && st.has_flipped {
++            self.dodge_air = true;
++        }
++        if floor && !self.prev_floor && self.dodge_air {
++            self.since_land = Some(0);
++        }
++        if floor {
++            self.dodge_air = false;
++        }
++        self.prev_floor = floor;
++    }
++
++    #[must_use]
++    pub fn armed(&self) -> bool {
++        self.since_land.is_some_and(|t| t < V2F_LINK_WINDOW_TICKS)
++    }
++}
++
+ /// Releases jump on every car that [`wants_release`]; returns `(car, controls)` to restore after one tick.
+ /// Call after the step's controls are set (`Env::pre_step`) and before any physics tick.
+ /// Used by `indococo_bot::env::step_env` in `--selftest` (the live RLBot tick path uses `agent.rs`).
+@@ -77,7 +136,7 @@
+     for i in 0..arena.num_cars() {
+         let st = arena.get_car_state(i);
+         let now = *arena.get_car_controls(i);
+-        if wants_release(st.prev_controls(), &now, st) && !(link_trigger_enabled() && link_candidate(&now)) {
++        if wants_release(st.prev_controls(), &now, st) {
+             out.push((i, now));
+         }
+     }

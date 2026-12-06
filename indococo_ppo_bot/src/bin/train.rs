@@ -2208,6 +2208,7 @@ fn main() {
         "widen-team" => widen_team(Path::new(arg(1)), Path::new(arg(2))),
         "widen-pred" => widen_pred(Path::new(arg(1)), Path::new(arg(2))),
         "widen-v2e" => widen_v2e(Path::new(arg(1)), Path::new(arg(2))),
+        "trace-v2f" => trace_v2f(Path::new(arg(1)), Path::new(arg(2)), Path::new(arg(3)), arg(4).parse().expect("decisions")),
         "widen-critic-extras" => widen_critic_extras(Path::new(arg(1)), Path::new(arg(2))),
         "export" => export(Path::new(arg(1)), Path::new(arg(2))),
         "record" => record(
@@ -4058,9 +4059,16 @@ mod role_metric_tests {
         assert_eq!(h2h_role_params_from(Some("")), RoleParams::default());
     }
 
+    /// V2f: only the armed side's team bit is set, whichever team side A plays.
+    #[test]
+    fn h2h_link_mask_per_side() {
+        assert_eq!([h2h_link_mask(true, false, 0), h2h_link_mask(true, false, 1)], [1, 2]);
+        assert_eq!([h2h_link_mask(false, true, 0), h2h_link_mask(true, true, 1), h2h_link_mask(false, false, 0)], [2, 3, 0]);
+    }
+
     #[test]
     fn n_h2h_in_sync() {
-        assert_eq!(N_H2H, 69);
+        assert_eq!(N_H2H, 77);
         assert_eq!(N_H2H, indococo_bot::h2h_counters::N_H2H);
     }
 }
@@ -4082,7 +4090,132 @@ fn h2h_role_params() -> indococo_bot::team::RoleParams {
     h2h_role_params_from(std::env::var("H2H_REWARD_CONFIG").ok().as_deref())
 }
 
-const N_H2H: usize = 69;
+const N_H2H: usize = 77;
+
+/// V2f: the h2h link trigger arms a side only with `INDOCOCO_V2E_LINK_TRIGGER=1` and a V2e-wide (348) actor at `ck`.
+fn h2h_link_side(ck: &Path) -> bool {
+    rlgymppo::dash_macro::link_trigger_enabled()
+        && indococo_bot::v2e::v2e_obs()
+        && bpk_input_width(&ck.join("actor.bpk")).is_ok_and(|w| w == indococo_bot::obs::PRED_OBS_SIZE + indococo_bot::v2e::V2E_LEN)
+}
+
+/// V2f: RocketGPU link-trigger team mask (bit 0 Blue, bit 1 Orange) for an h2h arena whose side A plays `a_team`.
+fn h2h_link_mask(a_on: bool, b_on: bool, a_team: u8) -> i32 {
+    (if a_on { 1 << a_team } else { 0 }) | (if b_on { 1 << (1 - a_team) } else { 0 })
+}
+
+/// Column names of `trace-v2f` (one row per car per physics tick).
+const TRACE_V2F_COLS: &str = "game,decision,tick_in_step,tick,car,team,side,net,action,\
+raw_throttle,raw_steer,raw_pitch,raw_yaw,raw_roll,raw_jump,raw_boost,raw_handbrake,released_jump,\
+post_throttle,post_steer,post_pitch,post_yaw,post_roll,post_jump,post_boost,post_handbrake,\
+armed,dash_land_age_ticks,armed_press,\
+pos_x,pos_y,pos_z,vel_x,vel_y,vel_z,ang_vel_x,ang_vel_y,ang_vel_z,rot_pitch,rot_yaw,rot_roll,\
+fwd_x,fwd_y,fwd_z,up_x,up_y,up_z,on_ground,wheels_in_contact,has_jumped,has_double_jumped,has_flipped,\
+flip_available,flip_time,air_time_since_jump,boost_amount,is_demoed,dodge_start,ball_x,ball_y,ball_z";
+
+/// V2f smoke trace: one kickoff-start game of `a` (side A, Blue, link trigger armed if 348-wide) vs `b` (side B,
+/// Orange; raw if 270-wide) on the RocketGPU CPU arena with the trainer's step (`env::step_env` order: controls set,
+/// V2 1-tick release, physics ticks with the kernel trigger), but one tick at a time so every tick is logged:
+/// raw = the policy's held controls for the step, released_jump = after the host release, post = the controls the
+/// physics applied (`last_controls` after the tick, i.e. after the kernel trigger); car state after the tick.
+/// `armed` = the kernel's window state before the tick (`v2f_dash_land_seq`, needs INDOCOCO_V2E_OBS=1).
+/// Deterministic argmax actions; a new kickoff after each goal / timeout. Columns: [`TRACE_V2F_COLS`].
+fn trace_v2f(a: &Path, b: &Path, out: &Path, decisions: usize) {
+    use std::io::Write as _;
+    use rlgymppo::rlgym::rocketsim::{Arena, CarControls};
+    init_from_default(true).expect("load collision meshes");
+    let dev = Device::flex();
+    let (na, nb) = (load_actor(a, &dev), load_actor(b, &dev));
+    let (la, lb) = (h2h_link_side(a), h2h_link_side(b));
+    let mask = h2h_link_mask(la, lb, 0);
+    let mix = vec![WeightedSetter { opp_weights: Default::default(), mode_weights: Default::default(), weight: 1.0,
+        kind: indococo_bot::setters::SetterKind::Kickoff }];
+    Arena::v2f_set_link_teams(mask);
+    let mut env = create_env(&RewardConfig::default(), &mix);
+    Arena::v2f_set_link_teams(-1);
+    let (mut state, mut obs, _) = env.reset();
+    let mut w = std::io::BufWriter::new(std::fs::File::create(out).expect("trace csv"));
+    writeln!(w, "{TRACE_V2F_COLS}").unwrap();
+    let ncols = TRACE_V2F_COLS.split(',').count();
+    let (mut game, mut tick) = (0usize, 0u64);
+    let mut prev_flip: Vec<bool> = Vec::new();
+    let b01 = |x: bool| u8::from(x);
+    for d in 0..decisions {
+        let view = StateView::from_game_state(&state);
+        let teams: Vec<u8> = view.cars.iter().map(|c| c.team).collect();
+        let (oa, ob): (Vec<&Vec<f32>>, Vec<&Vec<f32>>) = (
+            obs.iter().zip(&teams).filter(|(_, t)| **t == 0).map(|(o, _)| o).collect(),
+            obs.iter().zip(&teams).filter(|(_, t)| **t != 0).map(|(o, _)| o).collect(),
+        );
+        let (aa, ab) = (argmax_actions(&na, &oa, &dev), argmax_actions(&nb, &ob, &dev));
+        let (mut ia, mut ib) = (0, 0);
+        let acts: Vec<usize> = teams.iter().map(|&t| if t == 0 { ia += 1; aa[ia - 1] } else { ib += 1; ab[ib - 1] }).collect();
+        env.pre_step(&state, &acts);
+        let n = env.arena.num_cars();
+        let raw: Vec<CarControls> = (0..n).map(|i| *env.arena.get_car_controls(i)).collect();
+        let released = if rlgymppo::dash_macro::enabled() { rlgymppo::dash_macro::release(&mut env.arena) } else { Vec::new() };
+        for k in 0..indococo_bot::consts::TICK_SKIP {
+            let rel: Vec<CarControls> = (0..n).map(|i| *env.arena.get_car_controls(i)).collect();
+            let v2e_pre = env.arena.v2e_cars();
+            env.step_physics(1);
+            if k == 0 {
+                rlgymppo::dash_macro::restore(&mut env.arena, &released);
+            }
+            let v2e_post = env.arena.v2e_cars();
+            let ball = env.arena.get_ball_state().phys.pos;
+            for i in 0..n {
+                let st = *env.arena.get_car_state(i);
+                let team = teams[i];
+                let (armed, age, press) = match (v2e_pre.get(i), v2e_post.get(i)) {
+                    (Some(p), Some(q)) => {
+                        let age = if p.v2f_dash_land_seq != 0 { i64::from(p.seq) - i64::from(p.v2f_dash_land_seq) } else { -1 };
+                        let on = mask & (1 << team) != 0 && age >= 0 && age < 36;
+                        (on.to_string(), age.to_string(), (q.v2f_armed_press_seq == p.seq + 1).to_string())
+                    }
+                    _ => (String::new(), String::new(), String::new()),
+                };
+                // post = the physics' input after the host release (rel) with the kernel's applied jump bit.
+                let mut pc = rel[i];
+                if let Some(q) = v2e_post.get(i) {
+                    pc.jump = q.v2f_applied_jump != 0;
+                }
+                let r = raw[i];
+                let m = st.phys.rot_mat;
+                let (f, rt, u) = (m.x_axis, m.y_axis, m.z_axis);
+                let (pitch, yaw, roll) = (f.z.clamp(-1.0, 1.0).asin(), f.y.atan2(f.x), (-rt.z).atan2(u.z));
+                let wheels = st.wheels_with_contact().iter().filter(|x| x.is_some()).count();
+                let flip_avail = !st.has_flipped && !st.has_double_jumped && !st.is_demoed
+                    && (st.is_on_ground() || (st.has_jumped && st.air_time_since_jump < 1.25));
+                let row = format!(
+                    "{game},{d},{k},{tick},{i},{team},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{armed},{age},{press},\
+{},{},{},{},{},{},{},{},{},{pitch},{yaw},{roll},{},{},{},{},{},{},{},{wheels},{},{},{},{},{},{},{},{},{},{},{},{}",
+                    if team == 0 { "A" } else { "B" }, if team == 0 { a.display().to_string() } else { b.display().to_string() }, acts[i],
+                    r.throttle, r.steer, r.pitch, r.yaw, r.roll, b01(r.jump), b01(r.boost), b01(r.handbrake), b01(rel[i].jump),
+                    pc.throttle, pc.steer, pc.pitch, pc.yaw, pc.roll, b01(pc.jump), b01(pc.boost), b01(pc.handbrake),
+                    st.phys.pos.x, st.phys.pos.y, st.phys.pos.z, st.phys.vel.x, st.phys.vel.y, st.phys.vel.z,
+                    st.phys.ang_vel.x, st.phys.ang_vel.y, st.phys.ang_vel.z, f.x, f.y, f.z, u.x, u.y, u.z,
+                    b01(st.is_on_ground()), b01(st.has_jumped), b01(st.has_double_jumped), b01(st.has_flipped), b01(flip_avail),
+                    st.flip_time, st.air_time_since_jump, st.boost, b01(st.is_demoed),
+                    b01(st.has_flipped && !prev_flip.get(i).copied().unwrap_or(true)), ball.x, ball.y, ball.z
+                );
+                assert_eq!(row.split(',').count(), ncols, "trace row width");
+                writeln!(w, "{row}").unwrap();
+            }
+            prev_flip = (0..n).map(|i| env.arena.get_car_state(i).has_flipped).collect();
+            tick += 1;
+        }
+        let res = env.post_step();
+        if res.is_terminal || res.truncated {
+            game += 1;
+            (state, obs, _) = env.reset();
+            prev_flip.clear();
+        } else {
+            (state, obs) = (res.state, res.obs);
+        }
+    }
+    w.flush().unwrap();
+    println!("TRACE_V2F {{\"out\":\"{}\",\"ticks\":{tick},\"games\":{},\"mask\":{mask},\"cols\":{ncols}}}", out.display(), game + 1);
+}
 
 fn h2h(a: &Path, b: &Path, games: usize, threads: usize) {
     init_from_default(true).expect("load collision meshes");
@@ -4126,7 +4259,12 @@ fn h2h(a: &Path, b: &Path, games: usize, threads: usize) {
         out[format!("wavedashes_per_car_min_{s}")] = (tot[59 + k] as f64 / car_min.max(1e-9)).into();
         out[format!("chain_dashes_per_car_min_{s}")] = (tot[61 + k] as f64 / car_min.max(1e-9)).into();
         out[format!("time_to_possession_s_{s}")] = (tot[63 + k] as f64 / tot[65 + k].max(1) as f64 / 15.0).into();
+        // V2f flip metrics (FlipCounter): dodges and half-flips per car-minute, share of car-kickoffs with a dodge.
+        out[format!("dodges_per_car_min_{s}")] = (tot[69 + k] as f64 / car_min.max(1e-9)).into();
+        out[format!("kickoff_flip_rate_{s}")] = (tot[73 + k] as f64 / tot[71 + k].max(1) as f64).into();
+        out[format!("half_flips_per_car_min_{s}")] = (tot[75 + k] as f64 / car_min.max(1e-9)).into();
     }
+    out["link_trigger_mask"] = serde_json::json!({"a": h2h_link_side(a), "b": h2h_link_side(b)});
     // TM1 team metrics (team modes only): per side a / b.
     if indococo_bot::obs::team_size() > 1 {
         let steps = tot[19].max(1) as f64;
@@ -4187,9 +4325,14 @@ fn h2h_worker(mix: &[WeightedSetter], a: &Path, b: &Path, games: usize, seed: u6
         gid: usize,
         dash: indococo_bot::rewards::chain_dash::ChainDashTracker,
         clock: indococo_bot::h2h_counters::PossessionClock,
+        flips: indococo_bot::h2h_counters::FlipCounter,
     }
     let mut traj = traj_writer("h2h", seed);
+    let (link_a, link_b) = (h2h_link_side(a), h2h_link_side(b));
     let mut new_game = |k: usize, started: &mut usize| -> G {
+        // V2f: arm the link trigger only for the side(s) whose net is V2e-wide; a 270-wide net plays raw controls.
+        let a_team = (k % 2) as u8;
+        rlgymppo::rlgym::rocketsim::Arena::v2f_set_link_teams(h2h_link_mask(link_a, link_b, a_team));
         let mut env = create_env(&RewardConfig::default(), mix);
         let (state, obs, _) = env.reset();
         let prev = StateView::from_game_state(&state);
@@ -4209,7 +4352,9 @@ fn h2h_worker(mix: &[WeightedSetter], a: &Path, b: &Path, games: usize, seed: u6
         let mut dash = indococo_bot::rewards::chain_dash::ChainDashTracker::default();
         dash.reset(&prev);
         let clock = indococo_bot::h2h_counters::PossessionClock::new();
-        G { env, state, obs, prev, a_team: (k % 2) as u8, uses, touches, roles, live, gid, dash, clock }
+        let mut flips = indococo_bot::h2h_counters::FlipCounter::default();
+        flips.reset(&prev);
+        G { env, state, obs, prev, a_team, uses, touches, roles, live, gid, dash, clock, flips }
     };
     let mut gs: Vec<G> = (0..ENVS).map(|k| new_game(k, &mut started)).collect();
     while gs.iter().any(|g| g.live) {
@@ -4257,6 +4402,17 @@ fn h2h_worker(mix: &[WeightedSetter], a: &Path, b: &Path, games: usize, seed: u6
                     let side = usize::from(view.cars[i].team != g.a_team);
                     out[59 + side] += 1;
                     out[61 + side] += u64::from(l.chain > 0);
+                }
+            }
+            // V2f flip metrics, every mode.
+            let fe = g.flips.step(&view);
+            for (i, c) in view.cars.iter().enumerate() {
+                let side = usize::from(c.team != g.a_team);
+                out[69 + side] += u64::from(fe.dodges[i]);
+                out[75 + side] += u64::from(fe.half_flips[i]);
+                if let Some(k) = &fe.kickoff_done {
+                    out[71 + side] += 1;
+                    out[73 + side] += u64::from(k[i]);
                 }
             }
             let touched = [0, 1].map(|s| view.cars.iter().any(|c| usize::from(c.team != g.a_team) == s && c.ball_touches > 0));

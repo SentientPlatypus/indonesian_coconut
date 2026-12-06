@@ -64,6 +64,20 @@ pub struct ChainDashParams {
     pub v2e_away_scale: f64,
     /// V2e: cost (reward units, before the chain_dash weight) on a step whose jump+direction choice produced no dodge.
     pub v2e_no_dodge_cost: f64,
+    /// V2f: charge `v2e_no_dodge_cost` only when the press was evaluated inside an armed link window (the windowed
+    /// trigger's `v2f_armed_press_seq` in the trace), never for a press outside it.
+    pub v2f_no_dodge_armed_only: bool,
+    /// V2f: flat bonus (reward units, before the weight) per settled 2nd+ link of a chain, on top of the net-gain pay.
+    /// 0 = off. Paid only if the link's dodge started below `v2f_link_max_speed` and the link gained at least
+    /// `v2f_link_min_gain` (settle speed - speed before its dodge).
+    pub v2f_link_bonus: f64,
+    /// V2f: total flat bonus per chain (6 = 12 bonus links at 0.5).
+    pub v2f_link_bonus_cap: f64,
+    pub v2f_link_min_gain: f64,
+    pub v2f_link_max_speed: f64,
+    /// V2f: the chain's flat bonus is clawed back when the chain ends more than this (uu/s) below its entry speed.
+    /// 0 = off.
+    pub v2f_clawback_drop: f64,
 }
 
 /// V2e regulator state (process-wide: all envs share one multiplier). EMA of the chain_dash share of |reward|, and the
@@ -124,6 +138,12 @@ impl Default for ChainDashParams {
             // Smoke (exp_V2e_smoke, 2026-12-04): 0.01 x chain weight 40 made the cost ~4% of |reward| and pinned the regulator
             // at its 0.05 floor; 0.001 keeps the cost ~0.4% share.
             v2e_no_dodge_cost: 0.001,
+            v2f_no_dodge_armed_only: false,
+            v2f_link_bonus: 0.0,
+            v2f_link_bonus_cap: 6.0,
+            v2f_link_min_gain: 50.0,
+            v2f_link_max_speed: 2200.0,
+            v2f_clawback_drop: 200.0,
         }
     }
 }
@@ -186,6 +206,20 @@ struct V2eChain {
     /// Taper / direction factor of the latest link.
     taper: f64,
     dir: f64,
+    /// V2f: speed just before the pending link's dodge, and its index in the chain (1 = first link).
+    link_start: f64,
+    link_idx: u32,
+    /// V2f: flat link bonus paid in this chain (clawed back on a slow chain end).
+    bonus_paid: f64,
+}
+
+/// V2f: the chain's flat bonus to claw back when it ends at `end_speed` (0 if it ended within `v2f_clawback_drop`).
+fn v2f_clawback(v: &V2eChain, end_speed: f64, p: &ChainDashParams) -> f64 {
+    if v.active && p.v2f_clawback_drop > 0.0 && v.bonus_paid > 0.0 && end_speed < v.start_speed - p.v2f_clawback_drop {
+        v.bonus_paid
+    } else {
+        0.0
+    }
 }
 
 fn hspeed(c: &CarView) -> f64 {
@@ -530,6 +564,7 @@ impl ChainDashTracker {
                 let dir = if s.forward_speed > 0.0 || toward_ball { 1.0 } else { p.v2e_away_scale };
                 // an earlier link is settled when its floor landing comes, or when the next dodge starts
                 let settle_before = d.pending_link && (landed || dodged);
+                let (pend_start, pend_idx) = (d.v2e.link_start, d.v2e.link_idx);
                 if landed {
                     d.v2e.last_floor_land = Some(tick);
                 }
@@ -549,11 +584,15 @@ impl ChainDashTracker {
                         v.links += 1;
                         v.taper = taper;
                         v.dir = dir;
+                        v.link_start = d.prev_hspeed;
+                        v.link_idx = v.links;
                         d.pending_link = true;
                         d.dodge_is_link = true;
                     } else {
                         d.pending_link = false;
                         d.dodge_is_link = false;
+                        // a new (non-link) dodge ends the current chain
+                        pay.links -= v2f_clawback(&d.v2e, d.prev_hspeed, &p);
                         let last = d.v2e.last_floor_land;
                         if d.prev_hspeed < p.v2e_chain_start_max {
                             d.v2e = V2eChain {
@@ -577,6 +616,17 @@ impl ChainDashTracker {
                     let inc = (net - v.credited).max(0.0);
                     v.credited += inc;
                     pay.links += (inc / CAR_MAX_SPEED).min(1.0) * v.taper * v.dir * p.v2e_link_scale;
+                    // V2f flat bonus for a 2nd+ link (guards: started below max speed, gained >= min gain; capped)
+                    if p.v2f_link_bonus > 0.0
+                        && pend_idx >= 2
+                        && pend_idx <= v.links
+                        && pend_start < p.v2f_link_max_speed
+                        && s.hspeed - pend_start >= p.v2f_link_min_gain
+                    {
+                        let b = p.v2f_link_bonus.min((p.v2f_link_bonus_cap - v.bonus_paid).max(0.0));
+                        v.bonus_paid += b;
+                        pay.links += b;
+                    }
                     if landed {
                         d.pending_link = false;
                     }
@@ -596,6 +646,7 @@ impl ChainDashTracker {
                 if v.active && !dodged && !d.pending_link {
                     if let Some(l) = v.last_floor_land {
                         if tick.saturating_sub(l) > link_window {
+                            pay.links -= v2f_clawback(v, s.hspeed, &p);
                             v.active = false;
                         }
                     }
@@ -635,10 +686,12 @@ impl StepReward for ChainDash {
             return pays
                 .iter()
                 .zip(&state.cars)
-                .map(|(x, c)| {
+                .enumerate()
+                .map(|(i, (x, c))| {
                     // small boost_waste-style cost: a jump+direction choice that produced no dodge in this step
                     let dodged = x.dodged;
-                    let cost = if c.jump_dir_choice && !dodged { p.v2e_no_dodge_cost } else { 0.0 };
+                    let armed = !p.v2f_no_dodge_armed_only || self.v2e.as_ref().is_some_and(|v| v.armed_press(i));
+                    let cost = if c.jump_dir_choice && !dodged && armed { p.v2e_no_dodge_cost } else { 0.0 };
                     (x.wavedash + x.links) * scale - cost
                 })
                 .collect();
@@ -884,5 +937,58 @@ mod tests {
         let l2 = run(&mut t, vec![ground(9, 950.0), dodge(10, 950.0), air(11, 1200.0), ground(12, 1300.0)]);
         let want = (300.0 / CAR_MAX_SPEED) * p.v2e_link_scale;
         assert!((l2 - want).abs() < 1e-9, "net link pay {l2} want {want}");
+    }
+
+    /// V2f flat link bonus: 0.5 per settled 2nd+ link (not the 1st), only with >= +50 uu/s and a start below 2200,
+    /// capped at 6 per chain, clawed back when the chain ends > 200 uu/s below its entry speed.
+    #[test]
+    fn v2f_link_bonus_guards_cap_and_clawback() {
+        let ground = |k: u64, sp: f64| TickSample { on_ground: true, ..ts(k, false, false, 1.0, sp, true) };
+        let dodge = |k: u64, sp: f64| TickSample { on_ground: true, floor_pose: true, ..ts(k, true, true, 0.0, sp, true) };
+        let air = |k: u64, sp: f64| TickSample { has_flipped: true, flip_time: 0.02, ..ts(k, true, true, 0.02, sp, false) };
+        let p = ChainDashParams { v2f_link_bonus: 0.5, ..ChainDashParams::default() };
+        let run = |t: &mut ChainDashTracker, ticks: Vec<TickSample>| -> f64 {
+            let last = ticks.last().unwrap().tick;
+            t.step_v2e(&st(last, car(17.0, 0.0, true, false, 1.0)), &[ticks]).iter().map(|x| x.links).sum()
+        };
+        // one dash cycle from tick k: start speed a, land at b
+        let cycle = |t: &mut ChainDashTracker, k: u64, a: f64, b: f64| run(t, vec![ground(k, a), dodge(k + 1, a), air(k + 2, a), ground(k + 3, b)]);
+        let net = |uu: f64| (uu / CAR_MAX_SPEED) * p.v2e_link_scale;
+        let mut t = ChainDashTracker::new(p.clone());
+        t.reset(&st(0, car(17.0, 1000.0, true, false, 1.0)));
+        assert_eq!(cycle(&mut t, 1, 1000.0, 1100.0), 0.0, "entry dodge: no link pay");
+        let l1 = cycle(&mut t, 5, 1100.0, 1200.0);
+        assert!((l1 - net(200.0)).abs() < 1e-9, "1st link: net gain only, no bonus ({l1})");
+        let l2 = cycle(&mut t, 9, 1200.0, 1300.0);
+        assert!((l2 - (net(100.0) + 0.5)).abs() < 1e-9, "2nd link: net + 0.5 ({l2})");
+        let l3 = cycle(&mut t, 13, 1300.0, 1320.0);
+        assert!((l3 - net(20.0)).abs() < 1e-9, "+20 uu/s link: no bonus ({l3})");
+        // chain ends (window passes) at 700 < 1000 - 200: the 0.5 bonus is clawed back
+        let end = run(&mut t, (17..60).map(|k| ground(k, 700.0)).collect());
+        assert!((end + 0.5).abs() < 1e-9, "clawback {end}");
+
+        // cap: 14 links of +60 uu/s from 600 -> 12 bonus links x 0.5 = 6; no clawback when the chain ends fast
+        let mut t = ChainDashTracker::new(p.clone());
+        t.reset(&st(0, car(17.0, 600.0, true, false, 1.0)));
+        let mut sp = 600.0;
+        cycle(&mut t, 1, sp, sp + 60.0);
+        sp += 60.0;
+        let mut total = 0.0;
+        for n in 0..14u64 {
+            total += cycle(&mut t, 5 + 4 * n, sp, sp + 60.0);
+            sp += 60.0;
+        }
+        let want = net(sp - 600.0) + 6.0;
+        assert!((total - want).abs() < 1e-6, "capped total {total} want {want}");
+        let end = run(&mut t, (61..110).map(|k| ground(k, sp)).collect());
+        assert_eq!(end, 0.0, "fast end: no clawback");
+
+        // a link starting at 2200+ uu/s pays no bonus
+        let mut t = ChainDashTracker::new(ChainDashParams { v2e_chain_start_max: 3000.0, ..p.clone() });
+        t.reset(&st(0, car(17.0, 2150.0, true, false, 1.0)));
+        cycle(&mut t, 1, 2150.0, 2200.0);
+        cycle(&mut t, 5, 2200.0, 2260.0);
+        let hi = cycle(&mut t, 9, 2260.0, 2320.0);
+        assert!((hi - net(60.0)).abs() < 1e-9, "2nd link above 2200: no bonus ({hi})");
     }
 }
