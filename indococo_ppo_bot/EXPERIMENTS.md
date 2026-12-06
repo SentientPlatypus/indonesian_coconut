@@ -5713,3 +5713,24 @@ end. The no-dodge cost now needs the raw press to fail too (`V2eStep::armed_pres
 and no armed rising edge reached the physics). Same rule in `dash_macro::link_jump(.., press_age)` (h2h / parity) and
 the RLBot agent (`PressAge`), deploy-r5. Everything else (rewards, setters, opponents, KL anchor, launcher, gates) is
 V2f's.
+
+**Smoke (`exp_V2f2_smoke`, 75,542.6M -> 75,612.8M, 70.2M steps, dodge gate ratio 1.027).** vs TM13 1v1 / 2v2 / 3v3: win
+rate 77.9 / 66.3 / 76.9%, dodges/car-min 16.64 / 15.44 / 14.68, kickoff flip rate 1.00 / 0.54 / 0.46, half-flips 0.09 /
+0.15 / 0.16, chain dashes 0.117 / 0.044 / 0.039. vs V2d: 48.1 / 49.0 / 43.3%, dodges 16.13 / 14.91 / 14.94. Galactus
+1v1 (old, unseeded eval; see below): 28-76. Trace (`/workspace/replay-analysis/v2f2_smoke/`, 1800 decisions vs V2d,
+`window_stats.py`): armed jump 1 -> 0 ticks 4 (V2f: 53), at a step's end 0 (V2f: 12), steps ending zeroed 0 (V2f: 12);
+both presses were fresh ticks 0 / 1 that waited 2 ticks, then jumped. Follow-up dodges inside 36 ticks of a dash
+landing: V2f2 2 (both a jump then an air dodge at age 30, 0 wheels; 25 landings), V2d side 1 (32 landings); the first V2f smoke
+had 0 for the trained side and 4 for its V2d side.
+
+**Link metric (eval only).** `links_trigger_per_car_min_{a,b}` / `links_raw_per_car_min_{a,b}` in h2h and galactus-h2h
+(README "V2f windowed link trigger"). A link is a jump + direction press that reaches the physics as a rising edge from a
+link-ready pose (< 3 wheels, no jump used, z < 150) within 36 ticks of a dash landing. Trigger = the link rule released
+a press that had waited >= 1 tick; raw = it went straight through (armed or not). Not links: the 2-tick fallback jump from
+4 wheels, and a dodge after a jump (t=2648: 0 wheels, `has_jumped`) even while armed. The chain reward's link needs the
+dodge to start in floor pose (`is_link = v.active && s.floor_pose && gap <= link_window`, `floor_pose` = >= 1 floor wheel at the
+dodge tick); it never reads the armed flag (test `v2f2_air_dodge_after_a_jump_inside_the_window_is_not_a_link`).
+
+**Eval seeding.** h2h games (vs TM13 / V2d, 104 games, 3% random actions per decision from the worker seed) are
+all distinct: 104 / 104 unique full trajectories in both. `galactus-h2h` was not: both sides greedy, no noise, spawn
+OS-random, jitter off. Now every game is seeded (see README) and the seeds are unit-tested distinct.

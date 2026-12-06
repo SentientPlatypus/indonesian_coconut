@@ -1,4 +1,4 @@
-//! Named layout of the 77-slot `h2h` counter array in `src/bin/train.rs`, and the V2f [`FlipCounter`].
+//! Named layout of the 81-slot `h2h` counter array in `src/bin/train.rs`, and the V2f [`FlipCounter`].
 //!
 //! The train binary still writes and reads raw indices (`tot[9 + k]`, …).
 //! Wiring [`H2hCounters`] into `h2h` / `h2h_worker` is deferred until after
@@ -7,7 +7,7 @@
 //! later mechanical swap can be checked.
 
 /// Length of the `h2h_worker` output array (`train.rs` `N_H2H`).
-pub const N_H2H: usize = 77;
+pub const N_H2H: usize = 81;
 
 /// One named field of the `h2h` counter array.
 ///
@@ -46,7 +46,7 @@ impl H2hField {
     }
 }
 
-/// The 77-slot `h2h` layout, one entry per named field.
+/// The 81-slot `h2h` layout, one entry per named field.
 ///
 /// Index map (matches `h2h` JSON / `h2h_worker` writes in `train.rs`):
 /// 0 wins, 1 losses, 2 draws, 3–4 resets a/b, 5–6 uses a/b, 7–8 demos_against
@@ -60,7 +60,7 @@ impl H2hField {
 /// 53–54 deepest_car_depth (sum), 55–56 bumps, 57–58 demos, 59–60 wavedashes,
 /// 61–62 chain_dashes, 63–64 regain_steps (sum), 65–66 regains, 67–68 all_car_steps
 /// (V2c: every mode, kickoffs included), 69–70 dodges, 71–72 kickoff_cars (car-kickoffs), 73–74 kickoff_flips,
-/// 75–76 half_flips (V2f, [`FlipCounter`]).
+/// 75–76 half_flips (V2f, [`FlipCounter`]), 77–78 links_trigger, 79–80 links_raw (V2f2 eval, [`LinkCounter`]).
 pub const H2H_FIELDS: &[H2hField] = &[
     H2hField::shared("wins", 0),
     H2hField::shared("losses", 1),
@@ -103,6 +103,8 @@ pub const H2H_FIELDS: &[H2hField] = &[
     H2hField::sides("kickoff_cars", 71),
     H2hField::sides("kickoff_flips", 73),
     H2hField::sides("half_flips", 75),
+    H2hField::sides("links_trigger", 77),
+    H2hField::sides("links_raw", 79),
 ];
 
 /// Named `h2h` counters, one field per metric. Convertible to and from the
@@ -150,6 +152,8 @@ pub struct H2hCounters {
     pub kickoff_cars: [u64; 2],
     pub kickoff_flips: [u64; 2],
     pub half_flips: [u64; 2],
+    pub links_trigger: [u64; 2],
+    pub links_raw: [u64; 2],
 }
 
 impl H2hCounters {
@@ -199,6 +203,8 @@ impl H2hCounters {
             kickoff_cars: side(71),
             kickoff_flips: side(73),
             half_flips: side(75),
+            links_trigger: side(77),
+            links_raw: side(79),
         }
     }
 
@@ -275,6 +281,8 @@ impl H2hCounters {
             self.kickoff_cars,
             self.kickoff_flips,
             self.half_flips,
+            self.links_trigger,
+            self.links_raw,
         ]
         .into_iter()
             .enumerate()
@@ -349,6 +357,44 @@ pub struct FlipEvents {
     pub half_flips: Vec<bool>,
     /// The kickoff ended this step (first touch): per car, it dodged during the kickoff.
     pub kickoff_done: Option<Vec<bool>>,
+}
+
+/// V2f2 eval metric: dash-landing-window links split by how the press reached the physics. The RocketGPU kernel counts
+/// per car, mod 256, applied jump rising edges with a direction press from a link-ready pose (< 3 wheels, no jump
+/// used, z < 150) inside the 36-tick window after a dash landing: `trig` = the trigger delayed a fresh press and
+/// released it when the car became link-ready, `raw` = the press went straight through (armed or not: the 2-tick
+/// fallback never counts, it jumps from 4 wheels). This turns the running counts into per-decision deltas.
+#[derive(Clone, Debug, Default)]
+pub struct LinkCounter {
+    prev: Vec<(u8, u8)>,
+}
+
+/// One decision is 8 ticks and the kernel counts at most one link per tick; a bigger jump means the counter was
+/// zeroed (arena reset), not 250 links.
+fn delta(d: u8) -> u32 {
+    if d <= 8 { u32::from(d) } else { 0 }
+}
+
+impl LinkCounter {
+    /// `counts`: per car (state order) the kernel's running `(trig, raw)` counts.
+    pub fn reset(&mut self, counts: &[(u32, u32)]) {
+        self.prev = counts.iter().map(|&(t, r)| (t as u8, r as u8)).collect();
+    }
+
+    /// Links since the last call, per car `(trigger, raw)`; empty counts (counters not downloaded) give no cars.
+    pub fn step(&mut self, counts: &[(u32, u32)]) -> Vec<(u32, u32)> {
+        if self.prev.len() != counts.len() {
+            self.reset(counts);
+            return vec![(0, 0); counts.len()];
+        }
+        let out = counts
+            .iter()
+            .zip(&self.prev)
+            .map(|(&(t, r), &(pt, pr))| (delta((t as u8).wrapping_sub(pt)), delta((r as u8).wrapping_sub(pr))))
+            .collect();
+        self.reset(counts);
+        out
+    }
 }
 
 /// Steps (8 ticks each, 1.0 s) a half-flip has from its dodge to the ground.
@@ -447,6 +493,19 @@ mod tests {
         assert_eq!(e.half_flips, vec![false, false], "too late");
     }
 
+    /// Per-decision deltas of the kernel's mod-256 link counts, per car, including the wrap and a car-count change.
+    #[test]
+    fn link_counter_deltas_wrap_and_split() {
+        let mut lc = super::LinkCounter::default();
+        lc.reset(&[(0, 0), (254, 255)]);
+        assert_eq!(lc.step(&[(1, 0), (254, 255)]), vec![(1, 0), (0, 0)], "trigger link on car 0 only");
+        assert_eq!(lc.step(&[(1, 2), (1, 1)]), vec![(0, 2), (3, 2)], "raw links; car 1 wrapped past 255");
+        assert_eq!(lc.step(&[(1, 2), (1, 1)]), vec![(0, 0), (0, 0)], "no new link: zero");
+        assert_eq!(lc.step(&[(4, 4), (4, 4)]), vec![(3, 2), (3, 3)]);
+        assert_eq!(lc.step(&[(0, 0), (4, 4)]), vec![(0, 0), (0, 0)], "counter zeroed by a reset is not 252 links");
+        assert_eq!(lc.step(&[]), vec![], "counters not downloaded: no cars");
+    }
+
     #[test]
     fn possession_clock_times_regains() {
         let mut c = super::PossessionClock::new();
@@ -509,5 +568,6 @@ mod tests {
         assert_eq!(named.demos, [58 * 3, 59 * 3]);
         assert_eq!(named.all_car_steps, [68 * 3, 69 * 3]);
         assert_eq!(named.half_flips, [76 * 3, 77 * 3]);
+        assert_eq!((named.links_trigger, named.links_raw), ([78 * 3, 79 * 3], [80 * 3, 81 * 3]));
     }
 }

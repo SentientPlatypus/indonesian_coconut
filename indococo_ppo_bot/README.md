@@ -209,6 +209,12 @@ choice, so it ate kickoff flips, front flips from flat ground, half-flips and do
   held (V2d), and nothing ends a step zeroed (host presses start on tick 0 or 1). V2f (before 2026-12-06 3 AM ET)
   dropped a press whose window never opened: it ate V2d's follow-up dashes (Chiefs' smoke-trace review).
   `v2f_armed_edge_seq` records an armed press that reached the physics as a rising edge. Unarmed: raw controls.
+  Eval-only link counters (`v2f_links_trig` / `v2f_links_raw`, mod-256 bytes in the old `v2f_pad`, exposed by
+  `rg_v2e_cars`, never read by the physics): an applied jump rising edge with a direction press from a link-ready pose
+  (< 3 wheels, no jump / flip used, z < 150, not demoed) inside the 36-tick dash-landing window. `trig` = the link rule
+  released a fresh press that had waited >= 1 tick (`v2f_raw_age` >= 1); `raw` = the press went straight through (age
+  0: armed or not, V2d sides count too). The 2-tick fallback jumps from 4 wheels and is no link; neither is a dodge
+  after a jump (`has_jumped`) such as the smoke trace's t=2648. The armed flag is never the source of a link.
   `cfg.v2e_link_trigger` is a team mask (env -> 3; `Arena::v2f_set_link_teams(mask)` sets it for arenas created next on
   the thread); `rg_v2e_cars` exposes `v2f_dash_land_seq` / `v2f_armed_press_seq` / `v2f_applied_jump` /
   `v2f_armed_edge_seq`.
@@ -217,7 +223,11 @@ choice, so it ate kickoff flips, front flips from flat ground, half-flips and do
   `rlgymppo-rlbot/src/dash_macro.rs`, floor = wheel hit normal z > 0.5) tracks the window per frame in `agent.rs`;
   `--parity` (`src/rlbot_parity.rs`) replays training's release + windowed trigger.
 - h2h (`train.rs h2h_worker`): per arena mask = the 348-wide sides only (`h2h_link_side`), so V2d / TM13 play their
-  normal controls. New h2h counters (`h2h_counters::FlipCounter`, slots 69-76): `dodges_per_car_min_{a,b}`,
+  normal controls. V2f2 adds `links_trigger_per_car_min_{a,b}` / `links_raw_per_car_min_{a,b}` (slots 77-80,
+  `h2h_counters::LinkCounter` takes the per-decision deltas of the kernel counters; also in `galactus-h2h`, side a).
+  `galactus-h2h` seeds every game (kickoff spawn from `gal_kickoff_seed`, spawn jitter, candidate 3% random actions,
+  all from the worker seed + game index; `GAL_LEGACY_SEEDING=1` = the old unseeded eval) and `TRAJ_DUMP` writes its
+  games like h2h. New h2h counters (`h2h_counters::FlipCounter`, slots 69-76): `dodges_per_car_min_{a,b}`,
   `kickoff_flip_rate_{a,b}` (car-kickoffs with a dodge before the first touch), `half_flips_per_car_min_{a,b}` (dodge
   then grounded facing reversed, dot < -0.7, within 15 steps).
 - Reward (`v2f.toml`): chain_dash 80, lone wavedash x0.375 (= 75% of V2d's pay), flat link bonus `v2f_link_bonus` 0.5

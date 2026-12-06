@@ -628,6 +628,17 @@ mod tests {
         init_car: &dyn Fn(&mut rlgymppo_utils::rlgym::rocketsim::CarState),
         plan: &[(rlgymppo_utils::rlgym::rocketsim::CarControls, usize)],
     ) -> Vec<(f32, bool, bool)> {
+        v2f_drive_counts(mask, init_car, plan).0
+    }
+
+    /// [`v2f_drive`] plus the kernel's eval link counters `(trigger, raw)` at the end (`None` unless
+    /// `INDOCOCO_V2E_CHAIN=1` makes `Arena::v2e_cars` download).
+    #[cfg(feature = "train")]
+    fn v2f_drive_counts(
+        mask: i32,
+        init_car: &dyn Fn(&mut rlgymppo_utils::rlgym::rocketsim::CarState),
+        plan: &[(rlgymppo_utils::rlgym::rocketsim::CarControls, usize)],
+    ) -> (Vec<(f32, bool, bool)>, Option<(u32, u32)>) {
         use rlgymppo::dash_macro;
         use rlgymppo_utils::rlgym::rocketsim::{Arena, CarBodyConfig, GameMode, Team, Vec3A};
         init(concat!(env!("CARGO_MANIFEST_DIR"), "/../collision_meshes"), true).expect("collision meshes");
@@ -653,7 +664,7 @@ mod tests {
                 }
             }
         }
-        out
+        (out, a.v2e_cars().first().map(|v| (v.v2f_links_trig, v.v2f_links_raw)))
     }
 
     /// Ticks where `has_flipped` rises (dodge starts), with z.
@@ -728,17 +739,25 @@ mod tests {
         let wait = (land + 1).div_ceil(8) - 6;
         let after = |tail: &[(CarControls, usize)]| [entry.as_slice(), &[(c(false, 0.0), wait)], tail].concat();
         let aerial = after(&[(c(true, 0.0), 1), (c(true, -1.0), 1), (c(false, 0.0), 8)]);
-        let on = v2f_drive(1, &|s| v2f_ground(s, 800.0), &aerial);
+        let (on, n_aerial) = v2f_drive_counts(1, &|s| v2f_ground(s, 800.0), &aerial);
         let d = v2f_dodges(&on);
         println!("V2F aerial dodge in window: land {land} dodges {d:?}");
         assert_eq!(d.len(), 2, "entry flip + aerial dodge inside the window: {d:?}");
         assert!(d[1].0 > land && d[1].0 <= land + 36 + 16, "second dodge right after the landing: {d:?}");
         assert_eq!(on, v2f_drive(0, &|s| v2f_ground(s, 800.0), &aerial), "pass-through: same as the raw controls");
+        // Eval link counters: a dodge after a jump (has_jumped, 0 wheels: Chiefs' t=2648 case) is not a link at all,
+        // neither trigger nor raw, although the car is armed.
+        if let Some(n) = n_aerial {
+            assert_eq!(n, (0, 0), "jump then air dodge inside the window: no link of either kind");
+        }
         // flat ground, armed: jump + forward with 4 wheels down waits <= 2 ticks for a bounce, then jumps raw
         let flat = after(&[(c(true, -1.0), 1), (c(false, 0.0), 2)]);
         let first_jump = |tr: &[(f32, bool, bool)]| tr.iter().enumerate().skip(land + 1).find(|(_, s)| s.2).map(|(t, _)| t);
-        let on = v2f_drive(1, &|s| v2f_ground(s, 800.0), &flat);
+        let (on, n_flat) = v2f_drive_counts(1, &|s| v2f_ground(s, 800.0), &flat);
         let off = v2f_drive(0, &|s| v2f_ground(s, 800.0), &flat);
+        if let Some(n) = n_flat {
+            assert_eq!(n, (0, 0), "the 2-tick fallback jumps from 4 wheels: not a link");
+        }
         let (j_on, j_off) = (first_jump(&on), first_jump(&off));
         println!("V2F2 flat press in window: land {land} first jump tick on {j_on:?} off {j_off:?}");
         let (j_on, j_off) = (j_on.expect("armed flat press must jump (never dropped)"), j_off.expect("raw press jumps"));
@@ -758,7 +777,7 @@ mod tests {
     fn v2f_link_trigger_chain_link_in_window() {
         use rlgymppo_utils::rlgym::rocketsim::{Arena, CarBodyConfig, CarControls, GameMode, Mat3A, Team, Vec3A};
         init(concat!(env!("CARGO_MANIFEST_DIR"), "/../collision_meshes"), true).expect("collision meshes");
-        let run = |mask: i32| -> (Option<usize>, Vec<(usize, f32)>) {
+        let run = |mask: i32, press_off: usize| -> (Option<usize>, Vec<(usize, f32)>, Option<(u32, u32)>) {
             Arena::v2f_set_link_teams(mask);
             let mut a = Arena::new(GameMode::Soccar);
             Arena::v2f_set_link_teams(-1);
@@ -774,7 +793,7 @@ mod tests {
                     (0..8, _) => ctl(true, 0.0),       // jump
                     (8..10, _) => ctl(false, 0.0),     // let go
                     (10..12, _) => ctl(true, -1.0),    // front flip
-                    (_, Some(l)) if t >= l + 3 => ctl(true, -1.0),
+                    (_, Some(l)) if t >= l + press_off => ctl(true, -1.0),
                     _ => ctl(false, 0.0),
                 };
                 if land.is_some_and(|l| t == l + 3) {
@@ -796,16 +815,30 @@ mod tests {
                     land = Some(t + 1);
                 }
             }
-            (land, dodges)
+            // eval link counters (kernel, mod 256); only downloaded with INDOCOCO_V2E_CHAIN=1
+            let counts = a.v2e_cars().first().map(|v| (v.v2f_links_trig, v.v2f_links_raw));
+            (land, dodges, counts)
         };
-        let (land_on, on) = run(1);
-        let (land_off, off) = run(0);
+        let (land_on, on, n_on) = run(1, 3);
+        let (land_off, off, n_off) = run(0, 3);
         println!("V2F_LINK land on {land_on:?} off {land_off:?} dodges on={on:?} off={off:?}");
         let l = land_on.expect("entry flip lands");
         assert_eq!(land_on, land_off, "same entry");
         let link = |d: &[(usize, f32)]| d.iter().filter(|&&(t, z)| t >= l && t < l + 36 && z < 40.0).count();
         assert_eq!(link(&on), 1, "trigger on: one low link inside the window: {on:?}");
         assert_eq!(link(&off), 0, "trigger off: no low link: {off:?}");
+        // V2f2 eval link counters (trigger-released vs raw pass-through), when the kernel downloads them
+        // (INDOCOCO_V2E_CHAIN=1): the delayed press is a trigger link; the trigger-off press is a plain jump (no link).
+        if let (Some(n_on), Some(n_off)) = (n_on, n_off) {
+            println!("V2F2 link counters (trig, raw): delayed press on {n_on:?} off {n_off:?}");
+            assert_eq!(n_on, (1, 0), "delayed press released at < 3 wheels = one trigger link");
+            assert_eq!(n_off, (0, 0), "raw press from 4 wheels is not a link");
+            // The car is already rocking when the press starts (l + 4): it goes straight through, armed or not = raw.
+            let ((_, on4, c_on), (_, off4, c_off)) = (run(1, 4), run(0, 4));
+            println!("V2F2 link counters (trig, raw): straight-through press on {c_on:?} off {c_off:?}; dodges on={on4:?} off={off4:?}");
+            assert_eq!(c_on, Some((0, 1)), "armed, already link-ready: raw pass-through link");
+            assert_eq!(c_off, Some((0, 1)), "unarmed: the same press is a raw link");
+        }
     }
 
     /// V2f2 "never drop", on the RocketGPU kernel stepped like the trainer (8-tick steps, V2 1-tick release): a

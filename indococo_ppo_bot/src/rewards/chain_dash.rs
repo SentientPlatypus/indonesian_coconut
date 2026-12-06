@@ -940,6 +940,46 @@ mod tests {
         assert!((l2 - want).abs() < 1e-9, "net link pay {l2} want {want}");
     }
 
+    /// V2f2 (Chiefs / Emmett): a link is paid only if the dodge STARTS in floor pose (`floor_pose`: >= 1 floor wheel at
+    /// the dodge tick) within `v2e_link_window_s` of a floor landing; nothing here reads the trigger's armed flag. The
+    /// smoke trace's t=2648 case: entry dash lands, the car jumps (0 wheels, flip left) and air-dodges 22 ticks
+    /// later with a raw press -> no link pay (the chain ends; the later landing is a lone wavedash). The same dodge
+    /// started from the floor pose pays the net link gain.
+    #[test]
+    fn v2f2_air_dodge_after_a_jump_inside_the_window_is_not_a_link() {
+        let ground = |k: u64, sp: f64| TickSample { on_ground: true, ..ts(k, false, false, 1.0, sp, true) };
+        let dodge = |k: u64, sp: f64| TickSample { on_ground: true, floor_pose: true, ..ts(k, true, true, 0.0, sp, true) };
+        let air = |k: u64, sp: f64| TickSample { has_flipped: true, flip_time: 0.02, ..ts(k, true, true, 0.02, sp, false) };
+        let flying = |k: u64, sp: f64| ts(k, true, false, 1.0, sp, false); // jumped, 0 wheels, flip left
+        let air_dodge = |k: u64, sp: f64| TickSample { has_flipped: true, flip_time: 0.0, ..ts(k, true, true, 0.0, sp, false) };
+        let run = |t: &mut ChainDashTracker, ticks: Vec<TickSample>| -> V2ePay {
+            let last = ticks.last().unwrap().tick;
+            let mut sum = V2ePay::default();
+            for x in t.step_v2e(&st(last, car(17.0, 0.0, true, false, 1.0)), &[ticks]) {
+                sum.links += x.links;
+                sum.wavedash += x.wavedash;
+            }
+            sum
+        };
+        let play = |floor_start: bool| -> V2ePay {
+            let mut t = ChainDashTracker::new(ChainDashParams::default());
+            t.reset(&st(0, car(17.0, 600.0, true, false, 1.0)));
+            // entry dash: dodge at 2, floor landing at 4 (opens the 0.3 s window)
+            run(&mut t, vec![ground(1, 600.0), dodge(2, 600.0), air(3, 700.0), ground(4, 700.0)]);
+            // jump at 6 (0 wheels), 22 ticks after the landing the second dodge starts and lands at 1300
+            let second = if floor_start { dodge(26, 700.0) } else { air_dodge(26, 700.0) };
+            let mut ticks = vec![ground(5, 700.0)];
+            ticks.extend((6..26).map(|k| flying(k, 700.0)));
+            ticks.extend([second, air(27, 1100.0), ground(28, 1300.0)]);
+            run(&mut t, ticks)
+        };
+        let air_started = play(false);
+        assert_eq!(air_started.links, 0.0, "jump then air dodge (0 wheels, raw press) must not pay a link");
+        assert!(air_started.wavedash > 0.0, "it is a lone wavedash instead: {air_started:?}");
+        let floor_started = play(true);
+        assert!(floor_started.links > 0.0, "the same dodge from the floor pose is a link: {floor_started:?}");
+    }
+
     /// V2f flat link bonus: 0.5 per settled 2nd+ link (not the 1st), only with >= +50 uu/s and a start below 2200,
     /// capped at 6 per chain, clawed back when the chain ends > 200 uu/s below its entry speed.
     #[test]

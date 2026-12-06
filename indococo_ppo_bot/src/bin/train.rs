@@ -2334,6 +2334,18 @@ fn main() {
 /// as in the collector. With `dump`, worker 0 writes its first 4000 Galactus
 /// decisions (raw state + Rust obs without slot shuffle + logits + action)
 /// for `tools/galactus/parity.py`.
+/// V2f2 eval: the kernel's running window-link counts `(trigger, raw)` per car (empty unless `INDOCOCO_V2E_OBS=1` or
+/// `INDOCOCO_V2E_CHAIN=1` makes `Arena::v2e_cars` download them).
+fn link_counts(arena: &rlgymppo::rlgym::rocketsim::Arena) -> Vec<(u32, u32)> {
+    arena.v2e_cars().iter().map(|c| (c.v2f_links_trig, c.v2f_links_raw)).collect()
+}
+
+/// Kickoff-spawn seed of Galactus eval game `gid` of the worker seeded `seed`. `reset_to_random_kickoff` keeps only the
+/// low 31 bits, so the worker seed sits above the game index and the result is checked distinct after the mask.
+fn gal_kickoff_seed(seed: u64, gid: usize) -> u64 {
+    ((seed << 20) ^ gid as u64 ^ 0x5eed_0000) & 0x7fff_ffff
+}
+
 fn galactus_h2h(ckpt: &Path, gdir: &Path, games: usize, threads: usize, dump: Option<&Path>) {
     init_from_default(true).expect("load collision meshes");
     let mix = vec![WeightedSetter { opp_weights: Default::default(), mode_weights: Default::default(),
@@ -2342,23 +2354,23 @@ fn galactus_h2h(ckpt: &Path, gdir: &Path, games: usize, threads: usize, dump: Op
     }];
     let per = games.div_ceil(threads);
     let t0 = std::time::Instant::now();
-    let res: Vec<[u64; 9]> = std::thread::scope(|s| {
+    let res: Vec<[u64; 11]> = std::thread::scope(|s| {
         let hs: Vec<_> = (0..threads)
             .map(|t| {
                 let mix = &mix;
                 let dump = if t == 0 { dump } else { None };
-                s.spawn(move || galactus_worker(mix, ckpt, gdir, per, dump))
+                s.spawn(move || galactus_worker(mix, ckpt, gdir, per, dump, 9000 + t as u64))
             })
             .collect();
         hs.into_iter().map(|h| h.join().expect("worker")).collect()
     });
-    let mut tot = [0u64; 9];
+    let mut tot = [0u64; 11];
     for r in &res {
-        for i in 0..9 {
+        for i in 0..11 {
             tot[i] += r[i];
         }
     }
-    let [w, l, d, steps, car_steps, dodges, ko_cars, ko_flips, half] = tot;
+    let [w, l, d, steps, car_steps, dodges, ko_cars, ko_flips, half, links_trig, links_raw] = tot;
     // V2f flip counters for the candidate side (h2h_counters::FlipCounter), per car-minute at 15 steps/s.
     let car_min = (car_steps as f64 / (120.0 / 8.0 * 60.0)).max(1e-9);
     let out = serde_json::json!({
@@ -2366,6 +2378,7 @@ fn galactus_h2h(ckpt: &Path, gdir: &Path, games: usize, threads: usize, dump: Op
         "win_rate_decisive": if w + l > 0 { w as f64 / (w + l) as f64 } else { 0.5 },
         "steps": steps, "jitter": h2h_jitter(false), "seconds": t0.elapsed().as_secs_f64(),
         "dodges_per_car_min_a": dodges as f64 / car_min, "half_flips_per_car_min_a": half as f64 / car_min,
+        "links_trigger_per_car_min_a": links_trig as f64 / car_min, "links_raw_per_car_min_a": links_raw as f64 / car_min,
         "kickoff_flips_a": ko_flips, "kickoff_cars_a": ko_cars,
         "kickoff_flip_rate_a": ko_flips as f64 / ko_cars.max(1) as f64,
         "link_trigger_a": h2h_link_side(ckpt),
@@ -2390,15 +2403,24 @@ fn h2h_jitter(default: bool) -> bool {
 }
 
 fn jittered_reset(env: &mut BotEnv, rng: Option<&mut SmallRng>) -> (GameState, Vec<Vec<f32>>) {
+    jittered_reset_seeded(env, rng, None)
+}
+
+/// [`jittered_reset`] with `kickoff_seed`: the kickoff spawn is drawn from that seed (`reset_to_random_kickoff(Some)`)
+/// instead of the OS-random pick of `KickoffState`, so an eval game is reproducible and distinct per seed.
+fn jittered_reset_seeded(env: &mut BotEnv, rng: Option<&mut SmallRng>, kickoff_seed: Option<u64>) -> (GameState, Vec<Vec<f32>>) {
     use rlgymppo::rlgym::{Obs as _, SharedInfoProvider as _};
     let (state, obs, _) = env.reset();
+    if let Some(s) = kickoff_seed {
+        env.arena.reset_to_random_kickoff(Some(s));
+    }
     // H2H_KICKOFF_FIX=1 (diagnostic, off by default; EXPERIMENTS.md "Eval
     // fidelity"): undo two Rust-port reset artifacts the C++ engine does not
     // have: wheel contacts unknown on the first tick after a state set, and
     // flip_time = 0, which pitch-locks air control for 0.3 s (PITCHLOCK_EXTRA_TIME)
     // although the car has not flipped.
     let kickoff_fix = std::env::var("H2H_KICKOFF_FIX").map(|v| v == "1").unwrap_or(false);
-    if rng.is_none() && !kickoff_fix {
+    if rng.is_none() && !kickoff_fix && kickoff_seed.is_none() {
         return (state, obs);
     }
     if let Some(rng) = rng {
@@ -2434,7 +2456,8 @@ fn galactus_worker(
     gdir: &Path,
     games: usize,
     dump: Option<&Path>,
-) -> [u64; 9] {
+    seed: u64,
+) -> [u64; 11] {
     use indococo_bot::galactus as gx;
     use rlgymppo::ExternalPolicy;
     use std::io::Write;
@@ -2444,8 +2467,9 @@ fn galactus_worker(
     let gal = gx::GalactusPolicy::load(gdir, &dev).expect("galactus weights");
     let mut dump = dump.map(|p| std::io::BufWriter::new(std::fs::File::create(p).expect("dump")));
     let mut dumped = 0usize;
-    // out: wins, losses, draws, steps, candidate car-steps, dodges, kickoff cars, kickoff flips, half-flips
-    let mut out = [0u64; 9];
+    // out: wins, losses, draws, steps, candidate car-steps, dodges, kickoff cars, kickoff flips, half-flips,
+    // window links via the trigger, window links raw
+    let mut out = [0u64; 11];
     let mut started = 0usize;
     struct G {
         env: BotEnv,
@@ -2454,20 +2478,35 @@ fn galactus_worker(
         a_team: u8,
         live: bool,
         flips: indococo_bot::h2h_counters::FlipCounter,
+        links: indococo_bot::h2h_counters::LinkCounter,
+        gid: usize,
     }
-    let mut jrng = h2h_jitter(false).then(|| SmallRng::seed_from_u64(rand::rng().next_u64()));
+    // V2f2 eval seeding. Both policies here are greedy, so with OS-random kickoff spawns and no noise the 104 games
+    // collapse onto a few dozen (spawn, side) pairs (EXPERIMENTS.md "V2f2 eval seeding"). Now every game gets its own
+    // reproducible seed: the kickoff spawn (`reset_to_random_kickoff(Some(game_seed))`), the +-60 uu / +-4 deg spawn
+    // jitter (`H2H_JITTER=0` turns it off) and the candidate's 3% random actions (`RATES_RANDOM_ACTION`, as in h2h)
+    // come from `seed` + the game's index in this worker. `GAL_LEGACY_SEEDING=1` restores the old behaviour (for
+    // measuring the duplicate rate only).
+    let legacy = std::env::var("GAL_LEGACY_SEEDING").is_ok_and(|v| v == "1");
+    let mut jrng = if legacy { h2h_jitter(false).then(|| SmallRng::seed_from_u64(rand::rng().next_u64())) } else { h2h_jitter(true).then(|| SmallRng::seed_from_u64(seed)) };
+    let mut nrng = SmallRng::seed_from_u64(seed ^ 0x6761_6c61_6374_7573);
+    let mut traj = traj_writer("galactus", seed);
     // V2f: the link trigger arms only the candidate's team (and only for a V2e-wide net); Galactus plays raw.
     let link_a = h2h_link_side(ckpt);
     let mut new_game = |k: usize, started: &mut usize| -> G {
         let a_team = (k % 2) as u8;
         rlgymppo::rlgym::rocketsim::Arena::v2f_set_link_teams(h2h_link_mask(link_a, false, a_team));
         let mut env = create_env(&RewardConfig::default(), mix);
-        let (state, obs) = jittered_reset(&mut env, jrng.as_mut());
+        let gid = *started;
+        let kseed = (!legacy).then(|| gal_kickoff_seed(seed, gid));
+        let (state, obs) = jittered_reset_seeded(&mut env, jrng.as_mut(), kseed);
         let live = *started < games;
         *started += 1;
         let mut flips = indococo_bot::h2h_counters::FlipCounter::default();
         flips.reset(&env.get_shared_info().view(&state));
-        G { env, state, obs, a_team, live, flips }
+        let mut links = indococo_bot::h2h_counters::LinkCounter::default();
+        links.reset(&link_counts(&env.arena));
+        G { env, state, obs, a_team, live, flips, links, gid }
     };
     let mut gs: Vec<G> = (0..ENVS).map(|k| new_game(k, &mut started)).collect();
     let mut gobs = vec![0.0f32; gx::OBS_SIZE];
@@ -2492,7 +2531,8 @@ fn galactus_worker(
             let mut ext = Vec::new();
             for (i, (info, car)) in g.state.cars.iter().enumerate() {
                 if info.team as u8 == g.a_team {
-                    acts.push(aa[ia]);
+                    let x = aa[ia];
+                    acts.push(if !legacy && nrng.random_bool(RATES_RANDOM_ACTION) { nrng.random_range(0..N_ACTIONS) } else { x });
                     ia += 1;
                 } else {
                     acts.push(0);
@@ -2564,11 +2604,16 @@ fn galactus_worker(
             out[3] += 1;
             {
                 let view = g.env.get_shared_info().view(&res.state);
+                traj_line(&mut traj, g.gid, g.a_team, &view, res.is_terminal || res.truncated);
                 let fe = g.flips.step(&view);
+                let lk = g.links.step(&link_counts(&g.env.arena));
                 for (i, c) in view.cars.iter().enumerate() {
                     if c.team != g.a_team {
                         continue;
                     }
+                    let (lt, lr) = lk.get(i).copied().unwrap_or((0, 0));
+                    out[9] += u64::from(lt);
+                    out[10] += u64::from(lr);
                     out[4] += 1;
                     out[5] += u64::from(fe.dodges[i]);
                     out[8] += u64::from(fe.half_flips[i]);
@@ -4119,9 +4164,20 @@ mod role_metric_tests {
         assert_eq!([h2h_link_mask(false, true, 0), h2h_link_mask(true, true, 1), h2h_link_mask(false, false, 0)], [2, 3, 0]);
     }
 
+    /// V2f2 eval seeding: every (worker, game) of a Galactus eval gets its own kickoff seed (the old eval had none:
+    /// OS-random spawns + greedy policies = duplicate games), and the seed is reproducible.
+    #[test]
+    fn galactus_game_seeds_are_distinct_and_reproducible() {
+        let all: Vec<u64> = (0..8u64).flat_map(|t| (0..40).map(move |g| gal_kickoff_seed(9000 + t, g))).collect();
+        let uniq: std::collections::HashSet<_> = all.iter().collect();
+        assert_eq!(uniq.len(), all.len(), "8 workers x 40 games: no repeated kickoff seed");
+        assert_eq!(gal_kickoff_seed(9003, 7), gal_kickoff_seed(9003, 7));
+        assert!(all.iter().all(|&s| s <= 0x7fff_ffff), "fits the engine's 31-bit seed");
+    }
+
     #[test]
     fn n_h2h_in_sync() {
-        assert_eq!(N_H2H, 77);
+        assert_eq!(N_H2H, 81);
         assert_eq!(N_H2H, indococo_bot::h2h_counters::N_H2H);
     }
 }
@@ -4143,7 +4199,7 @@ fn h2h_role_params() -> indococo_bot::team::RoleParams {
     h2h_role_params_from(std::env::var("H2H_REWARD_CONFIG").ok().as_deref())
 }
 
-const N_H2H: usize = 77;
+const N_H2H: usize = 81;
 
 /// V2f: the h2h link trigger arms a side only with `INDOCOCO_V2E_LINK_TRIGGER=1` and a V2e-wide (348) actor at `ck`.
 fn h2h_link_side(ck: &Path) -> bool {
@@ -4316,6 +4372,9 @@ fn h2h(a: &Path, b: &Path, games: usize, threads: usize) {
         out[format!("dodges_per_car_min_{s}")] = (tot[69 + k] as f64 / car_min.max(1e-9)).into();
         out[format!("kickoff_flip_rate_{s}")] = (tot[73 + k] as f64 / tot[71 + k].max(1) as f64).into();
         out[format!("half_flips_per_car_min_{s}")] = (tot[75 + k] as f64 / car_min.max(1e-9)).into();
+        // V2f2 (eval only): window links per car-minute, trigger-released vs raw pass-through (h2h_counters::LinkCounter).
+        out[format!("links_trigger_per_car_min_{s}")] = (tot[77 + k] as f64 / car_min.max(1e-9)).into();
+        out[format!("links_raw_per_car_min_{s}")] = (tot[79 + k] as f64 / car_min.max(1e-9)).into();
     }
     out["link_trigger_mask"] = serde_json::json!({"a": h2h_link_side(a), "b": h2h_link_side(b)});
     // TM1 team metrics (team modes only): per side a / b.
@@ -4379,6 +4438,7 @@ fn h2h_worker(mix: &[WeightedSetter], a: &Path, b: &Path, games: usize, seed: u6
         dash: indococo_bot::rewards::chain_dash::ChainDashTracker,
         clock: indococo_bot::h2h_counters::PossessionClock,
         flips: indococo_bot::h2h_counters::FlipCounter,
+        links: indococo_bot::h2h_counters::LinkCounter,
     }
     let mut traj = traj_writer("h2h", seed);
     let (link_a, link_b) = (h2h_link_side(a), h2h_link_side(b));
@@ -4407,7 +4467,9 @@ fn h2h_worker(mix: &[WeightedSetter], a: &Path, b: &Path, games: usize, seed: u6
         let clock = indococo_bot::h2h_counters::PossessionClock::new();
         let mut flips = indococo_bot::h2h_counters::FlipCounter::default();
         flips.reset(&prev);
-        G { env, state, obs, prev, a_team, uses, touches, roles, live, gid, dash, clock, flips }
+        let mut links = indococo_bot::h2h_counters::LinkCounter::default();
+        links.reset(&link_counts(&env.arena));
+        G { env, state, obs, prev, a_team, uses, touches, roles, live, gid, dash, clock, flips, links }
     };
     let mut gs: Vec<G> = (0..ENVS).map(|k| new_game(k, &mut started)).collect();
     while gs.iter().any(|g| g.live) {
@@ -4459,8 +4521,12 @@ fn h2h_worker(mix: &[WeightedSetter], a: &Path, b: &Path, games: usize, seed: u6
             }
             // V2f flip metrics, every mode.
             let fe = g.flips.step(&view);
+            let lk = g.links.step(&link_counts(&g.env.arena));
             for (i, c) in view.cars.iter().enumerate() {
                 let side = usize::from(c.team != g.a_team);
+                let (lt, lr) = lk.get(i).copied().unwrap_or((0, 0));
+                out[77 + side] += u64::from(lt);
+                out[79 + side] += u64::from(lr);
                 out[69 + side] += u64::from(fe.dodges[i]);
                 out[75 + side] += u64::from(fe.half_flips[i]);
                 if let Some(k) = &fe.kickoff_done {

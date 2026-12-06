@@ -10,7 +10,7 @@
  
  struct WheelRuntimeState {
      int32_t event_world_ids[4] = {-1, -1, -1, -1};
-@@ -1596,7 +1599,29 @@
+@@ -1596,7 +1599,35 @@
      float v2e_contact_normal[3] = {0.0f, 0.0f, 0.0f};
      uint32_t v2e_seq = 0;  // ticks recorded into v2e_ring
      V2eTickSnap v2e_ring[kV2eRing] = {};
@@ -30,7 +30,13 @@
 +    // (ticks since the host jump went 0 -> 1; 0 on the press tick, saturates at 255).
 +    uint8_t v2f_raw_prev = 0;
 +    uint8_t v2f_raw_age = 0;
-+    uint8_t v2f_pad[3] = {0, 0, 0};
++    // Eval-only link counters (wrap mod 256, never read by the physics): applied jump rising edges with a direction
++    // press from a link-ready pose (< 3 wheels, no jump used, z < 150) inside the 36-tick dash-landing window, split
++    // into links the trigger delayed (fresh press waited >= 1 tick, then released when link-ready) and raw ones (the
++    // press went straight through: armed or not).
++    uint8_t v2f_links_trig = 0;
++    uint8_t v2f_links_raw = 0;
++    uint8_t v2f_pad[1] = {0};
 +    // v2e_seq + 1 at the last tick where an armed jump + direction press got an applied jump rising edge (a jump,
 +    // dodge or link went to the physics; 0 = none). The chain reward's no-dodge cost needs an armed press without one.
 +    uint32_t v2f_armed_edge_seq = 0;
@@ -42,7 +48,7 @@
      CarState car;
 --- RocketGPU/include/rocketgpu/detail/step/env_step.hpp
 +++ RocketGPU/include/rocketgpu/detail/step/env_step.hpp
-@@ -6882,17 +6882,59 @@
+@@ -6882,17 +6882,78 @@
      const bool respawned =
          StepEnvPreTickCarStart(env_idx, i, cfg, teams, cars, env, respawn_slot_overrides, seed, car_cfg, spawn_rot);
      CalTickStartLimitAndQuantizeCar(cars[env_idx * cfg.max_cars_per_env + i], cfg.mutator);
@@ -50,6 +56,13 @@
 -    // car has < 3 wheels in contact, has_jumped == false and the flip is available (low, z < 150), then press it, so the
 -    // jump rising edge lands inside the 8-tick step. Any pitch sign (backward / sideways links).
 -    if (cfg.v2e_link_trigger && controls.jump &&
+-        (controls.pitch < 0.0f ? -controls.pitch : controls.pitch) + (controls.yaw < 0.0f ? -controls.yaw : controls.yaw) + (controls.roll < 0.0f ? -controls.roll : controls.roll) >= 0.5f) {
+-        CarRefT lc = cars[env_idx * cfg.max_cars_per_env + i];
+-        const int lw = static_cast<int>(lc.wheels_with_contact[0] != 0) + static_cast<int>(lc.wheels_with_contact[1] != 0) +
+-                       static_cast<int>(lc.wheels_with_contact[2] != 0) + static_cast<int>(lc.wheels_with_contact[3] != 0);
+-        const bool link_ready = lw < 3 && !lc.has_jumped && !lc.has_flipped && !lc.has_double_jumped &&
+-                                !lc.is_demoed && lc.pos.z < 150.0f;
+-        controls.jump = (link_ready && !lc.last_controls.jump) ? 1 : 0;
 +    // V2f2 windowed link trigger, "delay, never drop" (cfg.v2e_link_trigger = team mask, bit 0 Blue / bit 1 Orange):
 +    // only armed within kV2fLinkWindowTicks of this car's last dash landing. Outside the window every input passes
 +    // through raw (V2d). Inside it, a jump + dodge-direction choice with the car's jump used but its flip left also
@@ -74,14 +87,10 @@
 +        rw.v2f_raw_age = !v2f_in_jump ? 0 : (!rw.v2f_raw_prev ? 0 : (rw.v2f_raw_age < 255 ? rw.v2f_raw_age + 1 : 255));
 +        rw.v2f_raw_prev = v2f_in_jump;
 +    }
-+    if (cfg.v2e_link_trigger != 0 && wheel_runtime_state != nullptr && controls.jump &&
-         (controls.pitch < 0.0f ? -controls.pitch : controls.pitch) + (controls.yaw < 0.0f ? -controls.yaw : controls.yaw) + (controls.roll < 0.0f ? -controls.roll : controls.roll) >= 0.5f) {
--        CarRefT lc = cars[env_idx * cfg.max_cars_per_env + i];
--        const int lw = static_cast<int>(lc.wheels_with_contact[0] != 0) + static_cast<int>(lc.wheels_with_contact[1] != 0) +
--                       static_cast<int>(lc.wheels_with_contact[2] != 0) + static_cast<int>(lc.wheels_with_contact[3] != 0);
--        const bool link_ready = lw < 3 && !lc.has_jumped && !lc.has_flipped && !lc.has_double_jumped &&
--                                !lc.is_demoed && lc.pos.z < 150.0f;
--        controls.jump = (link_ready && !lc.last_controls.jump) ? 1 : 0;
++    const bool v2f_dir = (controls.pitch < 0.0f ? -controls.pitch : controls.pitch) + (controls.yaw < 0.0f ? -controls.yaw : controls.yaw) +
++                             (controls.roll < 0.0f ? -controls.roll : controls.roll) >= 0.5f;
++    bool v2f_trig_link = false;  // this tick's applied press is a link the trigger delayed (eval counter)
++    if (cfg.v2e_link_trigger != 0 && wheel_runtime_state != nullptr && controls.jump && v2f_dir) {
 +        const uint8_t team_bit = static_cast<uint8_t>(1u << static_cast<uint8_t>(teams[env_idx * cfg.max_cars_per_env + i]));
 +        WheelRuntimeState& lwr = *wheel_runtime_state;
 +        const bool armed = (cfg.v2e_link_trigger & team_bit) != 0 && lwr.v2f_dash_land_seq != 0 &&
@@ -99,11 +108,28 @@
 +                                        !lc.is_demoed && lc.pos.z < 150.0f;
 +                if (link_ready && !prev_applied) {
 +                    controls.jump = 1;
++                    v2f_trig_link = lwr.v2f_raw_age >= 1;
 +                } else if (!prev_applied && lwr.v2f_raw_age < kV2fPressHoldTicks) {
 +                    controls.jump = 0;
 +                }
 +            }
 +            if (controls.jump && !prev_applied) lwr.v2f_armed_edge_seq = lwr.v2e_seq + 1;
++        }
++    }
++    // Eval-only link counters (host reads the deltas per decision): an applied press edge from a link-ready pose inside
++    // the dash-landing window, whether or not the trigger is on for this car (V2d / raw sides count too).
++    if (wheel_runtime_state != nullptr && controls.jump && v2f_dir && wheel_runtime_state->v2f_prev_jump == 0 &&
++        wheel_runtime_state->v2f_dash_land_seq != 0 &&
++        wheel_runtime_state->v2e_seq - wheel_runtime_state->v2f_dash_land_seq < kV2fLinkWindowTicks) {
++        CarRefT cc = cars[env_idx * cfg.max_cars_per_env + i];
++        const int cw = static_cast<int>(cc.wheels_with_contact[0] != 0) + static_cast<int>(cc.wheels_with_contact[1] != 0) +
++                       static_cast<int>(cc.wheels_with_contact[2] != 0) + static_cast<int>(cc.wheels_with_contact[3] != 0);
++        if (cw < 3 && !cc.has_jumped && !cc.has_flipped && !cc.has_double_jumped && !cc.is_demoed && cc.pos.z < 150.0f) {
++            if (v2f_trig_link) {
++                wheel_runtime_state->v2f_links_trig = static_cast<uint8_t>(wheel_runtime_state->v2f_links_trig + 1);
++            } else {
++                wheel_runtime_state->v2f_links_raw = static_cast<uint8_t>(wheel_runtime_state->v2f_links_raw + 1);
++            }
 +        }
 +    }
 +    if (wheel_runtime_state != nullptr) {
@@ -112,7 +138,7 @@
      }
      StepEnvPreTickCarFinish(env_idx, i, cfg, cars, tc, controls, car_cfg, wheel_runtime_state, respawned,
                              spawn_rot);
-@@ -6955,6 +6997,24 @@
+@@ -6955,6 +7016,24 @@
      }
      s.wheel_contact = contact;
      s.wheel_floor = floor;
@@ -172,7 +198,7 @@
  int rg_v2e_cars(RgArena* arena, RgV2eCar* out, uint32_t n) {
      int result = 0;
      const int rc = Guard([&] {
-@@ -1050,6 +1052,10 @@
+@@ -1050,6 +1052,12 @@
              for (int k = 0; k < 4; ++k) o.susp_comp_uu[k] = w.v2e_susp_comp_uu[k];
              for (int k = 0; k < 3; ++k) o.contact_normal[k] = w.v2e_contact_normal[k];
              o.seq = w.v2e_seq;
@@ -180,12 +206,14 @@
 +            o.v2f_armed_press_seq = w.v2f_armed_press_seq;
 +            o.v2f_applied_jump = w.v2f_prev_jump;
 +            o.v2f_armed_edge_seq = w.v2f_armed_edge_seq;
++            o.v2f_links_trig = w.v2f_links_trig;
++            o.v2f_links_raw = w.v2f_links_raw;
              for (int t = 0; t < 8; ++t) {
                  o.ring[t].reported_has_flipped = w.v2e_ring[t].reported_has_flipped;
                  o.ring[t].demoed = w.v2e_ring[t].demoed;
 --- RocketGPU/rust/shim/shim.h
 +++ RocketGPU/rust/shim/shim.h
-@@ -108,7 +108,13 @@
+@@ -108,7 +108,15 @@
      float contact_normal[3];
      uint32_t seq;      // ticks recorded since this arena was created (ring index = (seq - 1) % 8)
      RgV2eSnap ring[8];
@@ -193,6 +221,8 @@
 +    uint32_t v2f_armed_press_seq;  // V2f: seq of the last tick with a jump + direction press while armed (0 = none)
 +    uint32_t v2f_applied_jump;     // V2f: jump bit the physics applied on the last tick (after the trigger)
 +    uint32_t v2f_armed_edge_seq;   // V2f2: seq of the last armed press tick with an applied jump rising edge (0 = none)
++    uint32_t v2f_links_trig;       // V2f2 eval: links the trigger delayed (running count mod 256; the host takes deltas)
++    uint32_t v2f_links_raw;        // V2f2 eval: links from a raw press (same)
  };
 +/* V2f: link-trigger team mask for arenas created later on this thread (-1 = env default). */
 +void rg_v2f_set_link_teams(int mask);
@@ -209,7 +239,7 @@
  }
  
  /// V2e: one physics tick of one car (v3 wheel order bitmasks).
-@@ -245,4 +246,13 @@
+@@ -245,4 +246,16 @@
      pub contact_normal: [f32; 3],
      pub seq: u32,
      pub ring: [RgV2eSnap; 8],
@@ -222,6 +252,9 @@
 +    /// V2f2: `seq` of the last tick on which an armed jump + direction press got an applied jump rising edge (a jump,
 +    /// dodge or link reached the physics; 0 = none).
 +    pub v2f_armed_edge_seq: u32,
++    /// V2f2 eval: running counts (mod 256) of in-window link presses: delayed by the trigger / raw pass-through.
++    pub v2f_links_trig: u32,
++    pub v2f_links_raw: u32,
  }
 --- RocketGPU/rust/src/lib.rs
 +++ RocketGPU/rust/src/lib.rs
@@ -240,7 +273,7 @@
          let mut count = 0;
 --- RocketGPU/src/cpu_ispc/rg_types.isph
 +++ RocketGPU/src/cpu_ispc/rg_types.isph
-@@ -278,4 +278,13 @@
+@@ -278,4 +278,15 @@
      float v2e_contact_normal[3];
      int32 v2e_seq;
      V2eTickSnap v2e_ring[8];
@@ -251,7 +284,9 @@
 +    uint8 v2f_overrode;
 +    uint8 v2f_raw_prev;
 +    uint8 v2f_raw_age;
-+    uint8 v2f_pad[3];
++    uint8 v2f_links_trig;
++    uint8 v2f_links_raw;
++    uint8 v2f_pad[1];
 +    int32 v2f_armed_edge_seq;
  };
 --- RocketGPU/src/rocketsim_compat.cpp
