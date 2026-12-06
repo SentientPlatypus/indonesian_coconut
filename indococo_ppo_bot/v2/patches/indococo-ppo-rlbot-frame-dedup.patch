@@ -1,0 +1,114 @@
+diff -ru a/rlgymppo-rlbot/src/agent.rs b/rlgymppo-rlbot/src/agent.rs
+--- a/rlgymppo-rlbot/src/agent.rs	2026-12-05 23:47:30.542326351 -0500
++++ b/rlgymppo-rlbot/src/agent.rs	2026-12-05 23:47:30.542326351 -0500
+@@ -7,7 +7,7 @@
+     ControllableInfo, FieldInfo, GamePacket, MatchConfiguration, MatchPhase, PlayerInput,
+ };
+ use rlbot_rocketsim::rlbot::util::PacketQueue;
+-use rlbot_rocketsim::rocketsim::CarControls;
++use rlbot_rocketsim::rocketsim::{CarControls, CarState};
+ use rlbot_rocketsim::{GameStateEnricher, MatchContext};
+ use rlgymppo_model::{NormSelection, Policy, PolicyConfig};
+ use rlgymppo_utils::actions::DefaultAction;
+@@ -99,6 +99,13 @@
+     /// this agent sent on the previous tick (the rising edge is measured against it).
+     link_choice: CarControls,
+     link_prev_sent_jump: bool,
++    /// Controls pushed on the last tick (after the dash macro / link trigger), for offline parity checks.
++    last_sent: CarControls,
++    /// Physics frame of the last tick. Rocket League can deliver several packets for one frame (RLBot runs it with
++    /// `PacketSendRate=240` on a 120 Hz sim); a repeat must resend the same controls, not re-run the per-tick logic.
++    last_frame: Option<u32>,
++    /// Obs row of the last decision (offline parity checks).
++    last_obs: Vec<f32>,
+     _config: std::marker::PhantomData<CFG>,
+ }
+ 
+@@ -145,6 +152,9 @@
+             dash_restore_frame: None,
+             link_choice: CarControls::default(),
+             link_prev_sent_jump: false,
++            last_sent: CarControls::default(),
++            last_frame: None,
++            last_obs: Vec::new(),
+             _config: std::marker::PhantomData,
+         }
+     }
+@@ -152,6 +162,16 @@
+     fn tick(&mut self, packet: &GamePacket, packet_queue: &mut PacketQueue) {
+         let frame = packet.match_info.frame_num;
+         let enriched = self.enricher.update(packet).is_ok();
++        // Same physics frame again: resend. Re-running the link trigger here saw `link_prev_sent_jump` = the jump we
++        // just pressed and released it before the physics tick, so the V2e link never pressed jump in game (0 dodges).
++        if self.last_frame == Some(frame) {
++            packet_queue.push(PlayerInput {
++                player_index: self.player_index as u32,
++                controller_state: to_rlbot_controls(self.last_sent),
++            });
++            return;
++        }
++        self.last_frame = Some(frame);
+         // Restore the dodge after the 1-tick jump release (must run before a new infer on this frame).
+         if self.dash_restore_frame.is_some_and(|f| frame >= f) {
+             if let Some(controls) = self.dash_restore.take() {
+@@ -205,6 +225,7 @@
+             crate::v2e_rlbot::store_wheels(&self.enricher);
+         }
+         self.link_prev_sent_jump = send.jump;
++        self.last_sent = send;
+ 
+         packet_queue.push(PlayerInput {
+             player_index: self.player_index as u32,
+@@ -219,6 +240,26 @@
+     ACT: Action<SI, Input = usize> + RlbotAction,
+     CFG: PpoBotConfig,
+ {
++    /// Controls this agent pushed on its last tick (offline parity checks; RLBot never reads it).
++    pub fn last_sent(&self) -> CarControls {
++        self.last_sent
++    }
++
++    /// The enricher's shadow-sim arena (offline parity checks).
++    /// Obs row the policy saw at the last decision (offline parity checks).
++    pub fn last_obs(&self) -> &[f32] {
++        &self.last_obs
++    }
++
++    /// Shadow-sim state of packet slot `i` (offline parity checks).
++    pub fn shadow_arena_car(&self, i: usize) -> Option<&CarState> {
++        self.enricher.car_state(i)
++    }
++
++    pub fn shadow_arena(&self) -> &rlbot_rocketsim::rocketsim::Arena {
++        self.enricher.arena()
++    }
++
+     fn infer(&mut self, frame: u32) {
+         let state = to_rlgym_game_state(self.enricher.arena_state());
+         let observations = self.observation.build_obs(&state, &mut self.shared_info);
+@@ -232,6 +273,9 @@
+             &self.device,
+         )[0];
+ 
++        if let Some(row) = observations.get(self.player_index) {
++            self.last_obs.clone_from(row);
++        }
+         self.held_controls = self.action_parser.get_action(action);
+         self.next_decision_frame = Some(frame + ACT::get_tick_skip() as u32);
+     }
+diff -ru a/rlgymppo-rlbot/src/v2e_rlbot.rs b/rlgymppo-rlbot/src/v2e_rlbot.rs
+--- a/rlgymppo-rlbot/src/v2e_rlbot.rs	2026-12-05 23:47:30.546326390 -0500
++++ b/rlgymppo-rlbot/src/v2e_rlbot.rs	2026-12-05 23:47:30.546326390 -0500
+@@ -42,7 +42,11 @@
+ 
+ /// Stores the shadow-sim wheel data of every arena car (arena order).
+ pub fn store_wheels(enricher: &GameStateEnricher) {
+-    let arena = enricher.arena();
++    store_wheels_arena(enricher.arena());
++}
++
++/// Stores the wheel data of every car of `arena` (arena order). Offline parity checks feed a plain RocketSim arena.
++pub fn store_wheels_arena(arena: &Arena) {
+     let v: Vec<V2eRlbotCar> = (0..arena.num_cars())
+         .map(|i| {
+             let s = arena.v2e_wheel_sample(i);

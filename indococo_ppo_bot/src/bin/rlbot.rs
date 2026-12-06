@@ -160,6 +160,7 @@ struct Choice {
     one: Option<String>,
     team: Option<String>,
     selftest: Option<usize>,
+    parity: Option<usize>,
     dash_macro: bool,
     obs_wheels: bool,
 }
@@ -167,7 +168,7 @@ struct Choice {
 fn usage() -> ! {
     eprintln!(
         "usage: indococo-rlbot [--1v1 <name>|<dir>|<file.bpk>] [--team <name>|<dir>|<file.bpk>]\n\
-         [--selftest 1|2|3] [--dash-macro] [--obs-wheels] [--no-dash-macro] [--no-obs-wheels]\n\
+         [--selftest 1|2|3] [--parity <seconds>] [--dash-macro] [--obs-wheels] [--no-dash-macro] [--no-obs-wheels]\n\
          env: INDOCOCO_1V1_MODEL, INDOCOCO_TEAM_MODEL, INDOCOCO_WEIGHTS (overrides both),\n\
          RLGYMPPO_DASH_MACRO=1|0, INDOCOCO_OBS_WHEELS=1|0\n\
          defaults: newest .bpk under weights/ for every mode; dash macro on, wheel obs on, tick skip {TICK_SKIP}"
@@ -195,6 +196,7 @@ fn parse_args() -> Choice {
         one: env_opt("INDOCOCO_1V1_MODEL"),
         team: env_opt("INDOCOCO_TEAM_MODEL"),
         selftest: None,
+        parity: None,
         dash_macro: env_flag("RLGYMPPO_DASH_MACRO", true),
         obs_wheels: env_flag("INDOCOCO_OBS_WHEELS", true),
     };
@@ -222,6 +224,7 @@ fn parse_args() -> Choice {
                         .unwrap_or_else(|| usage()),
                 );
             }
+            "--parity" => c.parity = Some(val().parse().unwrap_or_else(|_| usage())),
             "--dash-macro" => c.dash_macro = true,
             "--obs-wheels" => c.obs_wheels = true,
             "--no-dash-macro" => c.dash_macro = false,
@@ -616,6 +619,9 @@ fn v2_selfcheck(width: usize) {
     assert_eq!(V2DefaultObs::default().get_obs_space(&si), width);
 }
 
+#[path = "../rlbot_parity.rs"]
+mod parity;
+
 fn main() {
     let choice = parse_args();
     // SAFETY: before any thread or the OnceLock flags in obs_wheels / dash_macro are read.
@@ -631,7 +637,12 @@ fn main() {
         unsafe { std::env::set_var("INDOCOCO_OBS_WHEELS", "0") };
     }
     let selftest_n = choice.selftest;
+    let parity_s = choice.parity;
     assert!(CHOICE.set(choice).is_ok());
+    if let Some(s) = parity_s {
+        parity::run(s);
+        return;
+    }
     if let Some(n) = selftest_n {
         selftest(n);
         return;

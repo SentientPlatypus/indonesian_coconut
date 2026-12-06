@@ -61,6 +61,11 @@ with the loaded policy in RocketSim, asserts the actor width matches the
 obs builder, checks the wheel-contact `on_ground` values (0 / 0.25 / 0.5
 / 1.0) against the trainer helper, and prints an action summary ending in `OK`.
 
+Deploy parity (no Rocket League): `./indococo-rlbot --parity 300` plays 5 sim minutes where one car is
+driven by the real RLBot agent through generated packets (one and two packets per frame, as RLBot sends
+at `PacketSendRate=240`) and prints its dodge rate, obs differences against the trainer obs and argmax
+agreement, ending in `parity OK`.
+
 ## Headless h2h (same timing as training)
 
 The fair eval is the repo trainer / eval binary, not this RLBot pack:

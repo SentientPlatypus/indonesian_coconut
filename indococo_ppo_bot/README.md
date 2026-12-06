@@ -148,6 +148,16 @@ living opponent in its half. Team spirit stays 1.0.
 RLBot pack: the pack obs appends the V2e columns from the shadow sim (`vendor/rocketsim` `Arena::v2e_wheel_sample`,
 side channel `rlgymppo-rlbot/src/v2e_rlbot.rs`); auto-loaded weights of width 348 turn on the V2e obs and the link
 trigger; trigger fires and wheel contacts are logged to `v2e_link_trigger.log` (`INDOCOCO_V2E_LINK_LOG`).
+Deploy fixes (2026-12-05, after V2e 79470M made 0 dodges vs Galactus): (1) the agent runs its per-tick logic once per
+physics frame (`match_info.frame_num`). RLBot launches Rocket League with `PacketSendRate=240` on a 120 Hz sim, so a frame's
+packet can arrive twice; the link trigger used to run again on the repeat, saw its own just-pressed jump as
+`link_prev_sent_jump` and released it before the physics tick, so jump was never pressed for a jump + direction choice
+(0 dodges, neutral double jumps only). A repeat now resends the frame's controls (fork patch
+`v2/patches/indococo-ppo-rlbot-frame-dedup.patch`). (2) The pack's V2e `flip_time` column (`obs::pack_flip_time`)
+follows RocketSim (keeps counting after a flip ends, so ~1.25 s clamp most of the time) instead of the enricher's 0 when
+not dodging. Offline check: `indococo-rlbot --parity <seconds>` (`src/rlbot_parity.rs`) drives one car of a RocketSim
+1v1 through the real agent on generated packets (1 and 2 packets per frame), diffs its obs against the trainer obs and
+asserts it still dodges and agrees with the trainer argmax on >= 85% of decisions.
 **V2e + air dribble (resumed in place, 2026-12-04; EXPERIMENTS.md "V2e + air dribble").** Same run dir
 (`exp_V2e`), obs width 348 and policy shape; the launcher is unchanged and is pointed at new templates with
 `TRAIN_TMPL=train_v2e_ad.toml REWARD_TMPL=v2e_ad.toml` and a new binary (`B_RUN`/`BE_RUN`). Data path addition:
@@ -218,7 +228,8 @@ V2e (experiments/v2e_launch.sh): same phase-2 pipeline. Differences in the data 
 in-step link trigger before each physics tick (`INDOCOCO_V2E_LINK_TRIGGER=1`); the 8-tick per-car trace (wheel contacts,
 flip flags) feeds the V2e chain reward on the CPU; obs rows are 348 wide (270 + 78 V2e columns); init = a V2d checkpoint
 widened 270 -> 348 (`widen-v2e`, actor + critic + KL anchor). Deploy path (RLBot pack): RLBot packet -> shadow sim
-(`vendor/rocketsim` enricher) -> V2e wheel columns + per-tick link trigger in the agent -> policy.
+(`vendor/rocketsim` enricher; repeated packets of one `frame_num` resend the frame's controls) -> V2e wheel columns
+(`flip_time` rebuilt by `obs::pack_flip_time`) + per-frame link trigger in the agent -> policy.
   metrics.jsonl: Reward/*, RewardWeight/* (weight x ramp), RewardRawAbs/*, RewardShare/*, PPO/kl_anchor, explained var
 ```
 

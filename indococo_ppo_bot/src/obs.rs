@@ -816,6 +816,30 @@ pub fn append_v2e(
 /// Pack / no-`train` build: the 78 V2e columns from the RLBot shadow sim (side channel filled every tick by the RLBot
 /// agent, `rlgymppo_rlbot::v2e_rlbot`). Same slot order and scaling as the trainer version. No shadow data -> the
 /// suspension / normal columns are 0; wheel bits and timers come from the state.
+/// Pack only: RocketSim's `flip_time` as the trainer sees it. RocketSim keeps counting it up after a flip ends
+/// (restarting at one tick), so in training the column sits at the 1.25 s clamp except in the ~1.25 s after a flip. The
+/// RLBot enricher only knows `dodge_elapsed` and writes 0 whenever the car is not dodging, which fed the policy 0
+/// instead of ~1.25 on almost every decision. While dodging we keep the packet value; otherwise we count from the last
+/// decision that saw the car dodging (1.25 if never).
+/// shortcut: sampled at decisions (every 8 ticks), so the post-flip ramp can start up to 8 ticks late; upgrade to a
+/// per-tick tracker in the RLBot agent if the column ever matters at that resolution.
+#[cfg(not(feature = "train"))]
+fn pack_flip_time(j: usize, c: &CarState, tick: u64) -> f32 {
+    static LAST_FLIP_TICK: std::sync::Mutex<Vec<Option<u64>>> = std::sync::Mutex::new(Vec::new());
+    let Ok(mut last) = LAST_FLIP_TICK.lock() else { return c.flip_time };
+    if last.len() <= j {
+        last.resize(j + 1, None);
+    }
+    if c.is_flipping {
+        last[j] = Some(tick);
+        return c.flip_time;
+    }
+    match last[j] {
+        Some(t) if tick >= t => ((tick - t) as f32 / 120.0).min(crate::v2e::TIMER_CLAMP_S),
+        _ => crate::v2e::TIMER_CLAMP_S,
+    }
+}
+
 #[cfg(not(feature = "train"))]
 pub fn append_v2e(
     o: &mut Vec<f32>,
@@ -842,7 +866,8 @@ pub fn append_v2e(
                 let c = &state.cars[j].1;
                 let wheels = c.wheels_with_contact().map(|w| w.is_some());
                 let v = shadow.cars.get(j).unwrap_or(&empty);
-                crate::v2e::car_cols(Some((v, wheels, c.flip_time, c.auto_flip_timer)))
+                let flip_time = pack_flip_time(j, c, state.tick_count);
+                crate::v2e::car_cols(Some((v, wheels, flip_time, c.auto_flip_timer)))
             }
             None => crate::v2e::car_cols(None),
         };

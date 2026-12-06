@@ -1,0 +1,290 @@
+//! `indococo-rlbot --parity <seconds>`: offline deploy-vs-training check, no Rocket League.
+//!
+//! A reference RocketSim 1v1 (car 0 Blue, car 1 Orange, the RLBot slot order of a bot-vs-bot match) is stepped at
+//! 120 Hz. Car 0 is driven like the trainer drives it (8-tick holds, per-tick V2e link trigger on the true sim state,
+//! obs from the true arena). Car 1 is driven by the real RLBot agent (`Bot`): every tick the reference arena becomes a
+//! `GamePacket`, the agent ticks on it (enricher shadow sim, obs, dash macro / link trigger) and the controls it pushes
+//! are applied to car 1. At every decision the agent's obs row is diffed against the trainer obs of the same car, and
+//! dodges / double jumps per car are counted. A second pass drives car 1 the trainer way as the control.
+use super::*;
+use rlbot_rocketsim::rlbot::flat::{
+    BallInfo, BoostPadState as RlbotPad, CollisionShape, ControllableInfo, CustomBot, FieldInfo, GameMode as RlbotMode,
+    GamePacket, MatchConfiguration, MatchPhase, Physics, PlayerClass, PlayerConfiguration, PlayerLoadout, Rotator,
+    SphereShape, Vector3,
+};
+use rlbot_rocketsim::rlbot::util::PacketQueue;
+use rlbot_rocketsim::to_rlbot::ArenaExt;
+use rlgymppo_utils::rlgym::GameState;
+use rlgymppo_utils::rocketsim::{Arena, CarBodyConfig, CarState, Team};
+
+const IDS: [i32; 2] = [100, 200];
+
+fn match_config() -> MatchConfiguration {
+    let cfg = |team: u32, player_id: i32| PlayerConfiguration {
+        variety: PlayerClass::CustomBot(Box::new(CustomBot {
+            name: format!("car{team}"),
+            loadout: Some(Box::new(PlayerLoadout { car_id: 23, ..PlayerLoadout::default() })),
+            ..CustomBot::default()
+        })),
+        team,
+        player_id,
+    };
+    MatchConfiguration {
+        game_mode: RlbotMode::Soccar,
+        player_configurations: vec![cfg(0, IDS[0]), cfg(1, IDS[1])],
+        ..MatchConfiguration::default()
+    }
+}
+
+fn v3(v: rlgymppo_utils::rlgym::rocketsim::Vec3A) -> Vector3 {
+    Vector3 { x: v.x, y: v.y, z: v.z }
+}
+
+fn packet(arena: &Arena, mc: &MatchConfiguration, frame: u32) -> GamePacket {
+    let mut p = GamePacket::default();
+    p.match_info.frame_num = frame;
+    p.match_info.match_phase = MatchPhase::Active;
+    p.match_info.world_gravity_z = -650.0;
+    p.players = arena.to_rlbot_players(mc).expect("arena -> RLBot players");
+    let s = arena.get_arena_state();
+    p.balls.push(BallInfo {
+        physics: Physics {
+            location: v3(s.ball.phys.pos),
+            rotation: Rotator::default(),
+            velocity: v3(s.ball.phys.vel),
+            angular_velocity: v3(s.ball.phys.ang_vel),
+        },
+        shape: CollisionShape::SphereShape(Box::new(SphereShape { diameter: arena.mutator_config().ball_radius * 2.0 })),
+        charge_level: -1,
+        target_speed: 0.0,
+    });
+    p.boost_pads = (0..arena.num_boost_pads())
+        .map(|i| {
+            let cd = arena.get_boost_pad_state(i).cooldown;
+            let max = if arena.get_boost_pad_config(i).is_big {
+                arena.mutator_config().boost_pad_cooldown_big
+            } else {
+                arena.mutator_config().boost_pad_cooldown_small
+            };
+            RlbotPad { is_active: cd <= 0.0, timer: if cd <= 0.0 { 0.0 } else { max - cd } }
+        })
+        .collect();
+    p
+}
+
+fn state(arena: &Arena) -> GameState {
+    let s = arena.get_arena_state();
+    GameState {
+        game_mode: s.game_mode(),
+        tick_count: s.tick_count,
+        ball: s.ball,
+        cars: s.cars,
+        boost_pads: s.boost_pads,
+        events: Vec::new(),
+    }
+}
+
+/// Per-tick trainer jump override (`env.rs` / RocketGPU `StepEnvPreTickCar`).
+fn train_applied(held: CarControls, st: &CarState) -> CarControls {
+    let mut a = held;
+    if rlgymppo_rlbot::dash_macro::link_trigger_enabled() && rlgymppo_rlbot::dash_macro::link_candidate(&held) {
+        a.jump = rlgymppo_rlbot::dash_macro::link_jump(&held, st, st.prev_controls().jump);
+    }
+    a
+}
+
+#[derive(Default)]
+struct Counts {
+    dodges: [u32; 2],
+    low_dodges: [u32; 2],
+    double_jumps: [u32; 2],
+    jumps: [u32; 2],
+}
+
+struct Pass {
+    counts: Counts,
+    decisions: usize,
+    agree: usize,
+    col_abs: Vec<f64>,
+    col_max: Vec<f32>,
+    link_ready_diff: usize,
+    link_ticks: usize,
+}
+
+fn argmax(policy: &Policy, rows: &[Vec<f32>], dev: &Device) -> Vec<usize> {
+    let lookup = LookupNoMask::default();
+    let n = lookup.get_action_space(&SharedInfo::default());
+    let masks = vec![vec![true; n]; rows.len()];
+    let idx: Vec<usize> = (0..rows.len()).collect();
+    policy.react_deterministic_indexed(rows, &masks, &idx, dev)
+}
+
+fn one_pass(seconds: usize, deploy: bool, dup: usize, seed: u64) -> Pass {
+    let width = V2DefaultObs::default().get_obs_space(&SharedInfo::default());
+    let dev = Device::flex();
+    let lookup = LookupNoMask::default();
+    let policy = IndococoConfig::load_policy(width, lookup.get_action_space(&SharedInfo::default()), &dev);
+    let mut arena = Arena::new(GameMode::Soccar);
+    arena.add_car(Team::Blue, CarBodyConfig::OCTANE);
+    arena.add_car(Team::Orange, CarBodyConfig::OCTANE);
+    arena.reset_to_random_kickoff(Some(seed));
+    let mc = match_config();
+    let mut queue = PacketQueue::default();
+    let mut bot = Bot::new(
+        1,
+        ControllableInfo { index: 1, identifier: IDS[1] },
+        Arc::new(mc.clone()),
+        Arc::new(FieldInfo::default()),
+        &mut queue,
+    );
+    let mut ref_obs = V2DefaultObs::default();
+    let mut si = SharedInfo::default();
+    let mut held = [CarControls::default(); 2];
+    let mut pass = Pass {
+        counts: Counts::default(),
+        decisions: 0,
+        agree: 0,
+        col_abs: vec![0.0; width],
+        col_max: vec![0.0; width],
+        link_ready_diff: 0,
+        link_ticks: 0,
+    };
+    let mut prev: [CarState; 2] = [*arena.get_car_state(0), *arena.get_car_state(1)];
+    let ticks = seconds * 120;
+    for t in 0..ticks {
+        let gs = state(&arena);
+        let decide = t % TICK_SKIP as usize == 0;
+        let mut ref_row1 = None;
+        if decide {
+            rlgymppo_rlbot::v2e_rlbot::store_wheels_arena(&arena);
+            let rows = ref_obs.build_obs(&gs, &mut si);
+            let acts = argmax(&policy, &rows, &dev);
+            held[0] = lookup.controls(acts[0]);
+            held[1] = lookup.controls(acts[1]);
+            // The trainer reads RocketSim's own flip_time; the pack builder rebuilds it (`obs::pack_flip_time`).
+            let mut r1 = rows[1].clone();
+            let base = obs::PRED_OBS_SIZE;
+            let ft = |c: usize| arena.get_car_state(c).flip_time.clamp(0.0, indococo_bot::v2e::TIMER_CLAMP_S);
+            r1[base + 11] = ft(1);
+            r1[base + 3 * indococo_bot::v2e::V2E_CAR_COLS + 11] = ft(0);
+            ref_row1 = Some((r1, acts[1]));
+        }
+        // The agent's side channel holds its own shadow wheels from its previous tick, as in a live match.
+        rlgymppo_rlbot::v2e_rlbot::store_wheels_arena(bot.0.shadow_arena());
+        let pk = packet(&arena, &mc, t as u32);
+        // PacketSendRate 240 on a 120 Hz game: each frame's packet can arrive twice; the last input before the
+        // physics tick is the one Rocket League applies.
+        for _ in 0..dup {
+            bot.tick(&pk, &mut queue);
+        }
+        if let Some((row, a_ref)) = ref_row1 {
+            let dep = bot.0.last_obs();
+            if dep.len() == width {
+                pass.decisions += 1;
+                let a_dep = argmax(&policy, &[dep.to_vec()], &dev)[0];
+                pass.agree += usize::from(a_dep == a_ref);
+                for k in 0..width {
+                    let d = (dep[k] - row[k]).abs();
+                    pass.col_abs[k] += f64::from(d);
+                    pass.col_max[k] = pass.col_max[k].max(d);
+                }
+            }
+        }
+        // Link-trigger readiness on the agent's shadow state vs the true state (car 1).
+        if let Some(sh) = bot.0.shadow_arena_car(1) {
+            let probe = CarControls { jump: true, pitch: -1.0, ..CarControls::DEFAULT };
+            let truth = rlgymppo_rlbot::dash_macro::link_jump(&probe, arena.get_car_state(1), false);
+            let shadow = rlgymppo_rlbot::dash_macro::link_jump(&probe, sh, false);
+            pass.link_ticks += 1;
+            pass.link_ready_diff += usize::from(truth != shadow);
+        }
+        let c0 = train_applied(held[0], arena.get_car_state(0));
+        let c1 = if deploy { bot.0.last_sent() } else { train_applied(held[1], arena.get_car_state(1)) };
+        arena.set_car_controls(0, c0);
+        arena.set_car_controls(1, c1);
+        arena.step_tick();
+        for c in 0..2 {
+            let now = *arena.get_car_state(c);
+            let p = &prev[c];
+            if now.has_flipped && !p.has_flipped {
+                pass.counts.dodges[c] += 1;
+                if now.phys.pos.z < 60.0 {
+                    pass.counts.low_dodges[c] += 1;
+                }
+            }
+            pass.counts.double_jumps[c] += u32::from(now.has_double_jumped && !p.has_double_jumped);
+            pass.counts.jumps[c] += u32::from(now.has_jumped && !p.has_jumped);
+            prev[c] = now;
+        }
+        let b = arena.get_arena_state().ball.phys.pos;
+        if b.y.abs() > 5150.0 || t % (120 * 60) == 120 * 60 - 1 {
+            arena.reset_to_random_kickoff(None);
+            prev = [*arena.get_car_state(0), *arena.get_car_state(1)];
+        }
+    }
+    pass
+}
+
+pub fn run(seconds: usize) {
+    let width = choose_model(1);
+    init_meshes();
+    let names: Vec<String> = (0..width).map(col_name).collect();
+    let mut control_dodges = 0;
+    for (label, deploy, dup) in [
+        ("trainer-driven car 1 (control)", false, 1),
+        ("RLBot agent drives car 1, one packet per frame", true, 1),
+        ("RLBot agent drives car 1, two packets per frame (PacketSendRate 240)", true, 2),
+    ] {
+        let p = one_pass(seconds, deploy, dup, 7);
+        let mins = seconds as f64 / 60.0;
+        println!("== {label}: {seconds}s, {} decisions compared", p.decisions);
+        for c in 0..2 {
+            println!(
+                "   car {c}: dodges {:.1}/min (low z<60: {:.1}/min), double jumps {:.1}/min, jumps {:.1}/min",
+                f64::from(p.counts.dodges[c]) / mins,
+                f64::from(p.counts.low_dodges[c]) / mins,
+                f64::from(p.counts.double_jumps[c]) / mins,
+                f64::from(p.counts.jumps[c]) / mins
+            );
+        }
+        let agree = p.agree as f64 / p.decisions.max(1) as f64;
+        println!(
+            "   agent vs trainer argmax agreement on car 1: {:.1}%; link-ready mismatch shadow vs truth: {:.2}% of ticks",
+            100.0 * agree,
+            100.0 * p.link_ready_diff as f64 / p.link_ticks.max(1) as f64
+        );
+        if deploy {
+            // Self-check: the agent must keep dodging when the trainer-driven car does (the 0-dodge bug was the link
+            // trigger re-running on a repeated frame) and pick the trainer's action on most decisions.
+            assert!(control_dodges == 0 || p.counts.dodges[1] > 0, "{label}: agent made 0 dodges, control made {control_dodges}");
+            assert!(agree >= 0.85, "{label}: argmax agreement {:.1}% < 85%", 100.0 * agree);
+        } else {
+            control_dodges = p.counts.dodges[1];
+        }
+        let mut cols: Vec<usize> = (0..width).collect();
+        cols.sort_by(|&a, &b| p.col_abs[b].partial_cmp(&p.col_abs[a]).unwrap());
+        for &k in cols.iter().take(14) {
+            if p.col_abs[k] == 0.0 {
+                break;
+            }
+            println!(
+                "   obs[{k:3}] {:<28} mean|d| {:.4} max|d| {:.4}",
+                names[k],
+                p.col_abs[k] / p.decisions.max(1) as f64,
+                p.col_max[k]
+            );
+        }
+    }
+    println!("parity OK");
+}
+
+/// Coarse column names for the parity report (V2e block named per column).
+fn col_name(k: usize) -> String {
+    let base = obs::PRED_OBS_SIZE;
+    if k >= base {
+        let j = k - base;
+        let slot = ["own", "ally1", "ally2", "opp1", "opp2", "opp3"][j / indococo_bot::v2e::V2E_CAR_COLS];
+        return format!("v2e {slot} {}", indococo_bot::v2e::col_name(j % indococo_bot::v2e::V2E_CAR_COLS));
+    }
+    format!("base {k}")
+}

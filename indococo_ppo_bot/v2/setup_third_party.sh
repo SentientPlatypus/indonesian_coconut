@@ -37,6 +37,13 @@ if [[ ${V2E_LINK_PATCH:-1} == 1 && ! -e $T/indococo-ppo/.v2e_link_patched ]]; th
   echo "indococo-ppo-v2e-link.patch $(sha256sum "$P/indococo-ppo-v2e-link.patch" | cut -c1-12)" > "$T/indococo-ppo/.v2e_link_patched"
   echo "applied indococo-ppo-v2e-link.patch"
 fi
+# RLBot agent: one decision / link-trigger evaluation per physics frame (RLBot can send a frame's packet twice at
+# PacketSendRate=240; a repeat resends the same controls) plus offline parity accessors for `indococo-rlbot --parity`.
+if [[ ${V2E_LINK_PATCH:-1} == 1 && ! -e $T/indococo-ppo/.rlbot_frame_dedup_patched ]]; then
+  ( cd "$T/indococo-ppo" && patch -p1 --no-backup-if-mismatch < "$P/indococo-ppo-rlbot-frame-dedup.patch" ) || exit 1
+  echo "indococo-ppo-rlbot-frame-dedup.patch $(sha256sum "$P/indococo-ppo-rlbot-frame-dedup.patch" | cut -c1-12)" > "$T/indococo-ppo/.rlbot_frame_dedup_patched"
+  echo "applied indococo-ppo-rlbot-frame-dedup.patch"
+fi
 # V2e link trigger (INDOCOCO_V2E_LINK_TRIGGER=1): per-tick jump override inside the RocketGPU tick (CUDA + CPU paths).
 if [[ ${V2E_LINK_PATCH:-1} == 1 && ! -e $T/RocketGPU/.v2e_link_patched ]]; then
   git -C "$T/RocketGPU" apply --whitespace=nowarn "$P/rocketgpu-v2e-link.patch"
