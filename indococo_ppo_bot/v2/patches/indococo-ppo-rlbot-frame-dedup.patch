@@ -1,6 +1,6 @@
-diff -ru a/rlgymppo-rlbot/src/agent.rs b/rlgymppo-rlbot/src/agent.rs
---- a/rlgymppo-rlbot/src/agent.rs	2026-12-05 23:47:30.542326351 -0500
-+++ b/rlgymppo-rlbot/src/agent.rs	2026-12-05 23:47:30.542326351 -0500
+diff -ruN a/rlgymppo-rlbot/src/agent.rs b/rlgymppo-rlbot/src/agent.rs
+--- a/rlgymppo-rlbot/src/agent.rs	2026-12-06 00:08:15.518409097 -0500
++++ b/rlgymppo-rlbot/src/agent.rs	2026-12-06 00:08:15.518409097 -0500
 @@ -7,7 +7,7 @@
      ControllableInfo, FieldInfo, GamePacket, MatchConfiguration, MatchPhase, PlayerInput,
  };
@@ -10,7 +10,7 @@ diff -ru a/rlgymppo-rlbot/src/agent.rs b/rlgymppo-rlbot/src/agent.rs
  use rlbot_rocketsim::{GameStateEnricher, MatchContext};
  use rlgymppo_model::{NormSelection, Policy, PolicyConfig};
  use rlgymppo_utils::actions::DefaultAction;
-@@ -99,6 +99,13 @@
+@@ -99,6 +99,17 @@
      /// this agent sent on the previous tick (the rising edge is measured against it).
      link_choice: CarControls,
      link_prev_sent_jump: bool,
@@ -19,47 +19,82 @@ diff -ru a/rlgymppo-rlbot/src/agent.rs b/rlgymppo-rlbot/src/agent.rs
 +    /// Physics frame of the last tick. Rocket League can deliver several packets for one frame (RLBot runs it with
 +    /// `PacketSendRate=240` on a 120 Hz sim); a repeat must resend the same controls, not re-run the per-tick logic.
 +    last_frame: Option<u32>,
++    /// Packets seen for `last_frame` (1 = no repeat), for the control log.
++    frame_packets: u32,
++    /// Policy action index of the last decision, for the control log.
++    last_action: usize,
 +    /// Obs row of the last decision (offline parity checks).
 +    last_obs: Vec<f32>,
      _config: std::marker::PhantomData<CFG>,
  }
  
-@@ -145,6 +152,9 @@
+@@ -145,6 +156,11 @@
              dash_restore_frame: None,
              link_choice: CarControls::default(),
              link_prev_sent_jump: false,
 +            last_sent: CarControls::default(),
 +            last_frame: None,
++            frame_packets: 0,
++            last_action: usize::MAX,
 +            last_obs: Vec::new(),
              _config: std::marker::PhantomData,
          }
      }
-@@ -152,6 +162,16 @@
+@@ -152,6 +168,22 @@
      fn tick(&mut self, packet: &GamePacket, packet_queue: &mut PacketQueue) {
          let frame = packet.match_info.frame_num;
          let enriched = self.enricher.update(packet).is_ok();
 +        // Same physics frame again: resend. Re-running the link trigger here saw `link_prev_sent_jump` = the jump we
 +        // just pressed and released it before the physics tick, so the V2e link never pressed jump in game (0 dodges).
 +        if self.last_frame == Some(frame) {
++            self.frame_packets += 1;
 +            packet_queue.push(PlayerInput {
 +                player_index: self.player_index as u32,
 +                controller_state: to_rlbot_controls(self.last_sent),
 +            });
 +            return;
 +        }
++        if self.last_frame.is_some() {
++            crate::ctrl_log::frame_packets(self.frame_packets);
++        }
 +        self.last_frame = Some(frame);
++        self.frame_packets = 1;
++        let mut decided = false;
          // Restore the dodge after the 1-tick jump release (must run before a new infer on this frame).
          if self.dash_restore_frame.is_some_and(|f| frame >= f) {
              if let Some(controls) = self.dash_restore.take() {
-@@ -205,6 +225,7 @@
+@@ -171,6 +203,7 @@
+         {
+             let prev = self.held_controls;
+             self.infer(frame);
++            decided = true;
+             self.link_choice = self.held_controls;
+             // V2 dash macro (`RLGYMPPO_DASH_MACRO=1`): same trigger as rlgymppo::dash_macro.
+             // At tick skip 8 a held jump then "jump + dodge" is one long press; releasing jump for one
+@@ -204,7 +237,22 @@
+         if crate::v2e_rlbot::enabled() {
              crate::v2e_rlbot::store_wheels(&self.enricher);
          }
++        if crate::ctrl_log::enabled() {
++            crate::ctrl_log::row(&crate::ctrl_log::Row {
++                frame,
++                phase: packet.match_info.match_phase,
++                enriched,
++                decided,
++                action: self.last_action,
++                held: self.link_choice,
++                sent: send,
++                prev_sent_jump: self.link_prev_sent_jump,
++                player: packet.players.get(self.player_index),
++                shadow: self.enricher.car_state(self.player_index),
++            });
++        }
          self.link_prev_sent_jump = send.jump;
 +        self.last_sent = send;
  
          packet_queue.push(PlayerInput {
              player_index: self.player_index as u32,
-@@ -219,6 +240,26 @@
+@@ -219,6 +267,26 @@
      ACT: Action<SI, Input = usize> + RlbotAction,
      CFG: PpoBotConfig,
  {
@@ -86,19 +121,188 @@ diff -ru a/rlgymppo-rlbot/src/agent.rs b/rlgymppo-rlbot/src/agent.rs
      fn infer(&mut self, frame: u32) {
          let state = to_rlgym_game_state(self.enricher.arena_state());
          let observations = self.observation.build_obs(&state, &mut self.shared_info);
-@@ -232,6 +273,9 @@
+@@ -232,6 +300,10 @@
              &self.device,
          )[0];
  
++        self.last_action = action;
 +        if let Some(row) = observations.get(self.player_index) {
 +            self.last_obs.clone_from(row);
 +        }
          self.held_controls = self.action_parser.get_action(action);
          self.next_decision_frame = Some(frame + ACT::get_tick_skip() as u32);
      }
-diff -ru a/rlgymppo-rlbot/src/v2e_rlbot.rs b/rlgymppo-rlbot/src/v2e_rlbot.rs
---- a/rlgymppo-rlbot/src/v2e_rlbot.rs	2026-12-05 23:47:30.546326390 -0500
-+++ b/rlgymppo-rlbot/src/v2e_rlbot.rs	2026-12-05 23:47:30.546326390 -0500
+diff -ruN a/rlgymppo-rlbot/src/ctrl_log.rs b/rlgymppo-rlbot/src/ctrl_log.rs
+--- a/rlgymppo-rlbot/src/ctrl_log.rs	1969-12-31 19:00:00.000000000 -0500
++++ b/rlgymppo-rlbot/src/ctrl_log.rs	2026-12-06 00:08:15.526409174 -0500
+@@ -0,0 +1,153 @@
++//! Opt-in per-frame control log for live RLBot runs (ground truth from the real game).
++//!
++//! On when `INDOCOCO_DEBUG_CTRL=1` or a file `debug_ctrl.on` sits next to the executable. Writes
++//! `indococo_ctrl_debug.csv` next to the executable (`INDOCOCO_DEBUG_CTRL_PATH` overrides), one row per new physics
++//! frame: the policy action and held controls, the controller actually sent, the packet's own-car flags and the shadow
++//! sim's wheel contacts. Never fails the bot: I/O errors are ignored.
++use std::fs::OpenOptions;
++use std::io::{BufWriter, Write};
++use std::path::PathBuf;
++use std::sync::atomic::{AtomicU32, Ordering};
++use std::sync::{Mutex, OnceLock};
++
++use rlbot_rocketsim::rlbot::flat::{MatchPhase, PlayerInfo};
++use rlbot_rocketsim::rocketsim::{CarControls, CarState};
++
++static PREV_FRAME_PACKETS: AtomicU32 = AtomicU32::new(0);
++static OUT: Mutex<Option<BufWriter<std::fs::File>>> = Mutex::new(None);
++
++fn exe_dir() -> PathBuf {
++    std::env::current_exe()
++        .ok()
++        .and_then(|e| e.parent().map(PathBuf::from))
++        .unwrap_or_else(|| PathBuf::from("."))
++}
++
++#[must_use]
++pub fn enabled() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        std::env::var("INDOCOCO_DEBUG_CTRL").is_ok_and(|v| v == "1") || exe_dir().join("debug_ctrl.on").is_file()
++    })
++}
++
++#[must_use]
++pub fn path() -> PathBuf {
++    std::env::var_os("INDOCOCO_DEBUG_CTRL_PATH")
++        .map(PathBuf::from)
++        .unwrap_or_else(|| exe_dir().join("indococo_ctrl_debug.csv"))
++}
++
++/// How many packets the previous frame got (logged on the next row).
++pub fn frame_packets(n: u32) {
++    PREV_FRAME_PACKETS.store(n, Ordering::Relaxed);
++}
++
++pub struct Row<'a> {
++    pub frame: u32,
++    pub phase: MatchPhase,
++    pub enriched: bool,
++    pub decided: bool,
++    pub action: usize,
++    pub held: CarControls,
++    pub sent: CarControls,
++    pub prev_sent_jump: bool,
++    pub player: Option<&'a PlayerInfo>,
++    pub shadow: Option<&'a CarState>,
++}
++
++const HEADER: &str = "frame,prev_frame_packets,phase,enriched,decided,action,\
++held_throttle,held_steer,held_pitch,held_yaw,held_roll,held_jump,held_boost,held_handbrake,\
++sent_pitch,sent_yaw,sent_roll,sent_jump,prev_sent_jump,\
++pkt_air_state,pkt_has_jumped,pkt_has_double_jumped,pkt_has_dodged,pkt_dodge_timeout,pkt_demolished_timeout,\
++pkt_dodge_elapsed,pkt_z,pkt_pitch,pkt_roll,pkt_in_jump,pkt_in_pitch,pkt_in_yaw,\
++shadow_wheels,shadow_on_ground,shadow_demoed";
++
++fn b(x: bool) -> u8 {
++    u8::from(x)
++}
++
++pub fn row(r: &Row<'_>) {
++    let Ok(mut slot) = OUT.lock() else { return };
++    if slot.is_none() {
++        let p = path();
++        let Ok(f) = OpenOptions::new().create(true).write(true).truncate(true).open(&p) else { return };
++        let mut w = BufWriter::new(f);
++        let _ = writeln!(w, "{HEADER}");
++        eprintln!("indococo-rlbot: control log on -> {}", p.display());
++        *slot = Some(w);
++    }
++    let Some(w) = slot.as_mut() else { return };
++    let (h, s) = (r.held, r.sent);
++    let mut line = format!(
++        "{},{},{:?},{},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{},{:.2},{:.2},{:.2},{},{}",
++        r.frame,
++        PREV_FRAME_PACKETS.load(Ordering::Relaxed),
++        r.phase,
++        b(r.enriched),
++        b(r.decided),
++        if r.action == usize::MAX { -1 } else { r.action as i64 },
++        h.throttle,
++        h.steer,
++        h.pitch,
++        h.yaw,
++        h.roll,
++        b(h.jump),
++        b(h.boost),
++        b(h.handbrake),
++        s.pitch,
++        s.yaw,
++        s.roll,
++        b(s.jump),
++        b(r.prev_sent_jump),
++    );
++    match r.player {
++        Some(p) => line.push_str(&format!(
++            ",{:?},{},{},{},{:.3},{:.3},{:.3},{:.2},{:.3},{:.3},{},{:.2},{:.2}",
++            p.air_state,
++            b(p.has_jumped),
++            b(p.has_double_jumped),
++            b(p.has_dodged),
++            p.dodge_timeout,
++            p.demolished_timeout,
++            p.dodge_elapsed,
++            p.physics.location.z,
++            p.physics.rotation.pitch,
++            p.physics.rotation.roll,
++            b(p.last_input.jump),
++            p.last_input.pitch,
++            p.last_input.yaw
++        )),
++        None => line.push_str(",,,,,,,,,,,,,"),
++    }
++    match r.shadow {
++        Some(c) => {
++            let bits: String = c.wheels_with_contact().iter().map(|w| if w.is_some() { '1' } else { '0' }).collect();
++            line.push_str(&format!(",{bits},{},{}", b(c.is_on_ground()), b(c.is_demoed)));
++        }
++        None => line.push_str(",,,"),
++    }
++    let _ = writeln!(w, "{line}");
++    // 120 rows/s: flush about once a second so a killed process still leaves most of the file.
++    if r.frame % 120 == 0 {
++        let _ = w.flush();
++    }
++}
++
++/// Flushes the log (call on shutdown).
++pub fn flush() {
++    if let Ok(mut slot) = OUT.lock() {
++        if let Some(w) = slot.as_mut() {
++            let _ = w.flush();
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    #[test]
++    fn header_has_one_column_per_field() {
++        // 19 control columns + 13 packet columns + 3 shadow columns.
++        assert_eq!(super::HEADER.split(',').count(), 19 + 13 + 3);
++    }
++}
+diff -ruN a/rlgymppo-rlbot/src/lib.rs b/rlgymppo-rlbot/src/lib.rs
+--- a/rlgymppo-rlbot/src/lib.rs	2026-12-06 00:08:15.522409135 -0500
++++ b/rlgymppo-rlbot/src/lib.rs	2026-12-06 00:08:15.526409174 -0500
+@@ -4,6 +4,7 @@
+ mod state;
+ pub mod dash_macro;
+ pub mod v2e_rlbot;
++pub mod ctrl_log;
+ 
+ pub use agent::{
+     ConfigurablePpoBot, DefaultConfig, PpoBot, PpoBotConfig, RlbotAction, default_checkpoint_path,
+diff -ruN a/rlgymppo-rlbot/src/v2e_rlbot.rs b/rlgymppo-rlbot/src/v2e_rlbot.rs
+--- a/rlgymppo-rlbot/src/v2e_rlbot.rs	2026-12-06 00:08:15.522409135 -0500
++++ b/rlgymppo-rlbot/src/v2e_rlbot.rs	2026-12-06 00:08:15.522409135 -0500
 @@ -42,7 +42,11 @@
  
  /// Stores the shadow-sim wheel data of every arena car (arena order).

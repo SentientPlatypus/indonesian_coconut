@@ -469,15 +469,21 @@ fn choose_model(per_team: usize) -> usize {
         eprintln!(
             "indococo-rlbot: loaded {} ({} bytes, actor input {width}, \
              {per_team}v{per_team}, extended obs {ext}, team obs {team}, prediction obs {pred}, \
-             obs_wheels {}, dash_macro {}, tick_skip {TICK_SKIP})",
+             obs_wheels {}, dash_macro {}, tick_skip {TICK_SKIP}; build {} {DEPLOY_REV}, frame_dedup on, ctrl_log {})",
             path.display(),
             format_bytes(size),
             obs::obs_wheels(),
-            std::env::var("RLGYMPPO_DASH_MACRO").is_ok_and(|v| v == "1")
+            std::env::var("RLGYMPPO_DASH_MACRO").is_ok_and(|v| v == "1"),
+            env!("INDOCOCO_BUILD_GIT"),
+            if rlgymppo_rlbot::ctrl_log::enabled() { "on" } else { "off" }
         );
     }
     width
 }
+
+/// Deploy-path revision, bumped with behaviour changes to the RLBot agent (shown in the start-up line).
+/// r3: one tick of agent logic per physics frame (frame dedup), pack flip_time parity, opt-in control log.
+const DEPLOY_REV: &str = "deploy-r3";
 
 type Inner = ConfigurablePpoBot<V2DefaultObs, Actions, SharedInfo, IndococoConfig>;
 
@@ -619,6 +625,11 @@ fn v2_selfcheck(width: usize) {
     assert_eq!(V2DefaultObs::default().get_obs_space(&si), width);
 }
 
+/// The connection errors RLBot produces when the match or server shuts down.
+fn is_shutdown(err: &str) -> bool {
+    err.contains("UnexpectedEof") || err.contains("connection to core closed") || err.contains("ConnectionReset")
+}
+
 #[path = "../rlbot_parity.rs"]
 mod parity;
 
@@ -653,15 +664,48 @@ fn main() {
         agent_id,
     } = AgentEnvironment::from_env();
     let agent_id = agent_id.unwrap_or_else(|| "indonesian_coconut/indococo-ppo".into());
+    // Rocket League closing the match drops the connection: the rlbot crate's agent thread then panics with
+    // "channel recv failed" and run_bot_agents returns a connection error. Treat that as a normal shutdown.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        if msg.contains("channel recv failed") {
+            return;
+        }
+        default_hook(info);
+    }));
     let connection = RLBotConnection::new(&server_addr).expect("connect to RLBot");
-    run_bot_agents::<Bot>(agent_id, false, false, connection).expect("run RLBot agent");
+    let result = run_bot_agents::<Bot>(agent_id, false, false, connection);
+    rlgymppo_rlbot::ctrl_log::flush();
+    match result {
+        Ok(()) => {}
+        Err(e) if is_shutdown(&format!("{e:?}")) => eprintln!("indococo-rlbot: RLBot closed the connection; exiting"),
+        Err(e) => {
+            eprintln!("indococo-rlbot: run RLBot agent: {e:?}");
+            std::process::exit(1);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        assert_width_matches, format_bytes, is_bpk, list_actor_files, newest_actor, resolve_spec,
+        assert_width_matches, format_bytes, is_bpk, is_shutdown, list_actor_files, newest_actor, resolve_spec,
     };
+
+    #[test]
+    fn shutdown_errors_exit_cleanly() {
+        // Gene's 2026-12-05 end-of-match error.
+        assert!(is_shutdown(
+            r#"PacketParseError(Connection(Custom { kind: UnexpectedEof, error: "connection to core closed" }))"#
+        ));
+        assert!(!is_shutdown("PacketParseError(InvalidFlatbuffer)"));
+    }
     use std::fs;
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::path::{Path, PathBuf};

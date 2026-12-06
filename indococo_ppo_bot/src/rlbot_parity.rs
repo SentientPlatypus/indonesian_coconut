@@ -46,6 +46,27 @@ fn packet(arena: &Arena, mc: &MatchConfiguration, frame: u32) -> GamePacket {
     p.match_info.match_phase = MatchPhase::Active;
     p.match_info.world_gravity_z = -650.0;
     p.players = arena.to_rlbot_players(mc).expect("arena -> RLBot players");
+    // Diagnostic: what if real packets fill a field differently from the schema? (INDOCOCO_PARITY_PERTURB)
+    let perturb = std::env::var("INDOCOCO_PARITY_PERTURB").unwrap_or_default();
+    for pl in &mut p.players {
+        match perturb.as_str() {
+            "demo0" => {
+                if pl.demolished_timeout == -1.0 {
+                    pl.demolished_timeout = 0.0;
+                }
+            }
+            "jumped_sticky" => {
+                if pl.air_state != rlbot_rocketsim::rlbot::flat::AirState::OnGround || pl.physics.location.z > 18.0 {
+                    pl.has_jumped = true;
+                }
+            }
+            "no_input" => pl.last_input = Default::default(),
+            _ => {}
+        }
+    }
+    if perturb == "frame_const" {
+        p.match_info.frame_num = 0;
+    }
     let s = arena.get_arena_state();
     p.balls.push(BallInfo {
         physics: Physics {
@@ -119,7 +140,7 @@ fn argmax(policy: &Policy, rows: &[Vec<f32>], dev: &Device) -> Vec<usize> {
     policy.react_deterministic_indexed(rows, &masks, &idx, dev)
 }
 
-fn one_pass(seconds: usize, deploy: bool, dup: usize, seed: u64) -> Pass {
+fn one_pass(seconds: usize, deploy: bool, dup: usize, lag: usize, seed: u64) -> Pass {
     let width = V2DefaultObs::default().get_obs_space(&SharedInfo::default());
     let dev = Device::flex();
     let lookup = LookupNoMask::default();
@@ -151,6 +172,8 @@ fn one_pass(seconds: usize, deploy: bool, dup: usize, seed: u64) -> Pass {
     };
     let mut prev: [CarState; 2] = [*arena.get_car_state(0), *arena.get_car_state(1)];
     let ticks = seconds * 120;
+    // Input latency: the controls the agent pushes for packet t reach the physics `lag` ticks later.
+    let mut in_flight: std::collections::VecDeque<CarControls> = std::collections::VecDeque::new();
     for t in 0..ticks {
         let gs = state(&arena);
         let decide = t % TICK_SKIP as usize == 0;
@@ -199,7 +222,12 @@ fn one_pass(seconds: usize, deploy: bool, dup: usize, seed: u64) -> Pass {
             pass.link_ready_diff += usize::from(truth != shadow);
         }
         let c0 = train_applied(held[0], arena.get_car_state(0));
-        let c1 = if deploy { bot.0.last_sent() } else { train_applied(held[1], arena.get_car_state(1)) };
+        let c1 = if deploy {
+            in_flight.push_back(bot.0.last_sent());
+            if in_flight.len() > lag { in_flight.pop_front().unwrap_or_default() } else { CarControls::default() }
+        } else {
+            train_applied(held[1], arena.get_car_state(1))
+        };
         arena.set_car_controls(0, c0);
         arena.set_car_controls(1, c1);
         arena.step_tick();
@@ -230,12 +258,14 @@ pub fn run(seconds: usize) {
     init_meshes();
     let names: Vec<String> = (0..width).map(col_name).collect();
     let mut control_dodges = 0;
+    let lag: usize = std::env::var("INDOCOCO_PARITY_LAG").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
     for (label, deploy, dup) in [
         ("trainer-driven car 1 (control)", false, 1),
         ("RLBot agent drives car 1, one packet per frame", true, 1),
         ("RLBot agent drives car 1, two packets per frame (PacketSendRate 240)", true, 2),
     ] {
-        let p = one_pass(seconds, deploy, dup, 7);
+        println!("-- input lag {lag} tick(s)");
+        let p = one_pass(seconds, deploy, dup, lag, 7);
         let mins = seconds as f64 / 60.0;
         println!("== {label}: {seconds}s, {} decisions compared", p.decisions);
         for c in 0..2 {

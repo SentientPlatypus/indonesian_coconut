@@ -21,6 +21,10 @@ if ! grep -q 'path = "vendor/rocketsim"' Cargo.toml; then
   echo "build_rlbot.sh: failed to retarget the rocketsim patch" >&2
   exit 1
 fi
+# Build stamp printed in the pack's start-up line: commit, +dirty if indococo_ppo_bot/ has changes (the retarget
+# above and Cargo.lock churn excluded), build time (UTC).
+dirty=""; git diff --quiet HEAD -- . ':!Cargo.toml' ':!Cargo.lock' 2>/dev/null || dirty="+dirty"
+export INDOCOCO_BUILD_GIT="${INDOCOCO_BUILD_GIT:-$(git rev-parse --short HEAD 2>/dev/null || echo unknown)${dirty}@$(date -u +%Y%m%dT%H%MZ)}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/indococo-rlbot-target}"
 cargo build --profile dist --features rlbot --bin indococo-rlbot "$@"
 # Locate the built binary (host or --target).

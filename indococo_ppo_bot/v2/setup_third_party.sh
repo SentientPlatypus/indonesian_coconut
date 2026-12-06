@@ -38,7 +38,14 @@ if [[ ${V2E_LINK_PATCH:-1} == 1 && ! -e $T/indococo-ppo/.v2e_link_patched ]]; th
   echo "applied indococo-ppo-v2e-link.patch"
 fi
 # RLBot agent: one decision / link-trigger evaluation per physics frame (RLBot can send a frame's packet twice at
-# PacketSendRate=240; a repeat resends the same controls) plus offline parity accessors for `indococo-rlbot --parity`.
+# PacketSendRate=240; a repeat resends the same controls), offline parity accessors for `indococo-rlbot --parity`, and
+# the opt-in control log (rlgymppo-rlbot/src/ctrl_log.rs). The patch grew after its first version: a tree marked with an
+# older hash only matters for RLBot builds (training does not use rlgymppo-rlbot) and needs that crate re-patched.
+dedup_mark=$T/indococo-ppo/.rlbot_frame_dedup_patched
+if [[ -e $dedup_mark ]] && ! grep -q "$(sha256sum "$P/indococo-ppo-rlbot-frame-dedup.patch" | cut -c1-12)" "$dedup_mark"; then
+  echo "WARNING: $dedup_mark is from an older indococo-ppo-rlbot-frame-dedup.patch; for RLBot builds move" \
+       "third_party/indococo-ppo aside and rerun this script" >&2
+fi
 if [[ ${V2E_LINK_PATCH:-1} == 1 && ! -e $T/indococo-ppo/.rlbot_frame_dedup_patched ]]; then
   ( cd "$T/indococo-ppo" && patch -p1 --no-backup-if-mismatch < "$P/indococo-ppo-rlbot-frame-dedup.patch" ) || exit 1
   echo "indococo-ppo-rlbot-frame-dedup.patch $(sha256sum "$P/indococo-ppo-rlbot-frame-dedup.patch" | cut -c1-12)" > "$T/indococo-ppo/.rlbot_frame_dedup_patched"

@@ -66,6 +66,19 @@ driven by the real RLBot agent through generated packets (one and two packets pe
 at `PacketSendRate=240`) and prints its dodge rate, obs differences against the trainer obs and argmax
 agreement, ending in `parity OK`.
 
+## Which build is running, and the control log
+
+The first line the bot prints ends with `build <commit> deploy-r3, frame_dedup on, ctrl_log on|off`.
+If it does not say `deploy-r3`, an older exe is running.
+
+Per-frame control log (off by default): create an empty file `debug_ctrl.on` in this folder, or set
+`INDOCOCO_DEBUG_CTRL=1` in the environment RLBot is started from (PowerShell: `$env:INDOCOCO_DEBUG_CTRL="1"`).
+The bot then writes `indococo_ctrl_debug.csv` here (one row per physics frame, overwritten each start;
+`INDOCOCO_DEBUG_CTRL_PATH` sets another path) with the policy action, the held and sent controls, the
+packet's jump / dodge / demo flags, z and last input, and the shadow sim's wheel contacts. Delete
+`debug_ctrl.on` to turn it off. When the match ends the bot prints `RLBot closed the connection; exiting`
+and exits 0.
+
 ## Headless h2h (same timing as training)
 
 The fair eval is the repo trainer / eval binary, not this RLBot pack:

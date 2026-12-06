@@ -157,7 +157,24 @@ packet can arrive twice; the link trigger used to run again on the repeat, saw i
 follows RocketSim (keeps counting after a flip ends, so ~1.25 s clamp most of the time) instead of the enricher's 0 when
 not dodging. Offline check: `indococo-rlbot --parity <seconds>` (`src/rlbot_parity.rs`) drives one car of a RocketSim
 1v1 through the real agent on generated packets (1 and 2 packets per frame), diffs its obs against the trainer obs and
-asserts it still dodges and agrees with the trainer argmax on >= 85% of decisions.
+asserts it still dodges and agrees with the trainer argmax on >= 85% of decisions. Harness knobs:
+`INDOCOCO_PARITY_LAG=<ticks>` delays the agent's controls (input lag), `INDOCOCO_PARITY_PERTURB=demo0|jumped_sticky|
+no_input|frame_const` corrupts one packet field (demolished_timeout 0, has_jumped stuck true, last_input zeroed, constant
+frame_num) to see which real-packet differences would change behaviour.
+Deploy r3 (2026-12-05, retest of V2e 79470M on a10fcfc still showed ~no flips): start-up line now ends
+`build <commit>[+dirty@time] deploy-r3, frame_dedup on, ctrl_log on|off` (`build.rs` -> `INDOCOCO_BUILD_GIT`, set by
+`v2/build_rlbot.sh`). Opt-in per-frame control log (`rlgymppo-rlbot/src/ctrl_log.rs`, same fork patch): on with
+`INDOCOCO_DEBUG_CTRL=1` or a file `debug_ctrl.on` next to the exe; writes `indococo_ctrl_debug.csv` next to the exe
+(`INDOCOCO_DEBUG_CTRL_PATH` overrides): frame, packets the previous frame got, match phase, policy action, held and sent
+controls, the packet's air_state / has_jumped / has_double_jumped / has_dodged / dodge and demo timers / z / last_input,
+and the shadow sim's wheel bits. End of match (`connection to core closed`) exits 0 with one line instead of a panic.
+Finding (live link log from the retest + harness): the deploy matches training. The link trigger presses jump only when
+`has_jumped = false`, so for EVERY car in V2e training and in the V2e mid-evals/h2h (`INDOCOCO_V2E_LINK_TRIGGER=1` on
+the eval env too) a jump + direction choice can never flip after a jump: no kickoff flips, front flips, half-flips or
+aerial dodges, only low (< 3 wheels, never jumped) link dashes. The trainer-driven harness car's dodges are 100% low
+(z < 60); live, the agent pressed 7 link dashes in ~5 min (z 24-50, packet `has_dodged` true right after). A flip-
+capable policy needs a training change (e.g. pass jump through when `has_jumped` and the flip is still available), not
+a deploy change.
 **V2e + air dribble (resumed in place, 2026-12-04; EXPERIMENTS.md "V2e + air dribble").** Same run dir
 (`exp_V2e`), obs width 348 and policy shape; the launcher is unchanged and is pointed at new templates with
 `TRAIN_TMPL=train_v2e_ad.toml REWARD_TMPL=v2e_ad.toml` and a new binary (`B_RUN`/`BE_RUN`). Data path addition:

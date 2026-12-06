@@ -1,4 +1,17 @@
 fn main() {
+    // Build stamp for the RLBot pack's start-up line (`indococo-rlbot: loaded ... build <stamp>`).
+    // `v2/build_rlbot.sh` passes INDOCOCO_BUILD_GIT; otherwise ask git, else "unknown".
+    println!("cargo:rerun-if-env-changed=INDOCOCO_BUILD_GIT");
+    let stamp = std::env::var("INDOCOCO_BUILD_GIT").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| {
+        std::process::Command::new("git")
+            .args(["rev-parse", "--short", "HEAD"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_else(|| "unknown".to_string())
+    });
+    println!("cargo:rustc-env=INDOCOCO_BUILD_GIT={stamp}");
     println!("cargo:rerun-if-changed=src/ripple_tf32.cpp");
     println!("cargo:rerun-if-env-changed=RIPPLE_CUDA_INCLUDE");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
