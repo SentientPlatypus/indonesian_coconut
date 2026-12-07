@@ -5977,3 +5977,85 @@ landing / floor-pose dodge with decision-end z <= 40 since the link's dodge (uni
 `v2g2_bonus_held_until_down_without_pop`). Link pay window 0.3 s, everything else V2g. Source `/opt/dlami/nvme/v2/v2g2_src`
 (= repo), binaries `/opt/dlami/nvme/v2/v2g2_bin/indococo-train` (cuda, md5 dda0453b) and `indococo-train-eval` (cpu,
 fd2eeb5c).
+
+## V2g +0.5B gate and V2g2 launch (2026-12-07, Emmett's decision rules)
+
+V2g mid row and checkpoint at 75,362.3M (ckpt `1796644160`, +0.521B on V2g's clock, mid written 06:53 AM ET).
+A-link watcher row at 07:01 AM ET. V2g stopped by exact PIDs (launcher 205747, then trainer 296003) at 07:07 AM ET;
+checkpoints kept (latest `1796644160` and previous `1796641673`).
+
+**A-link gate** (A-only 0.60 s counter, watcher vs TM13, 1000 / 600 / 400 games). V2d baseline pooled 0.116 / car-min
+(per mode 0.125 / 0.108 / 0.120), mean A-chain 1.011. V2g 75,362.3M:
+
+| mode | games | A links | A links / car-min | mean A-chain | old tick links / car-min | hop links (jumped paid) | hop pay no-jump |
+|---|---|---|---|---|---|---|---|
+| 1v1 | 1000 | 34 | 0.119 | 1.029 | 0.337 | 103 (0) | 27.4 |
+| 2v2 | 600 | 67 | 0.111 | 1.010 | 0.448 | 240 (1) | 73.2 |
+| 3v3 | 400 | 109 | 0.119 | 1.011 | 0.408 | 478 (2) | 109.1 |
+| pooled | | 210 | **0.1164 (1.00x V2d)** | 1.012 | | | |
+
+Gate (+0.5B needs >= 2x V2d = 0.232): **fail, flat**. Earlier V2g 75,161.9M was 0.72x, 75,262.1M was 0.95x. Mean A-chain
+stayed 1.01 (the +1B length gate is not in play). Emmett rule 2 "if flat" additions applied (press-pose filter + roll
+shift, chain_seed 0.15).
+
+**Pooled h2h guardrail** (last three mids, 104 games/mode/mid, 312 games/mode): vs-V2d win_rate_decisive 1v1 0.561
+(0.596 / 0.538 / 0.548), 2v2 0.471 (0.529 / 0.413 / 0.471), 3v3 0.526 (0.577 / 0.510 / 0.490). Fails only under 45%:
+**pass**. Launcher log at 75,362.3M: ok dodges 0.962 (per mode 0.910 / 0.973 / 1.015 vs the V2d flip baseline), kickoff
+flips 1.031 (1.000 / 1.065 / 1.065), vs_v2d 0.503 (that mid only), chain_share 0.0168.
+
+**Hop pay / (3a).** Jump-then-dodge sim (`chain_stage0::hop_physics`, 1/2/3-tick presses, three hops): 1- and 2-tick
+presses never dodge (wheels still down); a dodge at 4+ ticks starts with 0 floor wheels; 0 links and 0 pay in every
+case. **No (3a) no-jump-since-landing pay rule.** Empirical: at 75,262.1M, 6 of 829 tracker links had a ground jump
+(3 of 483 paid in 3v3, pay 2.9 of ~187); at 75,362.3M, 3 jumped paid of 821 links. `hop_pay_nojump` (95.2 at 75,262.1M
+3v3) is chain-link pay to tracker links with no ground jump — almost all of them are not A links. by_split (ana6, 75,262.1M
+3v3): 530 tracker links = 32 A_link (pay 14.2) + 1 A_jumped (1.0) + 12 B (1.07) + 485 "none" (pay 97.6). "none" means
+the arena saw no `has_flipped` rise within ±1 tick (usually 3-4 floor wheels at the "dodge"). Cause: the tracker's
+per-tick rule "or flip_time drops while has_flipped was off" misfires when flip_time keeps running after the dodge's
+landing (trace: ft 0.517 → 0.75 on 4 wheels, hf=0) and wraps ~0.65 s later, counting a phantom dodge and a phantom
+link inside the window. **Fix in V2g2 (detector bug, not a new bonus): `v2g2_tick_flip_rise_only`.** Re-measure at
+75,362.3M vs TM13, 200 games, v2g2 eval binary: V2g rewards 3v3 249 "none" links pay 46.7 + 11 A_link pay 4.9; with the
+fix, 0 "none" and 6 A_link pay 3.52.
+
+**Defense drills** at ckpt 1796644160 and V2d 74841M, v2g2 eval binary, 400 eps, playback and Galactus-port attackers.
+
+Touch-bonus fire (touch-first). Training metrics on the +0.5B chunk (playback attacker, last 334 iters): musty 0.105,
+double_tap 0.123, both above ~5%, so **drill offsets were not changed**. Dedicated 400-ep eval was lower for musty
+(playback 0.022 / port 0.025; V2d 0.045 / 0.030) and mid-eval port musty touch-first was 0.02; double_tap 400-ep was
+0.102 / 0.150 (V2d 0.098 / 0.133), mid 0.14. Flag: training musty fire disagrees with the 400-ep playback number; offsets
+followed the training series. Musty mid concede 0.62 (>= V2d 0.595); 400-ep musty concede V2g 0.620 / 0.623 vs V2d
+0.645 / 0.610.
+
+Double-tap mid concede fell back to 0.515 (from 0.635 at 75,262.1M), not above V2d's 0.54. 400-ep concede: playback
+V2g 0.507 vs V2d 0.482, port V2g 0.487 vs V2d 0.552. Rebound window (backboard hit → Galactus's second touch; defender
+airborne if z>100) anyway, 400 eps:
+
+| attacker | rebound window | 2nd touch | def airborne (V2g / V2d) | def touch (V2g / V2d) |
+|---|---|---|---|---|
+| playback | 0.672 / 0.698 | 0.522 / 0.532 | 0.290 / 0.292 | 0.102 / 0.113 |
+| port | 0.640 / 0.657 | 0.435 / 0.480 | 0.263 / 0.263 | 0.105 / 0.120 |
+
+By spot, airborne and touch stay within noise of V2d (no systematic jump-for-rebound). No pay changes.
+
+**V2g2 changes applied.** Stay-down hold yes (`v2g2_bonus_max_z = 40`). (3a) no-jump rule no. Phantom-dodge detector
+fix yes (`v2g2_tick_flip_rise_only`). Press-pose filter + 8° roll shift yes (`press_roll = [12, 26]`, `roll_shift_deg = 8`;
+post-warm-up press |roll| p50 17.6, z p50 27.8, |rr| p50 3.37, 597/604 pressed). chain_seed 0.15 yes (airborne 0.01,
+ground 0.015, mixed 0.005, mid_chain 0.02, total 0.20). Drill offsets no (defaults kept). One GPU run: V2g2 replaces V2g.
+
+**Smoke** (`tmux v2g2_smoke`, 07:07-07:12 AM ET, 20 iters / 6M steps 75,362.3M → 75,368.3M, exit 0). No non-finite
+metrics. chain_seed share 0.143 (target 0.15), generic chain_dash 0.047 (target 0.05), Reward/chain_dash 0.042 (V2g last
+60 0.056; expected drop from dropping phantom links). Timing/collection 6.53 s (~46k SPS; V2g last-60 7.02 s). KL 2e-4.
+The mid row was written (~178 KB with per-spot keys) but the launcher's gate / proxy / split helpers failed with
+"Argument list too long" (128 KB argv limit); `v2g_launch.sh` now passes mid rows by file (`d63a0f6`). Recovered smoke
+mid (16 games/mode, noisy): vs-V2d 0.438 / 0.312 / 0.438.
+
+**Launch.** 07:17:40 AM ET, `tmux v2g2`: `bash /opt/dlami/nvme/v2/v2g2_bin/full.sh /home/ubuntu/ippo_runs/exp_V2g/checkpoints/1796644160`.
+Run dir `/home/ubuntu/ippo_runs/exp_V2g2`. Logs: `logs/train.log`, `logs/metrics.jsonl`, `logs/mid.jsonl` (first mid
+at 75,462.3M), `logs/run_config.jsonl`; launcher `/opt/dlami/nvme/v2/v2g2_bin/full_tmux.log`. PIDs: tmux wrapper 306977,
+launcher 306979 (`v2g_launch.sh` via v2g2_src), trainer 307069. Init: V2g ckpt 1796644160 at 75,362.3M, copied to
+`exp_V2g2/checkpoints/1796645800` (same timesteps / updates). `critic_warmup_steps = 75362300000` (already at the start
+step; critic loaded from that ckpt, no extra critic-only phase). Chunk / mid cadence same as V2g (`CHUNK=100M`,
+`MID_GAMES=100`, `STEPS=5B` to 79,841.2M, `GUARD_EVERY=0.5B`; `guard_last=1` so the next guard is at +1.0B on V2g's
+clock). First 26 iters healthy: no NaNs, collection 6.49 s (~46k SPS), chain_seed share 0.146, chain_dash 0.049,
+galactus_drill firing, Reward/chain_dash 0.041, Loss/entropy 3.62, KL 3.8e-4, GPU ~16 GB / ~68%. A-link watcher
+restarted (PID 308951, tmux `v2g_alinks`, cores 24-31 nice 19) on exp_V2g2 with the V2d baseline copied to
+`exp_V2g2/logs/alinks.jsonl`.

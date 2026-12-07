@@ -111,14 +111,18 @@ binary embeds the meshes.
 
 ## V2 architecture (branch `indococo-ppo-V2`)
 
-**V2g2 (staged; EXPERIMENTS.md "V2g2").** A branch of the live V2g run from one of its checkpoints:
-`experiments/v2g2_launch.sh` sets `ORIGIN` (V2g's start, so end / lr hold / KL decay start / team spirit / gate ages
-stay on V2g's clock), `ANCHOR_CK` (V2g's anchor = V2d actor), `BASE_SRC` (V2g's V2d flip baseline), `WARM_REL=0` and
-the templates `train_v2g2.toml` (= train_v2g.toml) + `v2g2.toml` (= v2g.toml + `chain_dash.v2g2_bonus_max_z = 40`:
-the flat 2nd+ link bonus settles only when the car is back in floor pose and its decision-end z never went above 40
-since the link's dodge; net link pay unchanged), then runs `v2g_launch.sh` (defaults unchanged for V2g).
+**V2g2 (launched 2026-12-07 07:17 AM ET from V2g +0.5B; EXPERIMENTS.md "V2g +0.5B gate and V2g2 launch").**
+Run dir `/home/ubuntu/ippo_runs/exp_V2g2`. `experiments/v2g2_launch.sh` sets `ORIGIN` (V2g's start, so end / lr hold /
+KL decay start / team spirit / gate ages stay on V2g's clock), `ANCHOR_CK` (V2g's anchor = V2d actor), `BASE_SRC`
+(V2g's V2d flip baseline), `WARM_REL=0` and the templates `train_v2g2.toml` + `v2g2.toml`, then runs `v2g_launch.sh`.
+V2g2 vs V2g: `chain_dash.v2g2_bonus_max_z = 40` (flat 2nd+ link bonus settles only when the car is back in floor pose
+and its decision-end z never went above 40 since the link's dodge; net link pay and the 0.3 s window unchanged);
+`v2g2_tick_flip_rise_only` (a per-tick dodge is a `has_flipped` rise only — V2g's flip_time-drop rule paid phantom
+links); `chain_seed` 0.15 (generic chain setters halved into it, chain total still 0.20) with `press_roll = [12, 26]`
+and `roll_shift_deg = 8`. Drill offsets unchanged. Mid-eval cadence is V2g's (100M-step chunks, 100 games/mode).
+The A-link watcher (`experiments/v2g_alinks_watch.sh`, tmux `v2g_alinks`) follows `INDOCOCO_WATCH_X` (default exp_V2g2).
 
-**V2g (staged, NOT launched; EXPERIMENTS.md "V2g").** Start V2d (270 wide), V2e obs and the V2f link trigger off
+**V2g (stopped at +0.5B / 75,362.3M, checkpoints kept; EXPERIMENTS.md "V2g").** Started from V2d (270 wide), V2e obs and the V2f link trigger off
 (as deploy runs 270-wide models), `experiments/train_v2g.toml` + `v2g.toml`, launcher `experiments/v2g_launch.sh`
 (refuses to start without `STAGE0_OK=1`: Stage 0 failed, see below). New pieces and their data flow:
 - *Galactus defence drills* (`src/galactus_drill.rs`, setter `kind = "galactus_drill"`, `set = "musty" | "double_tap"`).
