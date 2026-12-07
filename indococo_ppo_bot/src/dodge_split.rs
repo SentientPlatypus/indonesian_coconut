@@ -22,6 +22,7 @@ pub const POP_LONG: u64 = 48;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Pose {
     pub has_flipped: bool,
+    pub has_jumped: bool,
     pub wheels: usize,
     pub z: f32,
     pub vz: f32,
@@ -35,8 +36,9 @@ pub struct Pose {
 impl Pose {
     /// From the car's rotation matrix columns (forward `x`, right `y`, up `z`) as `popoff` computes roll.
     #[must_use]
-    pub fn from_axes(has_flipped: bool, wheels: usize, z: f32, vz: f32, right_z: f32, up_z: f32, torque: (f32, f32)) -> Self {
-        Self { has_flipped, wheels, z, vz, up_z, roll_deg: (-right_z).atan2(up_z).to_degrees(), torque }
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_axes(has_flipped: bool, has_jumped: bool, wheels: usize, z: f32, vz: f32, right_z: f32, up_z: f32, torque: (f32, f32)) -> Self {
+        Self { has_flipped, has_jumped, wheels, z, vz, up_z, roll_deg: (-right_z).atan2(up_z).to_degrees(), torque }
     }
 }
 
@@ -55,6 +57,11 @@ pub struct DodgeRec {
     pub abs_roll: f32,
     /// Ticks since the last floor landing (None = none yet this game).
     pub since_landing: Option<u64>,
+    /// A `has_jumped` rising edge since that landing (up to and including the press tick) / on the press tick itself.
+    pub jumped: bool,
+    pub jump_on_press: bool,
+    /// A link (Emmett 2026-12-07): bucket A and no jump since the landing (Titan presses jump on 1.06% of links).
+    pub alink: bool,
     pub max_z_short: f32,
     pub max_z_long: f32,
     /// Max z from the press to the armed landing (or the 48-tick window / next dodge when it never lands): a jump after
@@ -73,18 +80,42 @@ pub struct DodgeSplit {
     last_dodge: Option<usize>,
     pub recs: Vec<DodgeRec>,
     pub high_dodges: u64,
+    jump_since_land: Option<u64>,
+    last_land_armed: bool,
+    cur_chain: u64,
+    /// A chains: starts (armed landings whose dodge was not an A link), A links after an armed landing, and the
+    /// finished chain lengths in dodges (index len-1, last bin = 8+).
+    pub chain_starts: u64,
+    pub chain_links: u64,
+    pub chain_hist: [u64; 8],
 }
 
 impl DodgeSplit {
     #[must_use]
     pub fn new(start: Pose) -> Self {
-        Self { link: TickLink::new(start.has_flipped), prev: start, t: 0, last_landing: None, open: None, last_dodge: None, recs: Vec::new(), high_dodges: 0 }
+        Self { link: TickLink::new(start.has_flipped), prev: start, t: 0, last_landing: None, open: None, last_dodge: None, recs: Vec::new(), high_dodges: 0,
+            jump_since_land: None, last_land_armed: false, cur_chain: 0, chain_starts: 0, chain_links: 0, chain_hist: [0; 8] }
+    }
+
+    fn close_chain(&mut self) {
+        if self.cur_chain > 0 {
+            self.chain_hist[(self.cur_chain as usize).min(8) - 1] += 1;
+            self.cur_chain = 0;
+        }
+    }
+
+    /// End of game: the open A chain counts.
+    pub fn finish(&mut self) {
+        self.close_chain();
     }
 
     pub fn tick(&mut self, cur: Pose) {
         self.t += 1;
         let ev = self.link.tick(cur.has_flipped, cur.wheels, cur.z, cur.torque);
         let press = cur.has_flipped && !self.prev.has_flipped;
+        if cur.has_jumped && !self.prev.has_jumped {
+            self.jump_since_land = Some(self.t);
+        }
         if press {
             self.open = None; // cut at the next dodge
         } else if let Some(i) = self.open {
@@ -101,15 +132,32 @@ impl DodgeSplit {
                 self.open = None;
             }
         }
+        let mut armed_now = false;
         if let (Some((_, _)), Some(i)) = (ev.dash, self.last_dodge) {
             self.recs[i].landed = true;
+            armed_now = true;
+            if !self.recs[i].alink {
+                self.close_chain();
+                self.chain_starts += 1;
+                self.cur_chain = 1;
+            }
         }
         if let Some(d) = ev.dodge {
             let p = self.prev;
             let since = self.last_landing.map(|l| self.t - l);
             let floor_pose = (p.wheels >= 2 || p.z < 40.0) && p.up_z > 0.7;
+            let bucket_a = floor_pose && since.is_some_and(|s| s <= A_LANDING_TICKS);
+            let jumped = self.jump_since_land.is_some();
+            let alink = bucket_a && !jumped;
+            if alink && self.last_land_armed && self.cur_chain > 0 {
+                self.chain_links += 1;
+                self.cur_chain += 1;
+            }
             self.recs.push(DodgeRec {
-                bucket_a: floor_pose && since.is_some_and(|s| s <= A_LANDING_TICKS),
+                bucket_a,
+                jumped,
+                jump_on_press: self.jump_since_land == Some(self.t),
+                alink,
                 floor_pose,
                 dir: d,
                 link: ev.link,
@@ -132,6 +180,8 @@ impl DodgeSplit {
         }
         if cur.wheels >= 3 && cur.z < 40.0 && self.prev.wheels < 3 {
             self.last_landing = Some(self.t);
+            self.jump_since_land = None;
+            self.last_land_armed = armed_now;
         }
         self.prev = cur;
     }
@@ -186,6 +236,7 @@ pub fn report(recs: &[DodgeRec], high_dodges: u64) -> serde_json::Value {
     let pick = |f: &dyn Fn(&DodgeRec) -> bool| summarize(&recs.iter().filter(|r| f(r)).collect::<Vec<_>>());
     serde_json::json!({
         "A_floor_pose_within_0p6s_of_landing": pick(&|r| r.bucket_a), "B_other": pick(&|r| !r.bucket_a),
+        "A_links_nojump": pick(&|r| r.alink), "A_jumped": pick(&|r| r.bucket_a && r.jumped),
         "A_counter_links": pick(&|r| r.bucket_a && r.link), "B_counter_links": pick(&|r| !r.bucket_a && r.link),
         "B_floor_pose_not_recent": pick(&|r| !r.bucket_a && r.floor_pose), "B_air": pick(&|r| !r.floor_pose), "all": pick(&|_| true), "high_dodges_z150": high_dodges,
         "definition": "A: pose before the press has >=2 wheels or z<40, up.z>0.7, and a floor landing (>=3 wheels, z<40, after <3) <= 72 ticks earlier; B: other dodges below z 150 (B_floor_pose_not_recent: floor pose but the landing was > 72 ticks ago; B_air: not floor pose; B_counter_links: B dodges the per-tick counter counts as links). pop12/pop48: max z > 40 within 12 / 48 ticks of the press, cut at the next dodge; pop_to_landing: max z > 40 between the press and the armed landing (same cut); landed = counter's armed landing <= 30 ticks",
@@ -197,7 +248,7 @@ mod tests {
     use super::*;
 
     fn p(flipped: bool, wheels: usize, z: f32) -> Pose {
-        Pose { has_flipped: flipped, wheels, z, vz: 0.0, up_z: 0.95, roll_deg: -17.0, torque: (0.0, 2.24) }
+        Pose { has_flipped: flipped, has_jumped: false, wheels, z, vz: 0.0, up_z: 0.95, roll_deg: -17.0, torque: (0.0, 2.24) }
     }
 
     /// Floor landing, 5 ticks later a two-wheel dodge that rocks back down = a link-like (A) dodge with no pop-off; a
@@ -258,5 +309,33 @@ mod tests {
         }
         e.tick(p(true, 2, 28.0));
         assert!(!e.recs[0].bucket_a);
+    }
+
+    /// A link = rock dodge with no jump since the landing; a jump-then-dodge hop is bucket A but not an A link and
+    /// ends the A chain (dodges: entry, A link = length 2; then the hop starts a new chain of 1).
+    #[test]
+    fn a_links_exclude_hops_and_count_chains() {
+        let pj = |flipped: bool, wheels: usize, z: f32| Pose { has_jumped: true, ..p(flipped, wheels, z) };
+        let mut d = DodgeSplit::new(p(false, 0, 80.0));
+        d.tick(p(true, 0, 60.0)); // air dodge
+        d.tick(p(true, 4, 17.0)); // armed landing: chain start
+        for _ in 0..3 {
+            d.tick(p(false, 2, 28.0));
+        }
+        d.tick(p(true, 2, 28.0)); // rock dodge, no jump: A link
+        d.tick(p(true, 1, 29.0));
+        d.tick(p(true, 4, 20.0)); // armed landing of the A link: chain goes on
+        d.tick(p(false, 4, 17.0));
+        d.tick(p(false, 4, 17.0));
+        d.tick(pj(false, 2, 30.0)); // jump
+        d.tick(pj(true, 1, 35.0)); // dodge 1 tick later: a hop
+        d.tick(pj(true, 4, 20.0)); // armed landing of a non-A-link dodge: new chain
+        d.finish();
+        assert_eq!(d.recs.len(), 3);
+        assert!(d.recs[1].alink && d.recs[1].link && !d.recs[1].jumped);
+        let h = &d.recs[2];
+        assert!(h.bucket_a && h.jumped && !h.jump_on_press && !h.alink && h.link, "{h:?}");
+        assert_eq!((d.chain_starts, d.chain_links), (2, 1));
+        assert_eq!(&d.chain_hist[..2], &[1, 1]);
     }
 }
