@@ -832,6 +832,83 @@ mod hop_physics {
         (links, pay)
     }
 
+    /// Emmett (2026-12-07): the press pose each Titan `land` seed reaches in sim: first tick where a dodge press is
+    /// possible (< 3 wheels, flags clear, z < MAX_Z), no input before it. (tick, |roll| deg, z, roll rate rad/s about
+    /// forward). None if it never gets there in 30 ticks.
+    pub(super) fn press_pose(sd: &crate::chain_seed::LinkSeed) -> Option<(u32, f32, f32, f32)> {
+        press_pose_car(link_car(sd, None))
+    }
+
+    fn press_pose_car(car: CarState) -> Option<(u32, f32, f32, f32)> {
+        init(concat!(env!("CARGO_MANIFEST_DIR"), "/../collision_meshes"), true).expect("collision meshes");
+        Arena::v2f_set_link_teams(0);
+        let mut a = Arena::new(GameMode::Soccar);
+        Arena::v2f_set_link_teams(-1);
+        let c = a.add_car(Team::Blue, CarBodyConfig::OCTANE);
+        a.sleep_ball();
+        a.edit_ball_state(|b| b.phys.pos = Vec3A::new(3500.0, 4500.0, 93.0));
+        a.set_car_state_full(c, car);
+        a.set_car_controls(c, CarControls { throttle: 0.0, handbrake: true, ..CarControls::DEFAULT });
+        for k in 0..30u32 {
+            a.step_tick();
+            let st = *a.get_car_state(c);
+            let w = st.wheels_with_contact().iter().filter(|w| w.is_some()).count();
+            if w < 3 && !st.has_jumped && !st.has_flipped && !st.has_double_jumped && st.phys.pos.z < dash_macro::MAX_Z {
+                let m = st.phys.rot_mat;
+                let roll = (-m.y_axis.z).atan2(m.z_axis.z).to_degrees().abs();
+                return Some((k, roll, st.phys.pos.z, st.phys.ang_vel.dot(m.x_axis)));
+            }
+        }
+        None
+    }
+
+    /// `PRESS_OUT=<csv> INDOCOCO_V2E_CHAIN=1 cargo test ... chain_stage0::hop_physics::land_seed_press_poses`: one row
+    /// per seed of `link_seeds()` (pre rows empty) for `assets/chain_seed/titan_link_seed_press.csv`.
+    #[test]
+    fn land_seed_press_poses() {
+        let Ok(out) = std::env::var("PRESS_OUT") else {
+            eprintln!("skipped: set PRESS_OUT");
+            return;
+        };
+        let mut t = String::from("idx,press_tick,abs_roll_deg,z,roll_rate\n");
+        for (i, sd) in crate::chain_seed::link_seeds().iter().enumerate() {
+            match (sd.pre, press_pose(sd)) {
+                (false, Some((k, r, z, rr))) => t += &format!("{i},{k},{r:.2},{z:.2},{rr:.3}\n"),
+                _ => t += &format!("{i},,,,\n"),
+            }
+        }
+        std::fs::write(out, t).unwrap();
+    }
+
+    /// Press pose of the V2g2 chain_seed draw (press_roll filter + roll shift), post warm-up in sim: `PRESS_SHIFT=1`.
+    #[test]
+    fn press_pose_shift() {
+        if std::env::var("PRESS_SHIFT").ok().as_deref() != Some("1") {
+            eprintln!("skipped: set PRESS_SHIFT=1");
+            return;
+        }
+        for (lo, hi, shift) in [(0.0f32, 90.0f32, 0.0f32), (12.0, 26.0, 0.0), (12.0, 26.0, 5.0), (12.0, 26.0, 8.0), (12.0, 26.0, 10.0), (12.0, 26.0, 12.0)] {
+            let mut rs = Vec::new();
+            let (mut rr, mut zs, mut n) = (Vec::new(), Vec::new(), 0usize);
+            for i in crate::chain_seed::press_filtered([lo, hi]) {
+                n += 1;
+                let sd = &crate::chain_seed::link_seeds()[i];
+                let car = crate::chain_seed::roll_toward_flat(link_car(sd, None), shift);
+                if let Some((_, r, z, w)) = press_pose_car(car) {
+                    rs.push(r);
+                    zs.push(z);
+                    rr.push(w.abs());
+                }
+            }
+            for v in [&mut rs, &mut zs, &mut rr] {
+                v.sort_by(f32::total_cmp);
+            }
+            let q = |v: &Vec<f32>, p: f64| v.get(((v.len() as f64 - 1.0) * p) as usize).copied().unwrap_or(f32::NAN);
+            println!("PRESS roll [{lo},{hi}] shift {shift}: seeds {n} pressed {} |roll| p25 {:.1} p50 {:.1} p75 {:.1} z p50 {:.1} |rr| p50 {:.2}",
+                rs.len(), q(&rs, 0.25), q(&rs, 0.5), q(&rs, 0.75), q(&zs, 0.5), q(&rr, 0.5));
+        }
+    }
+
     fn v2g() -> ChainDashParams {
         ChainDashParams {
             v2f_link_bonus: 1.0,
