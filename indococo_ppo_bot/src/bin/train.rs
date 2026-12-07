@@ -4731,7 +4731,7 @@ fn h2h(a: &Path, b: &Path, games: usize, threads: usize) {
     }];
     let per = games.div_ceil(threads);
     let roles = h2h_role_params();
-    let res: Vec<([u64; N_H2H], [u64; indococo_bot::h2h_counters::N_TICK])> = std::thread::scope(|s| {
+    let res: Vec<([u64; N_H2H], [u64; indococo_bot::h2h_counters::N_TICK], DodgeRecs)> = std::thread::scope(|s| {
         let hs: Vec<_> = (0..threads)
             .map(|t| {
                 let mix = &mix;
@@ -4743,12 +4743,17 @@ fn h2h(a: &Path, b: &Path, games: usize, threads: usize) {
     });
     let mut tot = [0u64; N_H2H];
     let mut tk = [0u64; indococo_bot::h2h_counters::N_TICK];
-    for (r, t) in &res {
+    let mut dsplit: DodgeRecs = Default::default();
+    for (r, t, d) in &res {
         for i in 0..N_H2H {
             tot[i] += r[i];
         }
         for i in 0..tk.len() {
             tk[i] += t[i];
+        }
+        for k in 0..2 {
+            dsplit.recs[k].extend_from_slice(&d.recs[k]);
+            dsplit.high[k] += d.high[k];
         }
     }
     let [w, l, d, ra, rb, ua, ub, da, db] = <[u64; 9]>::try_from(&tot[..9]).expect("9");
@@ -4790,6 +4795,8 @@ fn h2h(a: &Path, b: &Path, games: usize, threads: usize) {
                 "clean_rate": tk[o + 8 + c] as f64 / tk[o + 3 + c].max(1) as f64}));
         }
         out[format!("tick_dodge_dirs_{s}")] = dirs.into();
+        // Dodge split (A: link-like floor-pose dodges within 0.6 s of a landing; B: others), see dodge_split.rs.
+        out[format!("dodge_split_{s}")] = indococo_bot::dodge_split::report(&dsplit.recs[k], dsplit.high[k]);
     }
     out["link_trigger_mask"] = serde_json::json!({"a": h2h_link_side(a), "b": h2h_link_side(b)});
     // TM1 team metrics (team modes only): per side a / b.
@@ -4832,16 +4839,33 @@ fn h2h(a: &Path, b: &Path, games: usize, threads: usize) {
     println!("{out}");
 }
 
-fn h2h_worker(mix: &[WeightedSetter], a: &Path, b: &Path, games: usize, seed: u64, roles: indococo_bot::team::RoleParams) -> ([u64; N_H2H], [u64; indococo_bot::h2h_counters::N_TICK]) {
+/// Per side (0 = a, 1 = b) dodge records of one h2h worker, merged across workers (`dodge_split`).
+#[derive(Default)]
+struct DodgeRecs {
+    recs: [Vec<indococo_bot::dodge_split::DodgeRec>; 2],
+    high: [u64; 2],
+}
+
+/// The car's state as the dodge split reads it (after a physics tick).
+fn dodge_pose(arena: &rlgymppo::rlgym::rocketsim::Arena, i: usize) -> indococo_bot::dodge_split::Pose {
+    let st = arena.get_car_state(i);
+    let m = st.phys.rot_mat;
+    let w = st.wheels_with_contact().iter().filter(|x| x.is_some()).count();
+    indococo_bot::dodge_split::Pose::from_axes(st.has_flipped, w, st.phys.pos.z, st.phys.vel.z, m.y_axis.z, m.z_axis.z, (st.flip_rel_torque.x, st.flip_rel_torque.y))
+}
+
+fn h2h_worker(mix: &[WeightedSetter], a: &Path, b: &Path, games: usize, seed: u64, roles: indococo_bot::team::RoleParams) -> ([u64; N_H2H], [u64; indococo_bot::h2h_counters::N_TICK], DodgeRecs) {
     const ENVS: usize = 8;
     let dev = Device::flex();
     let (na, nb) = (load_actor(a, &dev), load_actor(b, &dev));
     let mut rng = SmallRng::seed_from_u64(seed);
     let mut out = [0u64; N_H2H];
     let mut tk = [0u64; indococo_bot::h2h_counters::N_TICK];
+    let mut dsplit = DodgeRecs::default();
     let mut started = 0usize;
     struct G {
         tick: Vec<indococo_bot::h2h_counters::TickLink>,
+        split: Vec<indococo_bot::dodge_split::DodgeSplit>,
         env: BotEnv,
         state: GameState,
         obs: Vec<Vec<f32>>,
@@ -4887,7 +4911,8 @@ fn h2h_worker(mix: &[WeightedSetter], a: &Path, b: &Path, games: usize, seed: u6
         let mut links = indococo_bot::h2h_counters::LinkCounter::default();
         links.reset(&link_counts(&env.arena));
         let tick = (0..state.cars.len()).map(|i| indococo_bot::h2h_counters::TickLink::new(env.arena.get_car_state(i).has_flipped)).collect();
-        G { tick, env, state, obs, prev, a_team, uses, touches, roles, live, gid, dash, clock, flips, links }
+        let split = (0..state.cars.len()).map(|i| indococo_bot::dodge_split::DodgeSplit::new(dodge_pose(&env.arena, i))).collect();
+        G { tick, split, env, state, obs, prev, a_team, uses, touches, roles, live, gid, dash, clock, flips, links }
     };
     let mut gs: Vec<G> = (0..ENVS).map(|k| new_game(k, &mut started)).collect();
     while gs.iter().any(|g| g.live) {
@@ -4910,13 +4935,14 @@ fn h2h_worker(mix: &[WeightedSetter], a: &Path, b: &Path, games: usize, seed: u6
                 if rng.random_bool(RATES_RANDOM_ACTION) { rng.random_range(0..N_ACTIONS) } else { x }
             }).collect();
             let sides: Vec<usize> = g.prev.cars.iter().map(|c| usize::from(c.team != g.a_team)).collect();
-            let (tl, tkr) = (&mut g.tick, &mut tk);
+            let (tl, tkr, sp) = (&mut g.tick, &mut tk, &mut g.split);
             let res = indococo_bot::env::step_env_ticks(&mut g.env, &g.state, &acts, |arena| {
                 for (i, t) in tl.iter_mut().enumerate() {
                     let st = arena.get_car_state(i);
                     let w = st.wheels_with_contact().iter().filter(|x| x.is_some()).count();
                     let e = t.tick(st.has_flipped, w, st.phys.pos.z, (st.flip_rel_torque.x, st.flip_rel_torque.y));
                     indococo_bot::h2h_counters::tick_link_add(tkr, sides[i], e);
+                    sp[i].tick(dodge_pose(arena, i));
                 }
             });
             let view = g.env.get_shared_info().view(&res.state);
@@ -5048,6 +5074,10 @@ fn h2h_worker(mix: &[WeightedSetter], a: &Path, b: &Path, games: usize, seed: u6
                     Some(_) => out[1] += 1,
                     None => out[2] += 1,
                 }
+                for (i, sp) in g.split.iter_mut().enumerate() {
+                    dsplit.recs[sides[i]].append(&mut sp.recs);
+                    dsplit.high[sides[i]] += sp.high_dodges;
+                }
                 *g = new_game(k, &mut started);
             } else {
                 (g.state, g.obs, g.prev) = (res.state, res.obs, view);
@@ -5058,7 +5088,7 @@ fn h2h_worker(mix: &[WeightedSetter], a: &Path, b: &Path, games: usize, seed: u6
         use std::io::Write;
         f.flush().expect("traj flush");
     }
-    (out, tk)
+    (out, tk, dsplit)
 }
 
 /// `ripple-h2h`: the candidate checkpoint (greedy, CPU) against the Rust Ripple port,
