@@ -164,6 +164,16 @@ binary embeds the meshes.
   48 ticks of the press, cut at the next dodge; `pop_to_landing` stops at the armed landing), press-pose |roll| / z / vz /
   wheels, counter links. `tools/dodge_split_table.py <h2h json files>` prints the markdown tables; `--row` gives the compact
   per-mode summary that `experiments/v2g_launch.sh` appends to `logs/mid.jsonl` as `dodge_split_vs_tm13`.
+- *A links* (inside the dodge split, Emmett 2026-12-07): an A link = bucket A (floor pose within 0.60 s of a floor
+  landing) and no jump since that landing (a `has_jumped` edge on a tick with no dodge start: RocketSim raises
+  `has_jumped` together with `has_flipped` on a rock dodge's press tick). A chains: an armed landing of a non-A-link dodge
+  starts a chain, each A link whose landing re-arms extends it. Keys `alinks_{a,b}`, `alinks_per_car_min_{a,b}`,
+  `alink_chain_starts_*`, `alink_mean_chain_len_*` ((starts + links) / starts), `alink_chain_hist_1_to_8plus_*`; the old
+  `tick_links_per_car_min_*` stays beside them. `INDOCOCO_HOP_PAY=1` (needs `INDOCOCO_V2E_CHAIN=1` and
+  `HOP_PAY_CONFIG` or `H2H_REWARD_CONFIG`) also runs the run's chain_dash tracker per tick on the trace and reports
+  `hop_pay_*`: tracker links split by jump since the landing, how many got paid, pay, floor wheels at the dodge.
+  `experiments/v2g_alinks_watch.py` (tmux `v2g_alinks`, 8 cores, nice 19) runs this per new mid-eval row
+  (1000 / 600 / 400 games) and appends `logs/alinks.jsonl` with the +0.5B / +1B A-link gates vs V2d.
 - *Pop-off check* (`indococo-train popoff <ckpt> <episodes> kickoff|chain_seed [team size]`): every dodge from the
   rocked pose (1-2 wheels, z < 40) with the press-tick pose (wheels, suspension, vz, roll, roll rate) and pop-off
   (max z > 40 in 12 ticks); links split seeded (chain from a chain_seed spawn) / natural, mid-chain / last; spawn pose
