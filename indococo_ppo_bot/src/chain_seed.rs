@@ -167,11 +167,50 @@ pub struct ChainSeed {
     pub ball_dist: [f32; 2],
     /// Boost override (`None` = Titan's).
     pub boost: Option<[f32; 2]>,
+    /// V2g2 (Emmett 2026-12-07): draw only `land` seeds whose sim press pose (`assets/chain_seed/
+    /// titan_link_seed_press.csv`: first press-able tick after the spawn, no input) has |roll| in this range (deg),
+    /// |roll rate| 2-6 rad/s and z 24-32 (Titan's press: |roll| ~17.5, z ~28, roll rate +-4). `None` = all land seeds.
+    pub press_roll: Option<[f32; 2]>,
+    /// Rotate the seed about its forward axis toward flat by this much (deg) before the spawn; the press table is for
+    /// 0, so verify a shifted pose with `chain_stage0::hop_physics::press_pose_shift`.
+    pub roll_shift_deg: f32,
+}
+
+const PRESS: &str = include_str!("../assets/chain_seed/titan_link_seed_press.csv");
+
+/// `link_seeds()` indices of `land` seeds whose press pose passes [`ChainSeed::press_roll`] (cached per range).
+#[must_use]
+pub fn press_filtered(roll: [f32; 2]) -> Vec<usize> {
+    PRESS
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split(',').collect();
+            let v = |i: usize| f.get(i).and_then(|x| x.parse::<f32>().ok());
+            let (i, r, z, rr) = (v(0)? as usize, v(2)?, v(3)?, v(4)?);
+            (r >= roll[0] && r <= roll[1] && (2.0..=6.0).contains(&rr.abs()) && (24.0..=32.0).contains(&z)).then_some(i)
+        })
+        .collect()
+}
+
+/// `c` rotated about its own forward axis so |roll| drops by `deg` (never past flat).
+#[must_use]
+pub fn roll_toward_flat(mut c: CarState, deg: f32) -> CarState {
+    if deg == 0.0 {
+        return c;
+    }
+    let roll = |m: Mat3A| (-m.y_axis.z).atan2(m.z_axis.z);
+    let r0 = roll(c.phys.rot_mat);
+    let d = deg.to_radians().min(r0.abs());
+    let a = c.phys.rot_mat * Mat3A::from_rotation_x(d);
+    let b = c.phys.rot_mat * Mat3A::from_rotation_x(-d);
+    c.phys.rot_mat = if roll(a).abs() < roll(b).abs() { a } else { b };
+    c
 }
 
 impl Default for ChainSeed {
     fn default() -> Self {
-        Self { ball_dist: [1500.0, 3500.0], boost: Some([0.0, 50.0]) }
+        Self { ball_dist: [1500.0, 3500.0], boost: Some([0.0, 50.0]), press_roll: None, roll_shift_deg: 0.0 }
     }
 }
 
@@ -212,6 +251,7 @@ impl<SI: SharedInfoRng> StateSetter<SI> for ChainSeed {
         let ball = Vec3A::new(rng.random_range(-2500.0f32..2500.0), rng.random_range(-1500.0f32..1500.0), 93.0);
         arena.set_ball_state(ball_at(ball, Vec3A::ZERO));
         let links = link_seeds();
+        let pool: Option<Vec<usize>> = self.press_roll.map(press_filtered);
         for idx in 0..arena.num_cars().min(2) {
             // blue (0) comes from -y, orange (1) from +y, aimed at the ball within +-30 deg
             let side = if idx == 0 { -1.0 } else { 1.0 };
@@ -224,14 +264,17 @@ impl<SI: SharedInfoRng> StateSetter<SI> for ChainSeed {
             let dir = Vec3A::new(ball.x - pos.x, ball.y - pos.y, 0.0).normalize_or_zero();
             // Titan's link pose (a `land` row: rocked onto two wheels after a dash, flags clear); the old falling
             // `titan_land` spawn settled on four wheels in sim (Stage 0, 2026-12-07) and stays for Stage 0's comparison.
-            let s = loop {
-                let s = &links[rng.random_range(0..links.len())];
-                if !s.pre {
-                    break s;
-                }
+            let s = match &pool {
+                Some(p) if !p.is_empty() => &links[p[rng.random_range(0..p.len())]],
+                _ => loop {
+                    let s = &links[rng.random_range(0..links.len())];
+                    if !s.pre {
+                        break s;
+                    }
+                },
             };
             let boost = self.boost.map_or(s.boost, |b| range(rng, b));
-            arena.set_car_state_full(idx, link_seed_car(s, pos, dir, boost));
+            arena.set_car_state_full(idx, roll_toward_flat(link_seed_car(s, pos, dir, boost), self.roll_shift_deg));
         }
     }
 }
@@ -258,6 +301,19 @@ mod tests {
         up.sort_by(f32::total_cmp);
         // Chiefs: up_z p50 0.945 (rocked onto two wheels), not flat
         assert!((0.9..0.97).contains(&up[up.len() / 2]), "up_z p50 {}", up[up.len() / 2]);
+    }
+
+    #[test]
+    fn press_filter_and_roll_shift() {
+        let p = press_filtered([15.0, 22.0]);
+        assert!(p.len() > 100, "{}", p.len());
+        assert!(p.iter().all(|&i| !link_seeds()[i].pre));
+        let s = &link_seeds()[p[0]];
+        let c = link_seed_car(s, Vec3A::new(0.0, -3000.0, 0.0), Vec3A::Y, 10.0);
+        let roll = |m: Mat3A| (-m.y_axis.z).atan2(m.z_axis.z).to_degrees().abs();
+        let r = roll_toward_flat(c, 3.0);
+        assert!((roll(c.phys.rot_mat) - roll(r.phys.rot_mat) - 3.0).abs() < 0.05, "{} -> {}", roll(c.phys.rot_mat), roll(r.phys.rot_mat));
+        assert!((r.phys.rot_mat.x_axis - c.phys.rot_mat.x_axis).length() < 1e-4, "forward kept");
     }
 
     #[test]
