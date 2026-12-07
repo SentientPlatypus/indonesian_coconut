@@ -98,6 +98,8 @@ pub struct GalactusDrill {
     pub handoff_s: f32,
     /// Event ids that play back through the hit before the handoff (the port does not go for it from there).
     pub full_playback: Vec<String>,
+    /// Seed offsets (s) to draw from, e.g. [-1.5]; empty = all (bank weights kept within the subset).
+    pub offsets: Vec<f32>,
     pub spots: Spots,
     /// Chance of an x mirror.
     pub mirror: f32,
@@ -119,6 +121,7 @@ impl Default for GalactusDrill {
             attacker: Attacker::Galactus,
             handoff_s: 1.0,
             full_playback: Vec::new(),
+            offsets: Vec::new(),
             spots: Spots::default(),
             mirror: 0.5,
             pos_noise: 60.0,
@@ -457,6 +460,13 @@ pub struct DrillEp {
     pub goal_side_done: bool,
     pub goal_side: bool,
     pub jump_before_hit: bool,
+    /// Double-tap rebound window (Chiefs 2026-12-07): from the ball's backboard hit (|y| >= 4950, z >= 640, after
+    /// t_wall - 0.3 s) to Galactus's next touch (or 2 s): did a defender leave the ground (z > 100) / touch the ball.
+    pub bb_at: Option<f32>,
+    pub rb_closed: bool,
+    pub second_touch: bool,
+    pub def_air_rb: bool,
+    pub def_touch_rb: bool,
     pub end: Option<End>,
     /// `Drill/*` metrics written.
     pub reported: bool,
@@ -544,6 +554,27 @@ impl DrillEp {
                 }
             }
         }
+        // double-tap rebound window
+        let bp = gs.ball.phys.pos;
+        if self.bb_at.is_none() && s.t_wall.is_some_and(|w| el >= w - 0.3) && bp.y.abs() >= 4950.0 && bp.z >= 640.0 {
+            self.bb_at = Some(el);
+        }
+        if let (Some(b), false) = (self.bb_at, self.rb_closed) {
+            let gal_touch = gs.events.iter().any(|e| matches!(e, ArenaEvent::CarHitBall(h) if h.car_idx == self.attacker));
+            if gal_touch && el > b {
+                self.second_touch = true;
+                self.rb_closed = true;
+            } else if el > b + 2.0 {
+                self.rb_closed = true;
+            } else {
+                for (i, (ci, c)) in gs.cars.iter().enumerate() {
+                    if ci.team as u8 == self.def_team && i != self.attacker {
+                        self.def_air_rb |= c.phys.pos.z > 100.0;
+                        self.def_touch_rb |= def_touch == Some(i);
+                    }
+                }
+            }
+        }
         let window_closed = self.attack_hit.is_some() || el > s.t_hit + 0.3;
         let prev = self.prev_jumped.get_or_insert_with(|| vec![false; gs.cars.len()]);
         prev.resize(gs.cars.len(), false);
@@ -612,6 +643,14 @@ impl DrillEp {
             (format!("Drill/{set} port share"), b(self.port)),
             (format!("Drill/{set} concede rate @{}", self.spot), b(end == End::Goal { conceded: true })),
         ];
+        if set == "double_tap" {
+            for tag in [String::new(), format!(" @{}", self.spot)] {
+                m.push((format!("Drill/{set} rebound window rate{tag}"), b(self.bb_at.is_some())));
+                m.push((format!("Drill/{set} second touch rate{tag}"), b(self.second_touch)));
+                m.push((format!("Drill/{set} def airborne in rebound window rate{tag}"), b(self.def_air_rb)));
+                m.push((format!("Drill/{set} def touch in rebound window rate{tag}"), b(self.def_touch_rb)));
+            }
+        }
         // Emmett (2026-12-07): how often the goal-side / touch bonuses fire, by spawn spot, seed offset and both.
         for tag in [self.spot.to_string(), format!("off{off:.1}"), format!("{}_off{off:.1}", self.spot)] {
             m.push((format!("Drill/{set} goal-side at hit rate @{tag}"), b(self.goal_side)));
@@ -675,6 +714,17 @@ pub fn port_available() -> bool {
     }
 }
 
+/// A seed index by bank weight, restricted to `offsets` if non-empty (rejection; panics if none match, a config error).
+fn pick_offset(bank: &Bank, offsets: &[f32], mut u: impl FnMut() -> f64) -> usize {
+    assert!(offsets.is_empty() || bank.seeds.iter().any(|s| offsets.iter().any(|o| (o - s.offset_s).abs() < 1e-3)), "{}: no seed at offsets {offsets:?}", bank.set);
+    loop {
+        let i = pick(&bank.cum, u());
+        if offsets.is_empty() || offsets.iter().any(|o| (o - bank.seeds[i].offset_s).abs() < 1e-3) {
+            return i;
+        }
+    }
+}
+
 fn pick(cum: &[f64], u: f64) -> usize {
     cum.iter().position(|&c| u < c).unwrap_or(cum.len() - 1)
 }
@@ -726,7 +776,7 @@ impl<SI: SharedInfoRng + SetterLog> StateSetter<SI> for GalactusDrill {
         let rng = shared_info.rng();
         let attacker = crate::team_setters::carrier_team(opp, rng.random_range(0.0f32..1.0));
         let frame = Frame { mirror: rng.random_range(0.0f32..1.0) < self.mirror, turn: attacker == 1 };
-        let si = pick(&bank.cum, rng.random_range(0.0f64..1.0));
+        let si = pick_offset(bank, &self.offsets, || rng.random_range(0.0f64..1.0));
         let s = &bank.seeds[si];
         let w = self.spots.weights();
         let tot: f32 = w.iter().sum();
@@ -777,6 +827,11 @@ impl<SI: SharedInfoRng + SetterLog> StateSetter<SI> for GalactusDrill {
             touched_first: false,
             goal_side_done: false,
             goal_side: false,
+            bb_at: None,
+            rb_closed: false,
+            second_touch: false,
+            def_air_rb: false,
+            def_touch_rb: false,
             jump_before_hit: false,
             end: None,
             reported: false,
@@ -789,6 +844,22 @@ impl<SI: SharedInfoRng + SetterLog> StateSetter<SI> for GalactusDrill {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offsets_filter_draws_only_those_seeds() {
+        let mut x = 0.0f64;
+        let mut u = move || {
+            x = (x + 0.618_033_988_7) % 1.0;
+            x
+        };
+        let b = bank("double_tap", None);
+        for _ in 0..500 {
+            let i = pick_offset(b, &[-0.5, -1.0], &mut u);
+            assert!([-0.5f32, -1.0].contains(&b.seeds[i].offset_s));
+        }
+        let m = bank("musty", None);
+        assert!((0..100).all(|_| m.seeds[pick_offset(m, &[-1.5], &mut u)].offset_s == -1.5));
+    }
 
     #[test]
     fn banks_load_in_units_with_normalized_weights() {
