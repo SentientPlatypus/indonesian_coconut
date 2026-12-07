@@ -132,7 +132,7 @@ binary embeds the meshes.
   Rust Galactus port (`INDOCOCO_GALACTUS_DIR`, 1-step action delay). After physics `SharedInfo::update` runs
   `DrillEp::update`: attack hit, defender touch (stops the playback), touch-before-second-touch bonus (window from the
   wall hit / seed to the attack hit), goal-side bonus at the hit, jump / aerial-contact-before-hit flag, and the end
-  (goal, save, clear past midfield, ~4 s timeout). `CombinedReward` adds the per-car drill bonus after the reward mix
+  (goal, save, clear past midfield, 6 s timeout). `CombinedReward` adds the per-car drill bonus after the reward mix
   (`Reward/galactus_drill`); saves / concedes stay on the normal terms; `setter_scale.galactus_drill.chain_dash = 0`.
   `DrillEnd` (terminal) and `BotTruncate` (timeout) end the episode; `Drill/<set> *` metrics (concede, touch-first,
   goal-side at hit, save / clear / timeout, jump-or-aerial before hit, attacker hit, port share, concede per spot)

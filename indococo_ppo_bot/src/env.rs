@@ -468,7 +468,7 @@ impl rlgymppo_utils::rlgym::Terminal<SharedInfo> for DrillEnd {
     }
 }
 
-/// `NO_TOUCH_TIMEOUT_S = 30`, plus the V2g drill timeout (`galactus_drill` `timeout_s`, ~4 s).
+/// `NO_TOUCH_TIMEOUT_S = 30`, plus the V2g drill timeout (`galactus_drill` `timeout_s`, 6 s).
 #[derive(Default)]
 pub struct BotTruncate(NoTouchCondition<NO_TOUCH_TICKS>);
 

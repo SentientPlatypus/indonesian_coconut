@@ -124,7 +124,7 @@ impl Default for GalactusDrill {
             pos_noise: 60.0,
             vel_noise: 100.0,
             rebound_jitter: 300.0,
-            timeout_s: 4.0,
+            timeout_s: 6.0,
             touch_bonus: 120.0,
             goal_side_bonus: 30.0,
         }
