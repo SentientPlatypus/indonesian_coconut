@@ -4754,6 +4754,13 @@ fn h2h(a: &Path, b: &Path, games: usize, threads: usize) {
         for k in 0..2 {
             dsplit.recs[k].extend_from_slice(&d.recs[k]);
             dsplit.high[k] += d.high[k];
+            dsplit.chain_starts[k] += d.chain_starts[k];
+            dsplit.chain_links[k] += d.chain_links[k];
+            for j in 0..8 {
+                dsplit.chain_hist[k][j] += d.chain_hist[k][j];
+            }
+            dsplit.hop[k].extend_from_slice(&d.hop[k]);
+            dsplit.hop_unattributed[k] += d.hop_unattributed[k];
         }
     }
     let [w, l, d, ra, rb, ua, ub, da, db] = <[u64; 9]>::try_from(&tot[..9]).expect("9");
@@ -4797,6 +4804,18 @@ fn h2h(a: &Path, b: &Path, games: usize, threads: usize) {
         out[format!("tick_dodge_dirs_{s}")] = dirs.into();
         // Dodge split (A: link-like floor-pose dodges within 0.6 s of a landing; B: others), see dodge_split.rs.
         out[format!("dodge_split_{s}")] = indococo_bot::dodge_split::report(&dsplit.recs[k], dsplit.high[k]);
+        // A links (Emmett 2026-12-07): bucket A dodges with no jump since the landing. Chain length = dodges per A chain
+        // (chain start = an armed landing whose dodge was not an A link; + A links after an armed landing), the same
+        // shape as tick_mean_chain_len (the old counter, kept above).
+        let al = dsplit.recs[k].iter().filter(|r| r.alink).count();
+        out[format!("alinks_per_car_min_{s}")] = (al as f64 / car_min.max(1e-9)).into();
+        out[format!("alinks_{s}")] = al.into();
+        out[format!("alink_chain_starts_{s}")] = dsplit.chain_starts[k].into();
+        out[format!("alink_mean_chain_len_{s}")] = ((dsplit.chain_starts[k] + dsplit.chain_links[k]) as f64 / dsplit.chain_starts[k].max(1) as f64).into();
+        out[format!("alink_chain_hist_1_to_8plus_{s}")] = serde_json::json!(dsplit.chain_hist[k]);
+        if hop_params().is_some() {
+            out[format!("hop_pay_{s}")] = hop_report(&dsplit.hop[k], dsplit.hop_unattributed[k]);
+        }
     }
     out["link_trigger_mask"] = serde_json::json!({"a": h2h_link_side(a), "b": h2h_link_side(b)});
     // TM1 team metrics (team modes only): per side a / b.
@@ -4844,6 +4863,113 @@ fn h2h(a: &Path, b: &Path, games: usize, threads: usize) {
 struct DodgeRecs {
     recs: [Vec<indococo_bot::dodge_split::DodgeRec>; 2],
     high: [u64; 2],
+    /// A chains (dodge_split): starts, links after an armed landing, finished lengths.
+    chain_starts: [u64; 2],
+    chain_links: [u64; 2],
+    chain_hist: [[u64; 8]; 2],
+    /// `INDOCOCO_HOP_PAY=1`: the training chain_dash tracker's links (V2e trace, per tick) with the jump flag.
+    hop: [Vec<HopRec>; 2],
+    hop_unattributed: [f64; 2],
+}
+
+/// One chain_dash link (the tracker's V2e link count went up at a dodge) and the link pay + bonus it got when settled.
+#[derive(Clone, Copy, Debug)]
+struct HopRec {
+    /// A `has_jumped` rising edge since the last floor landing (>= 3 floor wheels, the tracker's own landing), up to
+    /// and including the dodge tick.
+    jumped: bool,
+    /// `has_jumped` at the end of the dodge's decision (what V2g2's `v2g2_no_jump_links` reads).
+    jumped_end: bool,
+    /// Floor wheels at the dodge tick.
+    floor_wheels: u32,
+    pay: f64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct HopCar {
+    prev_floor: bool,
+    prev_has_jumped: bool,
+    jumped: bool,
+    open: Option<usize>,
+}
+
+/// Per game: the chain_dash tracker with the run's params (HOP_PAY_CONFIG, else H2H_REWARD_CONFIG) and per car state.
+struct Hop {
+    tracker: indococo_bot::rewards::chain_dash::ChainDashTracker,
+    cars: Vec<HopCar>,
+}
+
+fn hop_params() -> Option<indococo_bot::rewards::chain_dash::ChainDashParams> {
+    if std::env::var("INDOCOCO_HOP_PAY").map_or(true, |v| v != "1") {
+        return None;
+    }
+    let path = std::env::var("HOP_PAY_CONFIG").or_else(|_| std::env::var("H2H_REWARD_CONFIG")).expect("HOP_PAY_CONFIG or H2H_REWARD_CONFIG");
+    Some(RewardConfig::from_file(Path::new(&path)).unwrap_or_else(|e| panic!("{path}: {e}")).chain_dash)
+}
+
+/// One decision of [`Hop`]: the 8 trace ticks fed one at a time (same per-tick logic as training's batch call), the
+/// jump edges `jt[k][car]` from the arena. Links / pay go to `recs[side]`.
+fn hop_step(h: &mut Hop, arena: &rlgymppo::rlgym::rocketsim::Arena, view: &StateView, jt: &[Vec<bool>], sides: &[usize], recs: &mut [Vec<HopRec>; 2], unattr: &mut [f64; 2]) {
+    use indococo_bot::rewards::chain_dash::samples_from_trace;
+    let v2e = indococo_bot::v2e::V2eStep::from_arena(arena);
+    let n = view.cars.len();
+    if v2e.cars.len() != n || jt.len() != 8 {
+        return;
+    }
+    let smp: Vec<_> = (0..n).map(|i| samples_from_trace(&v2e, i, view.tick_count)).collect();
+    if smp.iter().any(|x| x.len() != 8) {
+        return;
+    }
+    let fw: Vec<Vec<u32>> = (0..n).map(|i| v2e.ticks(i).iter().map(|t| (t.wheel_floor & 0xF).count_ones()).collect()).collect();
+    for k in 0..8 {
+        let before: Vec<u32> = (0..n).map(|i| h.tracker.v2e_chain_links(i)).collect();
+        let one: Vec<Vec<_>> = (0..n).map(|i| vec![smp[i][k]]).collect();
+        let pays = h.tracker.step_v2e(view, &one);
+        for i in 0..n {
+            let (s, c) = (&smp[i][k], &mut h.cars[i]);
+            if !c.prev_floor && s.on_floor {
+                c.jumped = false;
+            }
+            if jt[k][i] && !c.prev_has_jumped {
+                c.jumped = true;
+            }
+            if pays[i].links > 0.0 {
+                match c.open {
+                    Some(o) => recs[sides[i]][o].pay += pays[i].links,
+                    None => unattr[sides[i]] += pays[i].links,
+                }
+            }
+            if pays[i].dodged {
+                let after = h.tracker.v2e_chain_links(i);
+                c.open = if after > 0 && after == before[i] + 1 {
+                    recs[sides[i]].push(HopRec { jumped: c.jumped, jumped_end: view.cars[i].has_jumped, floor_wheels: fw[i][k], pay: 0.0 });
+                    Some(recs[sides[i]].len() - 1)
+                } else {
+                    None
+                };
+            }
+            c.prev_floor = s.on_floor;
+            c.prev_has_jumped = jt[k][i];
+        }
+    }
+}
+
+fn hop_report(r: &[HopRec], unattr: f64) -> serde_json::Value {
+    let cnt = |f: &dyn Fn(&HopRec) -> bool| r.iter().filter(|x| f(x)).count();
+    let sum = |f: &dyn Fn(&HopRec) -> bool| r.iter().filter(|x| f(x)).map(|x| x.pay).sum::<f64>();
+    let mut fw = [[0usize; 5]; 2];
+    for x in r {
+        fw[usize::from(x.jumped)][(x.floor_wheels as usize).min(4)] += 1;
+    }
+    serde_json::json!({
+        "links": r.len(), "paid": cnt(&|x| x.pay > 0.0),
+        "links_jumped": cnt(&|x| x.jumped), "links_jumped_paid": cnt(&|x| x.jumped && x.pay > 0.0), "pay_jumped": sum(&|x| x.jumped),
+        "links_nojump": cnt(&|x| !x.jumped), "links_nojump_paid": cnt(&|x| !x.jumped && x.pay > 0.0), "pay_nojump": sum(&|x| !x.jumped),
+        "jumped_vs_has_jumped_end": {"nojump_end0": cnt(&|x| !x.jumped && !x.jumped_end), "nojump_end1": cnt(&|x| !x.jumped && x.jumped_end),
+            "jumped_end0": cnt(&|x| x.jumped && !x.jumped_end), "jumped_end1": cnt(&|x| x.jumped && x.jumped_end)},
+        "floor_wheels_at_dodge_0_4": {"nojump": fw[0], "jumped": fw[1]},
+        "pay_unattributed": unattr,
+    })
 }
 
 /// The car's state as the dodge split reads it (after a physics tick).
@@ -4851,7 +4977,7 @@ fn dodge_pose(arena: &rlgymppo::rlgym::rocketsim::Arena, i: usize) -> indococo_b
     let st = arena.get_car_state(i);
     let m = st.phys.rot_mat;
     let w = st.wheels_with_contact().iter().filter(|x| x.is_some()).count();
-    indococo_bot::dodge_split::Pose::from_axes(st.has_flipped, w, st.phys.pos.z, st.phys.vel.z, m.y_axis.z, m.z_axis.z, (st.flip_rel_torque.x, st.flip_rel_torque.y))
+    indococo_bot::dodge_split::Pose::from_axes(st.has_flipped, st.has_jumped, w, st.phys.pos.z, st.phys.vel.z, m.y_axis.z, m.z_axis.z, (st.flip_rel_torque.x, st.flip_rel_torque.y))
 }
 
 fn h2h_worker(mix: &[WeightedSetter], a: &Path, b: &Path, games: usize, seed: u64, roles: indococo_bot::team::RoleParams) -> ([u64; N_H2H], [u64; indococo_bot::h2h_counters::N_TICK], DodgeRecs) {
@@ -4862,10 +4988,12 @@ fn h2h_worker(mix: &[WeightedSetter], a: &Path, b: &Path, games: usize, seed: u6
     let mut out = [0u64; N_H2H];
     let mut tk = [0u64; indococo_bot::h2h_counters::N_TICK];
     let mut dsplit = DodgeRecs::default();
+    let hop_p = hop_params();
     let mut started = 0usize;
     struct G {
         tick: Vec<indococo_bot::h2h_counters::TickLink>,
         split: Vec<indococo_bot::dodge_split::DodgeSplit>,
+        hop: Option<Hop>,
         env: BotEnv,
         state: GameState,
         obs: Vec<Vec<f32>>,
@@ -4912,7 +5040,12 @@ fn h2h_worker(mix: &[WeightedSetter], a: &Path, b: &Path, games: usize, seed: u6
         links.reset(&link_counts(&env.arena));
         let tick = (0..state.cars.len()).map(|i| indococo_bot::h2h_counters::TickLink::new(env.arena.get_car_state(i).has_flipped)).collect();
         let split = (0..state.cars.len()).map(|i| indococo_bot::dodge_split::DodgeSplit::new(dodge_pose(&env.arena, i))).collect();
-        G { tick, split, env, state, obs, prev, a_team, uses, touches, roles, live, gid, dash, clock, flips, links }
+        let hop = hop_p.clone().map(|p| {
+            let mut tracker = indococo_bot::rewards::chain_dash::ChainDashTracker::new(p);
+            tracker.reset(&prev);
+            Hop { tracker, cars: vec![HopCar::default(); state.cars.len()] }
+        });
+        G { tick, split, hop, env, state, obs, prev, a_team, uses, touches, roles, live, gid, dash, clock, flips, links }
     };
     let mut gs: Vec<G> = (0..ENVS).map(|k| new_game(k, &mut started)).collect();
     while gs.iter().any(|g| g.live) {
@@ -4936,7 +5069,9 @@ fn h2h_worker(mix: &[WeightedSetter], a: &Path, b: &Path, games: usize, seed: u6
             }).collect();
             let sides: Vec<usize> = g.prev.cars.iter().map(|c| usize::from(c.team != g.a_team)).collect();
             let (tl, tkr, sp) = (&mut g.tick, &mut tk, &mut g.split);
+            let mut jt: Vec<Vec<bool>> = Vec::with_capacity(8);
             let res = indococo_bot::env::step_env_ticks(&mut g.env, &g.state, &acts, |arena| {
+                jt.push((0..tl.len()).map(|i| arena.get_car_state(i).has_jumped).collect());
                 for (i, t) in tl.iter_mut().enumerate() {
                     let st = arena.get_car_state(i);
                     let w = st.wheels_with_contact().iter().filter(|x| x.is_some()).count();
@@ -4946,6 +5081,9 @@ fn h2h_worker(mix: &[WeightedSetter], a: &Path, b: &Path, games: usize, seed: u6
                 }
             });
             let view = g.env.get_shared_info().view(&res.state);
+            if let (Some(h), false) = (g.hop.as_mut(), res.is_terminal || res.truncated) {
+                hop_step(h, &g.env.arena, &view, &jt, &sides, &mut dsplit.hop, &mut dsplit.hop_unattributed);
+            }
             traj_line(&mut traj, g.gid, g.a_team, &view, res.is_terminal || res.truncated);
             let used = g.uses.get_rewards(&view);
             let events = StepEvents::between(&g.prev, &view);
@@ -5075,8 +5213,15 @@ fn h2h_worker(mix: &[WeightedSetter], a: &Path, b: &Path, games: usize, seed: u6
                     None => out[2] += 1,
                 }
                 for (i, sp) in g.split.iter_mut().enumerate() {
-                    dsplit.recs[sides[i]].append(&mut sp.recs);
-                    dsplit.high[sides[i]] += sp.high_dodges;
+                    sp.finish();
+                    let sd = sides[i];
+                    dsplit.recs[sd].append(&mut sp.recs);
+                    dsplit.high[sd] += sp.high_dodges;
+                    dsplit.chain_starts[sd] += sp.chain_starts;
+                    dsplit.chain_links[sd] += sp.chain_links;
+                    for (h, x) in dsplit.chain_hist[sd].iter_mut().zip(sp.chain_hist) {
+                        *h += x;
+                    }
                 }
                 *g = new_game(k, &mut started);
             } else {
