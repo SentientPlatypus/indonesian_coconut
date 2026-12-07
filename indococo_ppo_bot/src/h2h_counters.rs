@@ -445,6 +445,100 @@ impl FlipCounter {
     }
 }
 
+/// V2g per-tick link counter (Stage 0 truth, `chain_stage0::Truth`): dodge = `has_flipped` rising edge below
+/// z 150; armed (clean) landing = the first tick with >= 3 wheels and z < 40 after the dodge, <= 30 ticks after it;
+/// link = the next dodge <= 36 ticks after an armed landing. A chain starts at an armed landing whose dodge was not a
+/// link. Per tick, so the 1-4 tick landings between two-wheel rocks that the 8-tick `ReplayProxyDash` misses count.
+pub const TICK_LAND_MAX: u64 = 30;
+pub const TICK_LINK_MAX: u64 = 36;
+/// Dodge direction classes from `flip_rel_torque` (forward = torque.y, side = |torque.x|): angle from forward
+/// < 22.5 deg, < 67.5, <= 112.5, larger; `none` = no torque (both stick axes in the deadzone).
+pub const TICK_DIRS: [&str; 5] = ["fwd", "fwd_diag", "side", "back", "none"];
+
+#[must_use]
+pub fn dodge_dir(torque_x: f32, torque_y: f32) -> usize {
+    if torque_x.abs() + torque_y.abs() < 1e-3 {
+        return 4;
+    }
+    let a = torque_x.abs().atan2(torque_y).to_degrees();
+    if a < 22.5 { 0 } else if a < 67.5 { 1 } else if a <= 112.5 { 2 } else { 3 }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TickLink {
+    prev_flipped: bool,
+    dodge_air: bool,
+    t: u64,
+    dodge: Option<(u64, usize, bool)>, // (tick, direction class, was a link)
+    armed: Option<u64>,
+}
+
+/// One tick's events for one car.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TickLinkEvent {
+    /// A dodge started (direction class).
+    pub dodge: Option<usize>,
+    /// That dodge is a link.
+    pub link: bool,
+    /// An armed landing: (its dodge's direction class, it starts a chain).
+    pub dash: Option<(usize, bool)>,
+}
+
+impl TickLink {
+    #[must_use]
+    pub fn new(has_flipped: bool) -> Self {
+        Self { prev_flipped: has_flipped, ..Self::default() }
+    }
+
+    pub fn tick(&mut self, has_flipped: bool, wheels: usize, z: f32, torque: (f32, f32)) -> TickLinkEvent {
+        self.t += 1;
+        let mut ev = TickLinkEvent::default();
+        if has_flipped && !self.prev_flipped {
+            if z < 150.0 {
+                let d = dodge_dir(torque.0, torque.1);
+                ev.link = self.armed.is_some_and(|a| self.t - a <= TICK_LINK_MAX);
+                ev.dodge = Some(d);
+                self.dodge = Some((self.t, d, ev.link));
+            } else {
+                self.dodge = None;
+            }
+            self.armed = None;
+        }
+        self.prev_flipped = has_flipped;
+        if has_flipped && wheels < 3 {
+            self.dodge_air = true;
+        }
+        if self.dodge_air && wheels >= 3 && z < 40.0 {
+            self.dodge_air = false;
+            if let Some((t0, d, linked)) = self.dodge.take() {
+                if self.t - t0 <= TICK_LAND_MAX {
+                    self.armed = Some(self.t);
+                    ev.dash = Some((d, !linked));
+                }
+            }
+        }
+        ev
+    }
+}
+
+/// Per side: 0 armed landings (dashes), 1 links, 2 chain starts, 3..8 dodges by [`TICK_DIRS`], 8..13 armed landings
+/// by the dodge's direction (clean-landing rate = 8+c / 3+c).
+pub const TICK_SIDE: usize = 13;
+pub const N_TICK: usize = 2 * TICK_SIDE;
+
+pub fn tick_link_add(out: &mut [u64; N_TICK], side: usize, e: TickLinkEvent) {
+    let o = side * TICK_SIDE;
+    if let Some(d) = e.dodge {
+        out[o + 3 + d] += 1;
+    }
+    out[o + 1] += u64::from(e.link);
+    if let Some((d, start)) = e.dash {
+        out[o] += 1;
+        out[o + 2] += u64::from(start);
+        out[o + 8 + d] += 1;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::state::{BallView, CarView, StateView};
@@ -570,5 +664,33 @@ mod tests {
         assert_eq!(named.all_car_steps, [68 * 3, 69 * 3]);
         assert_eq!(named.half_flips, [76 * 3, 77 * 3]);
         assert_eq!((named.links_trigger, named.links_raw), ([78 * 3, 79 * 3], [80 * 3, 81 * 3]));
+    }
+
+    /// Dash (dodge, land 6 ticks later), link 10 ticks after landing that lands again (chain of 2), then a dodge 40
+    /// ticks after landing (no link, its landing 35 ticks later is not clean), and direction classes.
+    #[test]
+    fn tick_link_counts_dashes_links_chains_and_directions() {
+        use super::{dodge_dir, tick_link_add, TickLink, N_TICK, TICK_SIDE};
+        assert_eq!([dodge_dir(0.0, 1.0), dodge_dir(-1.84, 1.58), dodge_dir(2.6, 0.0), dodge_dir(1.0, -1.0), dodge_dir(0.0, 0.0)], [0, 1, 2, 3, 4]);
+        let mut tl = TickLink::new(false);
+        let mut out = [0u64; N_TICK];
+        // (has_flipped, wheels, z, torque) for n ticks
+        let mut run = |f: bool, w: usize, z: f32, tq: (f32, f32), n: usize, out: &mut [u64; N_TICK]| {
+            for _ in 0..n {
+                let e = tl.tick(f, w, z, tq);
+                tick_link_add(out, 0, e);
+            }
+        };
+        run(false, 4, 17.0, (0.0, 0.0), 5, &mut out);
+        run(true, 2, 30.0, (0.0, 1.0), 6, &mut out); // fwd dodge
+        run(false, 4, 17.0, (0.0, 0.0), 10, &mut out); // landed (clean)
+        run(true, 1, 30.0, (2.6, 0.0), 5, &mut out); // side link
+        run(false, 3, 18.0, (0.0, 0.0), 40, &mut out); // landed (clean), then 40 ticks
+        run(true, 0, 60.0, (1.0, -1.0), 35, &mut out); // back dodge, no link, slow landing
+        run(false, 4, 17.0, (0.0, 0.0), 3, &mut out);
+        let o = &out[..TICK_SIDE];
+        assert_eq!((o[0], o[1], o[2]), (2, 1, 1), "dashes, links, chain starts");
+        assert_eq!(&o[3..8], &[1, 0, 1, 1, 0], "dodges by direction");
+        assert_eq!(&o[8..13], &[1, 0, 1, 0, 0], "clean landings by direction");
     }
 }

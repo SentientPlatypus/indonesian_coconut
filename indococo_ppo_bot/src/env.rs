@@ -504,6 +504,21 @@ pub fn step_env(env: &mut BotEnv, state: &GameState, actions: &[usize]) -> rlgym
     env.post_step()
 }
 
+/// [`step_env`] one physics tick at a time, calling `on_tick` after each (eval counters that need tick resolution).
+/// Same controls and macro release as `step_env`; `step_physics(1)` x 8 equals `step_physics(8)`.
+pub fn step_env_ticks(env: &mut BotEnv, state: &GameState, actions: &[usize], mut on_tick: impl FnMut(&Arena)) -> rlgymppo_utils::rlgym::StepResult {
+    env.pre_step(state, actions);
+    let released = if step_dash_enabled() { step_dash_release(&mut env.arena) } else { Vec::new() };
+    for k in 0..crate::consts::TICK_SKIP {
+        env.step_physics(1);
+        if k == 0 && !released.is_empty() {
+            step_dash_restore(&mut env.arena, &released);
+        }
+        on_tick(&env.arena);
+    }
+    env.post_step()
+}
+
 #[cfg(feature = "train")]
 fn step_dash_enabled() -> bool {
     rlgymppo::dash_macro::enabled()
