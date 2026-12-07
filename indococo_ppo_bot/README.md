@@ -152,6 +152,16 @@ binary embeds the meshes.
   resolution); wavedash link = also lands as a dash. Gate G0: links per armed landing >= 0.7, median gap <= 24 ticks,
   median chain >= 4 at 1400 uu/s (reported for both link kinds). `indococo-train chain-crosscheck <ckpt> <episodes>
   [team size]` scores self-play per tick with `Truth` next to the per-step proxy.
+- *Per-tick link counter* (`h2h_counters::TickLink`, h2h via `env::step_env_ticks`): Stage 0 truth per car per
+  physics tick in every h2h game; keys `tick_dashes_per_car_min_*`, `tick_links_per_car_min_*`, `tick_links_per_dash_*`,
+  `tick_mean_chain_len_*` (dodges per chain) and `tick_dodge_dirs_*` (dodges and clean landings by direction class from
+  `flip_rel_torque`: fwd / fwd_diag / side / back / none). The V2g chain gates read it; the 8-tick proxy stays beside it.
+- *Pop-off check* (`indococo-train popoff <ckpt> <episodes> kickoff|chain_seed [team size]`): every dodge from the
+  rocked pose (1-2 wheels, z < 40) with the press-tick pose (wheels, suspension, vz, roll, roll rate) and pop-off
+  (max z > 40 in 12 ticks); links split seeded (chain from a chain_seed spawn) / natural, mid-chain / last; spawn pose
+  after 0-3 ticks. `chain_stage0::delay_sweep` (`STAGE0_DELAY=1`) sweeps the oracle's press delay after landing.
+- Training drills use `attacker = "playback"` (the port as attacker cut collection to 4-6k SPS); the mid-eval drill
+  eval uses the port.
 
 **V2e (staged, not launched; DESIGN.md "V2e staged").** V2d plus, behind env toggles that default off:
 `INDOCOCO_V2E_OBS=1` appends 78 obs columns after the 270 block (per car x 6 slots: 4 wheel contact bits, 4 suspension

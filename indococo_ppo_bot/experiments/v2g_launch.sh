@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# V2g (STAGED, NOT LAUNCHED; EXPERIMENTS.md "V2g") = v2f_launch.sh with: defaults exp_V2g / train_v2g.toml / v2g.toml;
+# V2g (launched 2026-12-07; EXPERIMENTS.md "V2g") = v2f_launch.sh with: defaults exp_V2g / train_v2g.toml / v2g.toml;
 # V2d inputs: INDOCOCO_V2E_OBS=0 and INDOCOCO_V2E_LINK_TRIGGER=0 forced (deploy turns both off for 270-wide models), the
 # reward-side V2e chain path stays on (INDOCOCO_V2E_CHAIN=1, v2f.toml's link bonus / clawback need it); the Galactus
 # defence drills read the Rust port from INDOCOCO_GALACTUS_DIR=$GAL_DIR. START_CK = a V2d checkpoint dir with actor.bpk +
@@ -11,8 +11,9 @@
 # kickoff flip rate >= 0.8 x V2d's (side A, vs TM13, the V2d baseline below), win rate vs V2d >= 0.45 (mean of
 # 1v1/2v2/3v3), RewardShare/chain_dash <= 0.03. Two failed checks halve the chain setter weights (chain_dash +
 # chain_seed) in this run's cfg copy of the train template; never pauses, never deletes.
-# Chain progress gates (Emmett, 2026-12-07; f7ae752 proxy, side A vs TM13, mean of 1v1/2v2/3v3): proxy chains (links)
-# per car-minute >= 2x V2d's baseline from +0.5B steps and >= 3x from +1B, mean chain length >= 1.5 dashes from +1B.
+# Chain progress gates (Emmett, 2026-12-07; side A vs TM13, mean of 1v1/2v2/3v3), on the per-tick link counter (h2h
+# tick_* keys, Stage 0 truth): links per car-minute >= 2x V2d's baseline from +0.5B steps and >= 3x from +1B, mean
+# chain length (dodges per chain) >= 1.5 from +1B. The 8-tick proxy ratio is logged beside it.
 # They are logged ("V2g chain gates") and counted in logs/chain_gate_fails; they never halve the chain weights (too few
 # chains is not fixed by less chain training) and never pause the run.
 # Mid-eval rows add proxy_links_per_dash_vs_tm13 / proxy_links_per_car_min_vs_tm13 (Chiefs' ReplayProxyDash counter,
@@ -75,7 +76,7 @@ GUARD_EVERY=${GUARD_EVERY:-500000000}
 mkdir -p $X/logs $X/checkpoints $X/opponents
 log() { echo "$(date '+%F %T %Z') $*" | tee -a $X/logs/train.log; }
 die() { log "FATAL: $*"; exit 1; }
-[[ ${STAGE0_OK:-0} == 1 ]] || die "V2g Stage 0 (G0) has not passed; STAGE0_OK=1 only after Emmett signs off (EXPERIMENTS.md V2g Stage 0)"
+[[ ${STAGE0_OK:-0} == 1 ]] || die "V2g Stage 0 sign-off missing; STAGE0_OK=1 (Emmett approved the launch 2026-12-07: links/armed and gap pass, chains are for training)"
 [[ -s $GAL_DIR/galactus_weights.bin ]] || die "no Galactus port weights in $GAL_DIR (the drills need them)"
 "$PYT" -c 'import numpy,sys; sys.exit(0 if numpy.__version__=="1.26.4" else 1)' || die "numpy in $PYT is not 1.26.4"
 [[ ${CHUNK//_/} == 100000000 ]] || die "CHUNK=$CHUNK (rule: 100M)"
@@ -183,16 +184,15 @@ base = [b[k] for k in ("1v1", "2v2", "3v3")]
 if not rows:
     print("ok no-eval"); sys.exit()
 avg = lambda xs, k: sum(x[k] for x in xs) / len(xs)
-ratio = avg(rows, "chain_dashes_per_car_min_a") / max(avg(base, "chain_dashes_per_car_min_a"), 1e-9)
-d, l = avg(rows, "wavedashes_per_car_min_a"), avg(rows, "chain_dashes_per_car_min_a")
-# shortcut: mean chain length (dashes) = dashes / chain starts, chain starts = dashes - links (a link counted as a dash
-# that extends a chain); the h2h counter has no per-chain lengths. Upgrade with a per-chain counter if the gate binds.
-mean_len = d / max(d - l, 1e-9) if d > 0 else 0.0
+# Per-tick counter (Stage 0 truth, h2h tick_* keys, 2026-12-07); the 8-tick proxy is logged beside it.
+ratio = avg(rows, "tick_links_per_car_min_a") / max(avg(base, "tick_links_per_car_min_a"), 1e-9)
+l, mean_len = avg(rows, "tick_links_per_car_min_a"), avg(rows, "tick_mean_chain_len_a")
+pr = avg(rows, "chain_dashes_per_car_min_a") / max(avg(base, "chain_dashes_per_car_min_a"), 1e-9)
 fails = []
 need = 3.0 if rel >= 1_000_000_000 else 2.0 if rel >= 500_000_000 else 0.0
 if ratio < need: fails.append(f"chains {ratio:.2f}x V2d < {need}x")
 if rel >= 1_000_000_000 and mean_len < 1.5: fails.append(f"mean chain length {mean_len:.2f} < 1.5")
-msg = f"chains/car-min {l:.3f} ({ratio:.2f}x V2d) mean chain length {mean_len:.2f} at +{rel / 1e9:.2f}B"
+msg = f"tick links/car-min {l:.3f} ({ratio:.2f}x V2d) mean chain length {mean_len:.2f} (dodges); proxy {pr:.2f}x V2d at +{rel / 1e9:.2f}B"
 print(("fail " + "; ".join(fails) + " | " + msg) if fails else "ok " + msg)
 PY
 }
@@ -250,7 +250,7 @@ PY
   dm=$(drill "$ck" musty); dd=$(drill "$ck" double_tap)
   row="{\"steps\":$now,\"ckpt\":\"$ck\",\"vs_tm13_1v1\":${r1:-null},\"vs_tm13_2v2\":${r2:-null},\"vs_tm13_3v3\":${r3:-null}$vb,\"vs_galactus_1v1\":${g1:-null},\"drill_musty\":${dm:-null},\"drill_double_tap\":${dd:-null}}"
   # Chiefs' proxy (h2h slots since f7ae752): links per dash landing and links per car-minute, side A vs TM13.
-  px=$("$PYT" -c 'import json,sys; r=json.loads(sys.argv[1]); rows=[r[k] for k in ("vs_tm13_1v1","vs_tm13_2v2","vs_tm13_3v3") if r.get(k)]; w=sum(x["wavedashes_per_car_min_a"] for x in rows); c=sum(x["chain_dashes_per_car_min_a"] for x in rows); print(json.dumps({"proxy_links_per_dash_vs_tm13": c / w if w else None, "proxy_links_per_car_min_vs_tm13": c / len(rows) if rows else None}))' "$row")
+  px=$("$PYT" -c 'import json,sys; r=json.loads(sys.argv[1]); rows=[r[k] for k in ("vs_tm13_1v1","vs_tm13_2v2","vs_tm13_3v3") if r.get(k)]; w=sum(x["wavedashes_per_car_min_a"] for x in rows); c=sum(x["chain_dashes_per_car_min_a"] for x in rows); t=sum(x.get("tick_links_per_car_min_a",0) for x in rows); n=sum(x.get("tick_mean_chain_len_a",0) for x in rows); print(json.dumps({"proxy_links_per_dash_vs_tm13": c / w if w else None, "proxy_links_per_car_min_vs_tm13": c / len(rows) if rows else None, "tick_links_per_car_min_vs_tm13": t / len(rows) if rows else None, "tick_mean_chain_len_vs_tm13": n / len(rows) if rows else None}))' "$row")
   row="${row%\}},${px#\{}"
   echo "$row" >> $X/logs/mid.jsonl
   log "V2 chunk done at $now"

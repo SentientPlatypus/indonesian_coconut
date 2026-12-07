@@ -1,4 +1,7 @@
-# V2g (STAGED, not launched; EXPERIMENTS.md "V2g") = train_v2f.toml with:
+# V2g (launched 2026-12-07; EXPERIMENTS.md "V2g") = train_v2f.toml with:
+#  - drills in training: attacker = "playback" (Chiefs' path through the hit, then the frozen opponent). The Rust
+#    Galactus port as attacker cut collection to 4-6k SPS on the rgpu batch backend (CPU ball prediction + forward per
+#    step per drill env; smoke 2026-12-07); playback runs 27-38k. The mid-eval drill eval still uses the port.
 #  - start V2d v2d_74841M (actor) + the exp_V2d policy_versions/74750000000 critic, 270 wide: INDOCOCO_V2E_OBS=0 and
 #    INDOCOCO_V2E_LINK_TRIGGER=0 (v2g_launch.sh), matching deploy for 270-wide models; dodge-only links come from the
 #    deploy dash macro (`dash_macro = true`: a fresh jump + direction at a step that starts with < 3 wheels down flips
@@ -199,11 +202,13 @@ boost = [0.0, 50.0]
 [[state_setters]]
 kind = "galactus_drill"
 set = "musty"
+attacker = "playback"
 weight = 0.0
 opp_weights = { past = 0.07, TM13 = 0.07, TM3_final = 0.07 }
 [[state_setters]]
 kind = "galactus_drill"
 set = "double_tap"
+attacker = "playback"
 weight = 0.0
 opp_weights = { past = 0.07, TM13 = 0.07, TM3_final = 0.07 }
 spots = { actual = 0.25, goal_line = 0.12, back_post = 0.10, shadow_back = 0.08, front_post = 0.0, backboard_read = 0.15, upfield = 0.20, late_side = 0.10 }
