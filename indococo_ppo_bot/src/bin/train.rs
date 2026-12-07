@@ -4878,7 +4878,7 @@ struct HopRec {
     /// A `has_jumped` rising edge since the last floor landing (>= 3 floor wheels, the tracker's own landing), up to
     /// and including the dodge tick.
     jumped: bool,
-    /// `has_jumped` at the end of the dodge's decision (what V2g2's `v2g2_no_jump_links` reads).
+    /// `has_jumped` at the end of the dodge's decision (shows that the decision-end flag is no jump proxy: rock dodges raise it).
     jumped_end: bool,
     /// Floor wheels at the dodge tick.
     floor_wheels: u32,
@@ -4889,6 +4889,7 @@ struct HopRec {
 struct HopCar {
     prev_floor: bool,
     prev_has_jumped: bool,
+    prev_has_flipped: bool,
     jumped: bool,
     open: Option<usize>,
 }
@@ -4909,7 +4910,7 @@ fn hop_params() -> Option<indococo_bot::rewards::chain_dash::ChainDashParams> {
 
 /// One decision of [`Hop`]: the 8 trace ticks fed one at a time (same per-tick logic as training's batch call), the
 /// jump edges `jt[k][car]` from the arena. Links / pay go to `recs[side]`.
-fn hop_step(h: &mut Hop, arena: &rlgymppo::rlgym::rocketsim::Arena, view: &StateView, jt: &[Vec<bool>], sides: &[usize], recs: &mut [Vec<HopRec>; 2], unattr: &mut [f64; 2]) {
+fn hop_step(h: &mut Hop, arena: &rlgymppo::rlgym::rocketsim::Arena, view: &StateView, jt: &[Vec<(bool, bool)>], sides: &[usize], recs: &mut [Vec<HopRec>; 2], unattr: &mut [f64; 2]) {
     use indococo_bot::rewards::chain_dash::samples_from_trace;
     let v2e = indococo_bot::v2e::V2eStep::from_arena(arena);
     let n = view.cars.len();
@@ -4930,7 +4931,10 @@ fn hop_step(h: &mut Hop, arena: &rlgymppo::rlgym::rocketsim::Arena, view: &State
             if !c.prev_floor && s.on_floor {
                 c.jumped = false;
             }
-            if jt[k][i] && !c.prev_has_jumped {
+            // a jump = has_jumped rising without has_flipped rising on the same tick (RocketSim raises both on a
+            // rock dodge's press tick)
+            let (hj, hf) = jt[k][i];
+            if hj && !c.prev_has_jumped && !(hf && !c.prev_has_flipped) {
                 c.jumped = true;
             }
             if pays[i].links > 0.0 {
@@ -4949,7 +4953,7 @@ fn hop_step(h: &mut Hop, arena: &rlgymppo::rlgym::rocketsim::Arena, view: &State
                 };
             }
             c.prev_floor = s.on_floor;
-            c.prev_has_jumped = jt[k][i];
+            (c.prev_has_jumped, c.prev_has_flipped) = jt[k][i];
         }
     }
 }
@@ -5069,9 +5073,9 @@ fn h2h_worker(mix: &[WeightedSetter], a: &Path, b: &Path, games: usize, seed: u6
             }).collect();
             let sides: Vec<usize> = g.prev.cars.iter().map(|c| usize::from(c.team != g.a_team)).collect();
             let (tl, tkr, sp) = (&mut g.tick, &mut tk, &mut g.split);
-            let mut jt: Vec<Vec<bool>> = Vec::with_capacity(8);
+            let mut jt: Vec<Vec<(bool, bool)>> = Vec::with_capacity(8);
             let res = indococo_bot::env::step_env_ticks(&mut g.env, &g.state, &acts, |arena| {
-                jt.push((0..tl.len()).map(|i| arena.get_car_state(i).has_jumped).collect());
+                jt.push((0..tl.len()).map(|i| (arena.get_car_state(i).has_jumped, arena.get_car_state(i).has_flipped)).collect());
                 for (i, t) in tl.iter_mut().enumerate() {
                     let st = arena.get_car_state(i);
                     let w = st.wheels_with_contact().iter().filter(|x| x.is_some()).count();

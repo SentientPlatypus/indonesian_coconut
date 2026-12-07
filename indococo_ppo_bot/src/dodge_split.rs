@@ -57,7 +57,8 @@ pub struct DodgeRec {
     pub abs_roll: f32,
     /// Ticks since the last floor landing (None = none yet this game).
     pub since_landing: Option<u64>,
-    /// A `has_jumped` rising edge since that landing (up to and including the press tick) / on the press tick itself.
+    /// A jump since that landing: a `has_jumped` rising edge on a tick with no dodge start (a rock dodge raises
+    /// has_jumped on its own press tick) / `jump_on_press`: has_jumped rose on the press tick (rock-dodge signature).
     pub jumped: bool,
     pub jump_on_press: bool,
     /// A link (Emmett 2026-12-07): bucket A and no jump since the landing (Titan presses jump on 1.06% of links).
@@ -113,7 +114,10 @@ impl DodgeSplit {
         self.t += 1;
         let ev = self.link.tick(cur.has_flipped, cur.wheels, cur.z, cur.torque);
         let press = cur.has_flipped && !self.prev.has_flipped;
-        if cur.has_jumped && !self.prev.has_jumped {
+        // RocketSim sets has_jumped on the press tick of a rock (2-wheel, no jump) dodge too, together with
+        // has_flipped: only a has_jumped edge without a dodge start on the same tick is a jump.
+        let jump_edge = cur.has_jumped && !self.prev.has_jumped;
+        if jump_edge && !press {
             self.jump_since_land = Some(self.t);
         }
         if press {
@@ -156,7 +160,7 @@ impl DodgeSplit {
             self.recs.push(DodgeRec {
                 bucket_a,
                 jumped,
-                jump_on_press: self.jump_since_land == Some(self.t),
+                jump_on_press: jump_edge,
                 alink,
                 floor_pose,
                 dir: d,
@@ -322,8 +326,9 @@ mod tests {
         for _ in 0..3 {
             d.tick(p(false, 2, 28.0));
         }
-        d.tick(p(true, 2, 28.0)); // rock dodge, no jump: A link
-        d.tick(p(true, 1, 29.0));
+        // rock dodge, no jump: A link (RocketSim raises has_jumped with has_flipped on its press tick)
+        d.tick(pj(true, 2, 28.0));
+        d.tick(pj(true, 1, 29.0));
         d.tick(p(true, 4, 20.0)); // armed landing of the A link: chain goes on
         d.tick(p(false, 4, 17.0));
         d.tick(p(false, 4, 17.0));
@@ -332,7 +337,7 @@ mod tests {
         d.tick(pj(true, 4, 20.0)); // armed landing of a non-A-link dodge: new chain
         d.finish();
         assert_eq!(d.recs.len(), 3);
-        assert!(d.recs[1].alink && d.recs[1].link && !d.recs[1].jumped);
+        assert!(d.recs[1].alink && d.recs[1].link && !d.recs[1].jumped && d.recs[1].jump_on_press);
         let h = &d.recs[2];
         assert!(h.bucket_a && h.jumped && !h.jump_on_press && !h.alink && h.link, "{h:?}");
         assert_eq!((d.chain_starts, d.chain_links), (2, 1));
