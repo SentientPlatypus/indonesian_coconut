@@ -1,7 +1,10 @@
 # V2g (STAGED, not launched; EXPERIMENTS.md "V2g") = train_v2f.toml with:
-#  - start V2d v2d_74841M, 270 wide: INDOCOCO_V2E_OBS=0 and INDOCOCO_V2E_LINK_TRIGGER=0 (v2g_launch.sh), matching deploy for
-#    270-wide models; the chain links come from the dash macro (`dash_macro = true`, plus INDOCOCO_V2G_REEDGE if Stage 0
-#    says so; see EXPERIMENTS.md "V2g Stage 0").
+#  - start V2d v2d_74841M (actor) + the exp_V2d policy_versions/74750000000 critic, 270 wide: INDOCOCO_V2E_OBS=0 and
+#    INDOCOCO_V2E_LINK_TRIGGER=0 (v2g_launch.sh), matching deploy for 270-wide models; dodge-only links come from the
+#    deploy dash macro (`dash_macro = true`: a fresh jump + direction at a step that starts with < 3 wheels down flips
+#    on tick 0; EXPERIMENTS.md "V2g Stage 0").
+#  - Galactus drills: 6 s timeout (galactus_drill default). Chain progress gates in v2g_launch.sh (proxy chains/car-min
+#    >= 2x V2d at +0.5B, >= 3x and mean chain length >= 1.5 at +1B).
 #  - chain setters 0.20 total, Emmett's split: mid_chain 0.10 -> 0.04, ground 0.05 -> 0.03, mixed 0.03 -> 0.01, airborne
 #    chain_dash 0.02, new chain_seed 0.10 (Titan link-pose seeds). Sum unchanged
 #    (1.01, normalized).

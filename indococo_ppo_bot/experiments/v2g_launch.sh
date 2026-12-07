@@ -3,13 +3,18 @@
 # V2d inputs: INDOCOCO_V2E_OBS=0 and INDOCOCO_V2E_LINK_TRIGGER=0 forced (deploy turns both off for 270-wide models), the
 # reward-side V2e chain path stays on (INDOCOCO_V2E_CHAIN=1, v2f.toml's link bonus / clawback need it); the Galactus
 # defence drills read the Rust port from INDOCOCO_GALACTUS_DIR=$GAL_DIR. START_CK = a V2d checkpoint dir with actor.bpk +
-# critic.bpk + stats.toml (v2d_74841M is an actor-only export: pair it with a critic, see EXPERIMENTS.md "V2g").
+# critic.bpk + stats.toml (V2g: /opt/dlami/nvme/v2/v2g_init/v2d_74841M_c74750 = v2d_74841M actor + the exp_V2d
+# policy_versions/74750000000 critic; optimizers start fresh as for every START_CK; critic-only warm-up WARM_REL).
 # Stage 0 guard: refuses to start unless STAGE0_OK=1 (Emmett: no launchable toml with a macro that fails Stage 0; G0
 # failed on 2026-12-07, EXPERIMENTS.md "V2g Stage 0").
 # Guardrails every GUARD_EVERY (0.5B) steps, after that chunk's mid-eval (Emmett): dodges/car-min >= 0.70 x V2d's and
 # kickoff flip rate >= 0.8 x V2d's (side A, vs TM13, the V2d baseline below), win rate vs V2d >= 0.45 (mean of
 # 1v1/2v2/3v3), RewardShare/chain_dash <= 0.03. Two failed checks halve the chain setter weights (chain_dash +
 # chain_seed) in this run's cfg copy of the train template; never pauses, never deletes.
+# Chain progress gates (Emmett, 2026-12-07; f7ae752 proxy, side A vs TM13, mean of 1v1/2v2/3v3): proxy chains (links)
+# per car-minute >= 2x V2d's baseline from +0.5B steps and >= 3x from +1B, mean chain length >= 1.5 dashes from +1B.
+# They are logged ("V2g chain gates") and counted in logs/chain_gate_fails; they never halve the chain weights (too few
+# chains is not fixed by less chain training) and never pause the run.
 # Mid-eval rows add proxy_links_per_dash_vs_tm13 / proxy_links_per_car_min_vs_tm13 (Chiefs' ReplayProxyDash counter,
 # f7ae752: h2h slots wavedashes / chain_dashes per car-minute).
 # (V2f launcher header follows)
@@ -169,6 +174,28 @@ msg = f"dodges {d:.3f} kickoff {k:.3f} vs_{opp} {w:.3f} chain_share {share:.4f} 
 print(("fail " + "; ".join(fails) + " | " + msg) if fails else "ok " + msg)
 PY
 }
+chain_gate() { # mid.jsonl row, steps since start -> "ok ..." | "fail <reasons>" (Emmett's chain progress gates)
+  "$PYT" - "$BASE" "$1" "$2" <<'PY'
+import json, sys
+b, r, rel = json.load(open(sys.argv[1])), json.loads(sys.argv[2]), int(sys.argv[3])
+rows = [r[k] for k in ("vs_tm13_1v1", "vs_tm13_2v2", "vs_tm13_3v3") if r.get(k)]
+base = [b[k] for k in ("1v1", "2v2", "3v3")]
+if not rows:
+    print("ok no-eval"); sys.exit()
+avg = lambda xs, k: sum(x[k] for x in xs) / len(xs)
+ratio = avg(rows, "chain_dashes_per_car_min_a") / max(avg(base, "chain_dashes_per_car_min_a"), 1e-9)
+d, l = avg(rows, "wavedashes_per_car_min_a"), avg(rows, "chain_dashes_per_car_min_a")
+# shortcut: mean chain length (dashes) = dashes / chain starts, chain starts = dashes - links (a link counted as a dash
+# that extends a chain); the h2h counter has no per-chain lengths. Upgrade with a per-chain counter if the gate binds.
+mean_len = d / max(d - l, 1e-9) if d > 0 else 0.0
+fails = []
+need = 3.0 if rel >= 1_000_000_000 else 2.0 if rel >= 500_000_000 else 0.0
+if ratio < need: fails.append(f"chains {ratio:.2f}x V2d < {need}x")
+if rel >= 1_000_000_000 and mean_len < 1.5: fails.append(f"mean chain length {mean_len:.2f} < 1.5")
+msg = f"chains/car-min {l:.3f} ({ratio:.2f}x V2d) mean chain length {mean_len:.2f} at +{rel / 1e9:.2f}B"
+print(("fail " + "; ".join(fails) + " | " + msg) if fails else "ok " + msg)
+PY
+}
 halve_chain() { # two failed guard checks: halve chain_dash + chain_seed setter weights in the run's cfg copy
   "$PYT" - "$CFG/experiments/$TRAIN_TMPL" <<'PY'
 import re, sys
@@ -229,6 +256,8 @@ PY
   log "V2 chunk done at $now"
   if (( (now - START0) / GUARD_EVERY > $(cat $X/logs/guard_last 2>/dev/null || echo 0) )); then
     echo $(( (now - START0) / GUARD_EVERY )) > $X/logs/guard_last
+    cg=$(chain_gate "$row" $((now - START0))); log "V2g chain gates: $cg"
+    [[ $cg == fail* ]] && echo $(( $(cat $X/logs/chain_gate_fails 2>/dev/null || echo 0) + 1 )) > $X/logs/chain_gate_fails
     g=$(gate "$row"); log "V2g guardrails: $g"
     if [[ $g == fail* ]]; then
       nf=$(( $(cat $X/logs/guard_fails 2>/dev/null || echo 0) + 1 )); echo $nf > $X/logs/guard_fails
