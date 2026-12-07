@@ -5914,3 +5914,20 @@ natural links 2 / 35; rocked-pose non-link dodges 0.5-4%. The policy's links pre
 -50, nose-down 1-8 deg: the oracle's pop-off does not carry over to the policy. chain_seed spawn pose (cars 0 / 1) after
 1-3 ticks: z 27.6, |roll| 12 deg, nose-down 10 deg, vz -9..+9, roll rate 3.4-3.9; wheels 2 for 50-86%, 3 for 12-48%.
 Seeded ~= natural, so the spawns ship unchanged (Emmett's rule).
+
+## V2g dodge split (2026-12-07, Chiefs' request after the first mid)
+
+Offline: `indococo-train h2h` with `dodge_split.rs` (binary `/opt/dlami/nvme/v2/v2g_analysis_bin/indococo-train-ana3`, built in
+`v2g_ana/`, CPU, taskset to 8 cores at nice 19; the live run, `v2g_bin` and the launcher untouched). V2g ckpt 1796633765
+(74,961.5M) and V2d v2d_74841M vs TM13, side A, same env as the mid-eval; 1000 / 600 / 400 games for 1v1 / 2v2 / 3v3 per
+checkpoint. Tables and raw h2h JSON: `docs/dodge_split/`. A = pose before the press is floor pose (>= 2 wheels or z < 40,
+up.z > 0.7) and a floor landing <= 72 ticks earlier; B = every other dodge below z 150.
+
+Findings (V2g; V2d is within noise of it):
+- 1v1: A is only 108 of 4414 dodges (2.4%); B is 97.6%, 89% of it airborne jump flips (z ~75, vz +240, 0 wheels), and the 58-60%
+  forward-diagonal share with ~6% landed lives in B (60% fwd-diag, 6.3% landed). A fwd-diag is 39%, landed 76%.
+- Of V2g's 98 counter links, 28 are A (two-wheel, dodge-only, Titan-like) and
+  70 are B jump-dodges (z 58, vz +257, 0 wheels, pop-off 100%). In 2v2 / 3v3: 34 of 268 / 54 of 312 links are A.
+- A links pop off (max z > 40 before landing) 32% / 53% / 54% in 1v1 / 2v2 / 3v3 (n 28 / 34 / 54), vs Titan 5.5% (all links), 0.27% mid-chain.
+- Press |roll| p50 in A 4-6.5 deg (Titan 17.5), V2d 4-10.
+Caveat: pop12 is 12 physics ticks (0.1 s); Titan's numbers use 12 frames at 30 Hz (= 48 ticks, `pop48`).
