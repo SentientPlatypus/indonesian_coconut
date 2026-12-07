@@ -5761,3 +5761,14 @@ Dodges vs TM13: 18.3 / 14.7 / 14.4 per car-min. Linux `--selftest` 1/2/3 on this
 `actor input 348`, `dash_macro true`, `obs_wheels true`, `build 15ac93b@20261206T0824Z deploy-r5`,
 forward pass OK. The V2f2 trainer was not touched (actor.bpk copied off the box; no file
 written on the tight EC2 disks).
+
+### 2026-12-07: V2f2 in-game dash audit, replay-proxy h2h counter
+
+V2f2 77065.7M (348 wide) barely wavedashes vs GalactusV2 in Rocket League (replay proxy 0.73 floor dashes/min, 0 links).
+Audit (box, `/workspace/replay-analysis/v2f2_ingame/findings.md`): the deploy V2e columns (shadow RocketSim wheel
+contacts, suspension, normal, flip_time) match RocketGPU on the same states (wheel bits mean|d| <= 0.0015, suspension
+0.008) and read Chiefs' 7 replay landings with <= 1 tick lag. `--parity 600` (vendor RocketSim, now prints the proxy):
+replay-proxy floor dashes/min, trainer-driven vs RLBot agent (1 pkt / 2 pkts per frame): V2d 5.0 / 4.1 / 3.4,
+V2f2 4.7 / 3.0 / 3.8; links 0.2-0.9/min for both. The deploy path does not suppress V2f2's dashes in sim. h2h
+`wavedashes` / `chain_dashes` now count the replay proxy (`ReplayProxyDash`), so earlier mid.jsonl values (old,
+looser detector) are not comparable. Next run: V2d inputs (270 wide), from V2d.

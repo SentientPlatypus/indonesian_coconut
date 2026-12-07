@@ -322,6 +322,102 @@ impl ChainDashTracker {
     }
 }
 
+/// Floor pose of Chiefs' replay proxy (`replay-tools/chain_analysis.py` `floor_pose`): low, inside the walls, wheels down.
+#[must_use]
+pub fn replay_floor_pose(c: &CarView) -> bool {
+    c.pos.z <= 40.0 && c.pos.x.abs() <= 4000.0 && c.pos.y.abs() <= 5040.0 && c.up.z > 0.5
+}
+
+/// Link window of the replay proxy: a new dash that dodges within 0.3 s of the previous short dash's floor landing.
+pub const REPLAY_PROXY_LINK_S: f64 = 0.3;
+
+/// What [`ReplayProxyDash::step`] saw for one car this step.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProxyEvent {
+    /// A short dash landed: dodge then 3+ world-surface wheels in [`replay_floor_pose`] within
+    /// [`WAVEDASH_MAX_DODGE_TO_LAND_S`].
+    pub dash: bool,
+    /// This step's dodge started within [`REPLAY_PROXY_LINK_S`] of the previous short dash's landing.
+    pub link: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ProxyCar {
+    prev_on_ground: bool,
+    prev_has_flipped: bool,
+    prev_flip_time: f64,
+    dodge: Option<u64>,
+    last_land: Option<u64>,
+}
+
+/// Eval wavedash / link counter that matches Chiefs' replay proxy, so sim h2h rates compare 1:1 with replay counts:
+/// a dash is a dodge pulse <= 0.25 s that ends in floor pose (walls, ceiling and ball landings do not count; no speed
+/// gate), and a link is a new dodge within 0.3 s of the previous dash's floor landing (no gain/monotone gates).
+/// shortcut: sampled once per decision step (8 ticks), so durations are +-1 step; upgrade to the V2e tick ring if the
+/// sim-vs-replay comparison needs finer timing.
+#[derive(Clone, Debug, Default)]
+pub struct ReplayProxyDash {
+    cars: Vec<ProxyCar>,
+}
+
+impl ReplayProxyDash {
+    pub fn reset(&mut self, initial: &StateView) {
+        self.cars = initial
+            .cars
+            .iter()
+            .map(|c| ProxyCar {
+                prev_on_ground: c.on_ground(),
+                prev_has_flipped: c.has_flipped,
+                prev_flip_time: c.flip_time,
+                ..ProxyCar::default()
+            })
+            .collect();
+    }
+
+    /// Events this step, in car order.
+    pub fn step(&mut self, state: &StateView) -> Vec<ProxyEvent> {
+        if self.cars.len() != state.cars.len() {
+            self.reset(state);
+            return vec![ProxyEvent::default(); state.cars.len()];
+        }
+        let tick = state.tick_count;
+        let max_age = (WAVEDASH_MAX_DODGE_TO_LAND_S * TICKS_PER_SECOND) as u64;
+        let link_window = (REPLAY_PROXY_LINK_S * TICKS_PER_SECOND) as u64;
+        state
+            .cars
+            .iter()
+            .zip(self.cars.iter_mut())
+            .map(|(c, d)| {
+                let mut ev = ProxyEvent::default();
+                if c.is_demoed() {
+                    *d = ProxyCar::default();
+                } else {
+                    // Same dodge rule as `ChainDashTracker::step`.
+                    if !d.prev_has_flipped && (c.has_flipped || c.flip_time + 1e-6 < d.prev_flip_time) {
+                        d.dodge = Some(tick);
+                        ev.link = matches!(d.last_land, Some(t) if tick.saturating_sub(t) <= link_window);
+                    }
+                    if let Some(t0) = d.dodge {
+                        if tick.saturating_sub(t0) > max_age {
+                            d.dodge = None;
+                        } else if !d.prev_on_ground && c.on_world_surface() {
+                            d.dodge = None;
+                            if replay_floor_pose(c) {
+                                ev.dash = true;
+                                d.last_land = Some(tick);
+                            }
+                        }
+                    }
+                }
+                d.prev_on_ground = c.on_ground();
+                d.prev_has_flipped = c.has_flipped;
+                d.prev_flip_time = c.flip_time;
+                ev
+            })
+            .collect()
+    }
+}
+
 /// The reward term over [`ChainDashTracker`].
 pub struct ChainDash {
     tracker: ChainDashTracker,
@@ -735,6 +831,31 @@ mod tests {
         r.get_rewards(&st(tick, car(40.0, 1000.0, false, false, 1.0)));
         r.get_rewards(&st(tick + 8, car(30.0, 1300.0, false, true, 0.02)));
         r.get_rewards(&st(tick + 16, car(17.0, land_speed, true, false, 0.1)))[0]
+    }
+
+    #[test]
+    fn replay_proxy_counts_floor_dashes_and_links_only() {
+        let mut p = ReplayProxyDash::default();
+        p.reset(&st(0, car(17.0, 1000.0, true, false, 1.0)));
+        let mut run = |tick: u64, c: CarView| p.step(&st(tick, c))[0];
+        // Dash 1: hop, dodge, floor landing 16 ticks later -> dash, not a link.
+        run(100, car(40.0, 1000.0, false, false, 1.0));
+        assert_eq!(run(108, car(30.0, 1300.0, false, true, 0.02)), ProxyEvent::default());
+        assert_eq!(run(116, car(17.0, 1400.0, true, false, 0.1)), ProxyEvent { dash: true, link: false });
+        // Dash 2 dodges 24 ticks (0.2 s) after that landing -> link; lands -> dash.
+        run(132, car(40.0, 1400.0, false, false, 1.0));
+        assert_eq!(run(140, car(30.0, 1500.0, false, true, 0.02)), ProxyEvent { dash: false, link: true });
+        assert!(run(148, car(17.0, 1500.0, true, false, 0.1)).dash);
+        // A dodge that lands after 0.4 s is a flip, not a dash.
+        run(400, car(40.0, 1000.0, false, false, 1.0));
+        run(408, car(80.0, 1000.0, false, true, 0.02));
+        assert_eq!(run(456, car(17.0, 1000.0, true, false, 0.4)), ProxyEvent::default());
+        // A short dodge that lands on a wall (z 500, up sideways) is not a floor dash.
+        let mut wall = car(500.0, 1000.0, true, false, 0.1);
+        wall.up = DVec3::X;
+        run(600, car(500.0, 1000.0, false, false, 1.0));
+        run(608, car(500.0, 1000.0, false, true, 0.02));
+        assert_eq!(run(616, wall), ProxyEvent::default());
     }
 
     #[test]

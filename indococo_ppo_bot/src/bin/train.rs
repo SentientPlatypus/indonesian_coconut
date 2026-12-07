@@ -4435,7 +4435,7 @@ fn h2h_worker(mix: &[WeightedSetter], a: &Path, b: &Path, games: usize, seed: u6
         roles: indococo_bot::team::RoleTracker,
         live: bool,
         gid: usize,
-        dash: indococo_bot::rewards::chain_dash::ChainDashTracker,
+        dash: indococo_bot::rewards::chain_dash::ReplayProxyDash,
         clock: indococo_bot::h2h_counters::PossessionClock,
         flips: indococo_bot::h2h_counters::FlipCounter,
         links: indococo_bot::h2h_counters::LinkCounter,
@@ -4462,7 +4462,7 @@ fn h2h_worker(mix: &[WeightedSetter], a: &Path, b: &Path, games: usize, seed: u6
         let gid = *started;
         *started += 1;
         let roles = indococo_bot::team::RoleTracker::new(roles.clone());
-        let mut dash = indococo_bot::rewards::chain_dash::ChainDashTracker::default();
+        let mut dash = indococo_bot::rewards::chain_dash::ReplayProxyDash::default();
         dash.reset(&prev);
         let clock = indococo_bot::h2h_counters::PossessionClock::new();
         let mut flips = indococo_bot::h2h_counters::FlipCounter::default();
@@ -4511,13 +4511,13 @@ fn h2h_worker(mix: &[WeightedSetter], a: &Path, b: &Path, games: usize, seed: u6
                 out[57 + side] += u64::from(events[i].demo);
                 out[67 + side] += 1;
             }
-            // V2c: wavedash / chain landings (the trainer's detector) and time to possession, every mode.
-            for (i, l) in g.dash.step(&view).into_iter().enumerate() {
-                if let Some(l) = l {
-                    let side = usize::from(view.cars[i].team != g.a_team);
-                    out[59 + side] += 1;
-                    out[61 + side] += u64::from(l.chain > 0);
-                }
+            // Wavedashes / chain links on Chiefs' replay proxy (`ReplayProxyDash`: dodge -> floor pose <= 0.25 s; link =
+            // new dodge <= 0.3 s after a dash landing), so h2h rates compare 1:1 with replay counts. Before 2026-12-07
+            // these slots used the looser trainer detector (any world surface, 2-3x higher). Every mode.
+            for (i, e) in g.dash.step(&view).into_iter().enumerate() {
+                let side = usize::from(view.cars[i].team != g.a_team);
+                out[59 + side] += u64::from(e.dash);
+                out[61 + side] += u64::from(e.link);
             }
             // V2f flip metrics, every mode.
             let fe = g.flips.step(&view);

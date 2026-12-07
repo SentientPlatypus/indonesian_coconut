@@ -137,6 +137,17 @@ struct Counts {
     low_dodges: [u32; 2],
     double_jumps: [u32; 2],
     jumps: [u32; 2],
+    /// Chiefs' replay proxy, per tick: dodge -> 3+ wheels in floor pose within 0.25 s, and links (a dodge within 0.3 s
+    /// of the previous proxy dash's landing). Same rule as `chain_dash::ReplayProxyDash`, at tick resolution.
+    proxy_dashes: [u32; 2],
+    proxy_links: [u32; 2],
+}
+
+/// Per-car tick state of the replay-proxy count (`Counts::proxy_*`).
+#[derive(Clone, Copy, Default)]
+struct ProxyTick {
+    dodge_tick: Option<usize>,
+    last_land: Option<usize>,
 }
 
 struct Pass {
@@ -191,6 +202,7 @@ fn one_pass(seconds: usize, deploy: bool, dup: usize, lag: usize, seed: u64) -> 
     let mut prev: [CarState; 2] = [*arena.get_car_state(0), *arena.get_car_state(1)];
     let mut win = [rlgymppo_rlbot::dash_macro::LinkWindow::default(); 2];
     let mut ages = [rlgymppo_rlbot::dash_macro::PressAge::default(); 2];
+    let mut proxy = [ProxyTick::default(); 2];
     let ticks = seconds * 120;
     // Input latency: the controls the agent pushes for packet t reach the physics `lag` ticks later.
     let mut in_flight: std::collections::VecDeque<CarControls> = std::collections::VecDeque::new();
@@ -208,9 +220,12 @@ fn one_pass(seconds: usize, deploy: bool, dup: usize, lag: usize, seed: u64) -> 
             // The trainer reads RocketSim's own flip_time; the pack builder rebuilds it (`obs::pack_flip_time`).
             let mut r1 = rows[1].clone();
             let base = obs::PRED_OBS_SIZE;
-            let ft = |c: usize| arena.get_car_state(c).flip_time.clamp(0.0, indococo_bot::v2e::TIMER_CLAMP_S);
-            r1[base + 11] = ft(1);
-            r1[base + 3 * indococo_bot::v2e::V2E_CAR_COLS + 11] = ft(0);
+            // V2e (348-wide) only: the 270-wide V2d layout has no flip_time columns.
+            if r1.len() > base + 3 * indococo_bot::v2e::V2E_CAR_COLS + 11 {
+                let ft = |c: usize| arena.get_car_state(c).flip_time.clamp(0.0, indococo_bot::v2e::TIMER_CLAMP_S);
+                r1[base + 11] = ft(1);
+                r1[base + 3 * indococo_bot::v2e::V2E_CAR_COLS + 11] = ft(0);
+            }
             ref_row1 = Some((r1, acts[1]));
         }
         // The agent's side channel holds its own shadow wheels from its previous tick, as in a live match.
@@ -265,6 +280,25 @@ fn one_pass(seconds: usize, deploy: bool, dup: usize, lag: usize, seed: u64) -> 
                     pass.counts.low_dodges[c] += 1;
                 }
             }
+            let wheels = |s: &CarState| s.wheels_with_contact().iter().filter(|w| w.is_some()).count();
+            let pos = now.phys.pos;
+            let floor = pos.z <= 40.0 && pos.x.abs() <= 4000.0 && pos.y.abs() <= 5040.0 && now.phys.rot_mat.z_axis.z > 0.5;
+            let px = &mut proxy[c];
+            if now.has_flipped && !p.has_flipped {
+                pass.counts.proxy_links[c] += u32::from(matches!(px.last_land, Some(l) if t - l <= 36));
+                px.dodge_tick = Some(t);
+            }
+            if let Some(t0) = px.dodge_tick {
+                if t - t0 > 30 {
+                    px.dodge_tick = None;
+                } else if wheels(&now) >= 3 && wheels(p) < 3 {
+                    px.dodge_tick = None;
+                    if floor {
+                        pass.counts.proxy_dashes[c] += 1;
+                        px.last_land = Some(t);
+                    }
+                }
+            }
             pass.counts.double_jumps[c] += u32::from(now.has_double_jumped && !p.has_double_jumped);
             pass.counts.jumps[c] += u32::from(now.has_jumped && !p.has_jumped);
             prev[c] = now;
@@ -275,6 +309,7 @@ fn one_pass(seconds: usize, deploy: bool, dup: usize, lag: usize, seed: u64) -> 
             prev = [*arena.get_car_state(0), *arena.get_car_state(1)];
             win = Default::default();
             ages = Default::default();
+            proxy = Default::default();
         }
     }
     pass
@@ -395,6 +430,11 @@ pub fn run(seconds: usize) {
                 f64::from(p.counts.low_dodges[c]) / mins,
                 f64::from(p.counts.double_jumps[c]) / mins,
                 f64::from(p.counts.jumps[c]) / mins
+            );
+            println!(
+                "   car {c}: replay-proxy floor dashes {:.2}/min, links {:.2}/min",
+                f64::from(p.counts.proxy_dashes[c]) / mins,
+                f64::from(p.counts.proxy_links[c]) / mins
             );
         }
         let agree = p.agree as f64 / p.decisions.max(1) as f64;

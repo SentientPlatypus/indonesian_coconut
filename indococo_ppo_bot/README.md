@@ -335,6 +335,9 @@ KWI-48 full-GPU obs kernel do not apply the macro / wheel obs.
   (`src/chain_feasibility.rs`, `train` feature, run with `CHAIN_FEAS=1`) grid-searches scripted jump / tilt / dodge
   controllers per tick skip and counts with `ChainDashTracker`.
 - h2h JSON (all modes): `demos_per_car_min_{a,b}`, `wavedashes_per_car_min_{a,b}`, `chain_dashes_per_car_min_{a,b}`,
+  (since 2026-12-07 wavedashes / chain_dashes use Chiefs' replay proxy, `chain_dash::ReplayProxyDash`: dodge -> 3+ wheels in
+  floor pose (z <= 40, inside the walls, up.z > 0.5) within 0.25 s; link = a new dodge <= 0.3 s after that landing; walls, ceiling
+  and gain gates no longer count, so the rates are 2-3x lower than the older trainer detector and compare 1:1 with replays),
   `time_to_possession_s_{a,b}` (`h2h_counters::PossessionClock`: mean seconds from losing the ball, meaning an opponent touch
   or the kickoff, to the side's next touch). `N_H2H` is 69.
 - Recent-plays viewer (planned): a CPU recorder at chunk boundaries writes episodes, and RLViser renders them to MP4

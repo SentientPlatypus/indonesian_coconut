@@ -57,8 +57,9 @@ impl H2hField {
 /// deep_last_man, 33–34 spacing_steps, 35–36 role_swaps, 37–38 touch_first,
 /// 39–40 touch_second, 41–42 touch_last, 43–44 no_challenger, 45–46
 /// opp_ball_own_half, 47–48 touches, 49–50 car_steps, 51–52 depth_count,
-/// 53–54 deepest_car_depth (sum), 55–56 bumps, 57–58 demos, 59–60 wavedashes,
-/// 61–62 chain_dashes, 63–64 regain_steps (sum), 65–66 regains, 67–68 all_car_steps
+/// 53–54 deepest_car_depth (sum), 55–56 bumps, 57–58 demos, 59–60 wavedashes (replay proxy since 2026-12-07,
+/// [`crate::rewards::chain_dash::ReplayProxyDash`]),
+/// 61–62 chain_dashes (proxy links), 63–64 regain_steps (sum), 65–66 regains, 67–68 all_car_steps
 /// (V2c: every mode, kickoffs included), 69–70 dodges, 71–72 kickoff_cars (car-kickoffs), 73–74 kickoff_flips,
 /// 75–76 half_flips (V2f, [`FlipCounter`]), 77–78 links_trigger, 79–80 links_raw (V2f2 eval, [`LinkCounter`]).
 pub const H2H_FIELDS: &[H2hField] = &[
