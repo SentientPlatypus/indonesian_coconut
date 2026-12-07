@@ -5879,3 +5879,38 @@ chains stop at 1-2. G0 (median chain >= 4) fails for every schedule including th
 pre links 0.878, wavedash 0.472, gap 10, median chain 2 (best 4); land links 0.910, wavedash 0.389, gap 10, median chain 1
 (best 3). Within 0.01 of RocketGPU, so the dodge launch from the two-wheel pose is RocketSim physics, not a RocketGPU
 artifact. Whether the real game launches the same way is open (Titan chains say it does not, or Titan steers around it).
+
+## V2g launch (2026-12-07, Emmett approved from the smoke)
+
+**Run.** `/home/ubuntu/ippo_runs/exp_V2g` (-> `/opt/dlami/nvme/v2/exp_V2g`), tmux `v2g`, `v2g_bin/full.sh`: from the
+v2d_74841M actor + exp_V2d 74750000000 critic (`v2g_init/v2d_74841M_c74750`; stats.toml from exp_V2d 1796411094 with the
+timesteps reset: a timesteps-only stats.toml fails to load), 5B steps, mid-eval every 100M, guardrails + chain gates every
+0.5B, STAGE0_OK=1. Binaries `v2g_bin/indococo-train` (cuda, md5 b0df944a) and `indococo-train-eval-full` (cpu, 52fc515b);
+launcher / templates frozen in `v2g_full_src`. V2d baseline (`logs/v2d_flip_baseline.json`) copied from the smoke.
+
+**Training drills use the playback attacker.** With the Rust Galactus port as attacker, collection fell to 4-6k SPS
+(iterations with drill envs: 37-64 s env-step time vs 4 s; the port's CPU ball prediction + forward per step per drill
+env on the rgpu batch backend). `attacker = "playback"` (Chiefs' path through the hit, then the frozen opponent) runs
+27-38k on drill iterations, 51k mean over the smoke (V2f2 ~57k). The mid-eval drill eval still uses the port.
+
+**Smoke** (`exp_V2g_smoke`, 74841.2M -> 74911.4M incl. the 20M critic-only warm-up; 235 iterations): no non-finite
+metrics; policy magnitude 0 through the warm-up, then ~0.009; drills 6.0% of episodes (3% each), chain_seed 9.6%,
+chain_dash 9.5%; RewardShare/chain_dash 0.014 (guard <= 0.03). Mid-eval at 74911.4M vs TM13 1v1 / 2v2 / 3v3: 81-23 /
+62-42 / 64-40; vs V2d 52-52 / 56-48 / 53-51; Galactus 1v1 20-84; drills musty concede 0.66 (V2d 0.595), double tap
+0.60 (0.54). Guardrail check on that row: ok (dodges 1.01x, kickoff flips 1.04x, vs V2d 0.516, chain share 0.017).
+
+**Per-tick link counter, V2d 74841M re-baseline** (vs TM13, 104 games per mode, side A): tick links/car-min 0.283 /
+0.401 / 0.359 (proxy 0.213 / 0.296 / 0.263), links per dash 0.105 / 0.055 / 0.041, mean chain length 1.10 / 1.06 / 1.04
+dodges. Tick dashes ~= proxy dashes in real play (2.7 / 7.3 / 8.7 vs 2.5 / 7.5 / 9.1). Clean-landing rate by direction
+(3v3): fwd 0.89, fwd_diag 0.26, side 0.04, back 0.01; V2d dodges mostly forward.
+
+**Press-delay sweep** (`delay_sweep`, 400 `pre` seeds, oracle presses with handbrake / throttle 0): every mid-chain
+press has 2 wheels down (never 0). Pop-off (max z > 40 in 12 ticks) 0.55 at 0 ticks after landing, 0.63-0.77 at 2-12,
+0.43-0.54 at 18-24; same when timed from the first < 3-wheel tick or limited to 1-2 wheels. No clean window: vz at the
+press goes from +19 (rebounding) to -18 at 24 ticks and |roll| stays 7-12 deg (Titan 17.5), roll rate 4.0 -> 1.5.
+
+**Pop-off, policy links** (`popoff`, init policy, 60 episodes per setter, 1v1 + 2v2): seeded links 0 / 46 popped,
+natural links 2 / 35; rocked-pose non-link dodges 0.5-4%. The policy's links press at z ~26, |roll| ~18 deg, vz -20 to
+-50, nose-down 1-8 deg: the oracle's pop-off does not carry over to the policy. chain_seed spawn pose (cars 0 / 1) after
+1-3 ticks: z 27.6, |roll| 12 deg, nose-down 10 deg, vz -9..+9, roll rate 3.4-3.9; wheels 2 for 50-86%, 3 for 12-48%.
+Seeded ~= natural, so the spawns ship unchanged (Emmett's rule).
