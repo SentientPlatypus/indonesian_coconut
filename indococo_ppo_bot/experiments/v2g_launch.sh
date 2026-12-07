@@ -150,9 +150,10 @@ if [[ ! -s $BASE ]]; then
   echo "{\"ckpt\":\"$START_CK\",\"1v1\":$v1,\"2v2\":$v2,\"3v3\":$v3,\"galactus_1v1\":${vg:-null},\"drill_musty\":${bm:-null},\"drill_double_tap\":${bd:-null}}" > $BASE.tmp && mv $BASE.tmp $BASE
 fi
 gate() { # mid.jsonl row -> "ok ..." | "fail <reasons>" (V2g guardrails, Emmett)
-  "$PYT" - "$BASE" "$1" "$GATE_FRAC" "$X/logs/metrics.jsonl" "$OPP2_KEY" <<'PY'
+  "$PYT" - "$BASE" "$1" "$GATE_FRAC" "$X/logs/metrics.jsonl" "$OPP2_KEY" "$X/logs/mid.jsonl" <<'PY'
 import json, sys
 b, r, frac, mpath, opp = json.load(open(sys.argv[1])), json.loads(sys.argv[2]), float(sys.argv[3]), sys.argv[4], sys.argv[5]
+mids = [json.loads(l) for l in open(sys.argv[6]) if l.strip()] if len(sys.argv) > 6 else []
 avg = lambda rows, k: sum(x[k] for x in rows) / len(rows)
 base = [b[k] for k in ("1v1", "2v2", "3v3")]
 rows = [r[k] for k in ("vs_tm13_1v1", "vs_tm13_2v2", "vs_tm13_3v3") if r.get(k)]
@@ -164,8 +165,18 @@ d = avg(rows, "dodges_per_car_min_a") / max(avg(base, "dodges_per_car_min_a"), 1
 if d < frac: fails.append(f"dodges {d:.2f}x V2d < {frac}")
 k = avg(rows, "kickoff_flip_rate_a") / max(avg(base, "kickoff_flip_rate_a"), 1e-9)
 if k < 0.8: fails.append(f"kickoff flips {k:.2f}x V2d < 0.8")
-w = avg(vs, "win_rate_decisive") if vs else float("nan")
-if vs and w < 0.45: fails.append(f"vs V2d {w:.3f} < 0.45")
+# Emmett (+0.5B, 2026-12-07): vs V2d pooled over the last three mids per mode (wins / decisive games, ~312 games);
+# fails only if a pooled mode is under 45%.
+last3 = (mids + [r])[-3:] if not mids or mids[-1].get("steps") != r.get("steps") else mids[-3:]
+pool = {}
+for m in ("1v1", "2v2", "3v3"):
+    xs = [x[f"vs_{opp}_{m}"] for x in last3 if x.get(f"vs_{opp}_{m}")]
+    wins, dec = sum(x.get("wins", 0) for x in xs), sum(x.get("wins", 0) + x.get("losses", 0) for x in xs)
+    if dec:
+        pool[m] = wins / dec
+w = min(pool.values()) if pool else float("nan")
+for m, pw in pool.items():
+    if pw < 0.45: fails.append(f"vs V2d {m} pooled {pw:.3f} < 0.45")
 share = float("nan")
 try:
     last = json.loads(open(mpath).read().strip().splitlines()[-1])
@@ -175,7 +186,7 @@ try:
 except Exception:
     pass
 if share == share and share > 0.03: fails.append(f"chain reward share {share:.3f} > 0.03")
-msg = f"dodges {d:.3f} kickoff {k:.3f} vs_{opp} {w:.3f} chain_share {share:.4f} at step {r['steps']}"
+msg = f"dodges {d:.3f} kickoff {k:.3f} vs_{opp} pooled {json.dumps({m: round(v, 3) for m, v in pool.items()})} chain_share {share:.4f} at step {r['steps']}"
 print(("fail " + "; ".join(fails) + " | " + msg) if fails else "ok " + msg)
 PY
 }
