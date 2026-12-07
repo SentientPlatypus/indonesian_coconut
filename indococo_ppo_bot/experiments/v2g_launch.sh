@@ -252,6 +252,11 @@ PY
   # Chiefs' proxy (h2h slots since f7ae752): links per dash landing and links per car-minute, side A vs TM13.
   px=$("$PYT" -c 'import json,sys; r=json.loads(sys.argv[1]); rows=[r[k] for k in ("vs_tm13_1v1","vs_tm13_2v2","vs_tm13_3v3") if r.get(k)]; w=sum(x["wavedashes_per_car_min_a"] for x in rows); c=sum(x["chain_dashes_per_car_min_a"] for x in rows); t=sum(x.get("tick_links_per_car_min_a",0) for x in rows); n=sum(x.get("tick_mean_chain_len_a",0) for x in rows); print(json.dumps({"proxy_links_per_dash_vs_tm13": c / w if w else None, "proxy_links_per_car_min_vs_tm13": c / len(rows) if rows else None, "tick_links_per_car_min_vs_tm13": t / len(rows) if rows else None, "tick_mean_chain_len_vs_tm13": n / len(rows) if rows else None}))' "$row")
   row="${row%\}},${px#\{}"
+  # Dodge split (h2h dodge_split_a: A = link-like floor-pose dodges within 0.6 s of a landing, B = others; the full block
+  # stays inside vs_tm13_*; this adds the per-mode n / links / landed / pop-off / fwd-diag share). Needs the eval binary built
+  # with src/dodge_split.rs; an older binary has no dodge_split_a and the key comes out {}.
+  ds=$("$PYT" "$C/tools/dodge_split_table.py" --row "$row" 2>>$X/logs/eval_fail.log)
+  [[ -n $ds ]] && row="${row%\}},${ds#\{}"
   echo "$row" >> $X/logs/mid.jsonl
   log "V2 chunk done at $now"
   if (( (now - START0) / GUARD_EVERY > $(cat $X/logs/guard_last 2>/dev/null || echo 0) )); then

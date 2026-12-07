@@ -156,6 +156,14 @@ binary embeds the meshes.
   physics tick in every h2h game; keys `tick_dashes_per_car_min_*`, `tick_links_per_car_min_*`, `tick_links_per_dash_*`,
   `tick_mean_chain_len_*` (dodges per chain) and `tick_dodge_dirs_*` (dodges and clean landings by direction class from
   `flip_rel_torque`: fwd / fwd_diag / side / back / none). The V2g chain gates read it; the 8-tick proxy stays beside it.
+- *Dodge split* (`dodge_split::DodgeSplit`, per car per physics tick inside the h2h worker, so `indococo-train h2h <a> <b>
+  <games> <threads>` is also the offline tool; keys `dodge_split_{a,b}`): every dodge below z 150 goes to bucket A (the
+  pose BEFORE the press tick is floor pose, >= 2 wheels or z < 40, up.z > 0.7, and a floor landing <= 72 ticks = 0.6 s
+  earlier: link-like) or B (everything else; also B_floor_pose_not_recent, B_air, B_counter_links). Per bucket: direction
+  mix with the counter's clean-landing (`landed`) and pop-off rate per direction (`pop12`, `pop48` = max z > 40 within 12 /
+  48 ticks of the press, cut at the next dodge; `pop_to_landing` stops at the armed landing), press-pose |roll| / z / vz /
+  wheels, counter links. `tools/dodge_split_table.py <h2h json files>` prints the markdown tables; `--row` gives the compact
+  per-mode summary that `experiments/v2g_launch.sh` appends to `logs/mid.jsonl` as `dodge_split_vs_tm13`.
 - *Pop-off check* (`indococo-train popoff <ckpt> <episodes> kickoff|chain_seed [team size]`): every dodge from the
   rocked pose (1-2 wheels, z < 40) with the press-tick pose (wheels, suspension, vz, roll, roll rate) and pop-off
   (max z > 40 in 12 ticks); links split seeded (chain from a chain_seed spawn) / natural, mid-chain / last; spawn pose
