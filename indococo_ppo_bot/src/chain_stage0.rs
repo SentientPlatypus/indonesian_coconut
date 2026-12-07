@@ -368,9 +368,131 @@ pub fn summary(runs: &[Run]) -> (f64, f64, f64, usize) {
     (linked as f64 / d, strict as f64 / d, med, gaps.len())
 }
 
+/// Press-delay sweep (Chiefs, 2026-12-07): per-tick oracle on the `pre` link seeds that waits `delay` ticks after the
+/// last landing (`from_rock`: after the first < 3-wheel tick that follows it) and presses on the first link-pose tick
+/// after that (`contact`: only with 1-2 wheels down). Every mid-chain press (2nd dodge on) is logged with the press-tick
+/// pose and its outcome. Suspension needs `INDOCOCO_V2E_CHAIN=1` (else NaN). Returns one JSON row.
+#[must_use]
+pub fn delay_sweep(seeds: &[&crate::chain_seed::LinkSeed], delay: u64, from_rock: bool, contact: bool, ticks: u64) -> serde_json::Value {
+    init(concat!(env!("CARGO_MANIFEST_DIR"), "/../collision_meshes"), true).expect("collision meshes");
+    #[derive(Default)]
+    struct Acc { n: f64, pop: f64, clean: f64, w: [f64; 3], vz: f64, roll: f64, rr: f64, susp: f64, gap: Vec<u64> }
+    let mut acc = Acc::default();
+    let mut chains = Vec::new();
+    for s in seeds {
+        Arena::v2f_set_link_teams(0);
+        let mut a = Arena::new(GameMode::Soccar);
+        Arena::v2f_set_link_teams(-1);
+        let c = a.add_car(Team::Blue, CarBodyConfig::OCTANE);
+        a.sleep_ball();
+        a.edit_ball_state(|b| b.phys.pos = Vec3A::new(3500.0, 4500.0, 93.0));
+        a.set_car_state_full(c, link_car(s, None));
+        let mut dir = Dir { pitch: s.dodge_pitch, roll: s.dodge_roll };
+        let neutral = CarControls { throttle: 0.0, handbrake: true, ..CarControls::DEFAULT };
+        let mut truth = Truth::new(&a.get_car_state(c), false);
+        let (mut land_t, mut rock_t): (u64, Option<u64>) = (0, None);
+        let (mut presses, mut links, mut prev_jump) = (0usize, 0usize, false);
+        let mut open: Option<(u64, f32, Option<u64>)> = None;
+        let mut armed: Option<u64> = Some(0);
+        // open dodge: (dodge tick, max z over 12 ticks, landing tick); pend: per mid-chain press (max z, clean landing)
+        let mut pend: Vec<(f32, bool)> = Vec::new();
+        let mut cur: Option<usize> = None;
+        for t in 0..ticks {
+            let st = *a.get_car_state(c);
+            let w = st.wheels_with_contact().iter().filter(|x| x.is_some()).count();
+            if rock_t.is_none() && w < 3 && t >= land_t {
+                rock_t = Some(t);
+            }
+            let base = if from_rock { rock_t } else { Some(land_t) };
+            let pose = w < 3 && (!contact || w >= 1) && !st.has_jumped && !st.has_flipped && !st.has_double_jumped && st.phys.pos.z < dash_macro::MAX_Z;
+            let press = !prev_jump && pose && base.is_some_and(|b| t >= b + delay);
+            if press && presses >= 1 {
+                let v = a.v2e_cars();
+                acc.n += 1.0;
+                acc.w[w.min(2)] += 1.0;
+                acc.vz += f64::from(st.phys.vel.z);
+                let m = st.phys.rot_mat;
+                acc.roll += f64::from((-m.y_axis.z).atan2(m.z_axis.z).to_degrees().abs());
+                acc.rr += f64::from(st.phys.ang_vel.dot(m.x_axis).abs());
+                acc.susp += v.get(c).map_or(f64::NAN, |x| f64::from(x.susp_comp_uu.iter().cloned().fold(0.0f32, f32::max)));
+                acc.gap.push(t - land_t);
+                pend.push((st.phys.pos.z, false));
+                cur = Some(pend.len() - 1);
+            } else if press {
+                cur = None;
+            }
+            a.set_car_controls(c, if press { CarControls { jump: true, pitch: dir.pitch, roll: dir.roll, ..neutral } } else { neutral });
+            prev_jump = press;
+            a.step_tick();
+            let st = *a.get_car_state(c);
+            let (start, land) = truth.tick(&st);
+            let tt = t + 1;
+            if start {
+                let link = armed.is_some_and(|x| tt - x <= 36);
+                if link {
+                    links += 1;
+                }
+                presses += 1;
+                dir.roll = -dir.roll;
+                armed = None;
+                open = Some((tt, st.phys.pos.z, None));
+            }
+            if let (Some(i), Some((t0, mz, landed))) = (cur, open.as_mut()) {
+                if tt - *t0 <= 12 {
+                    *mz = mz.max(st.phys.pos.z);
+                    pend[i].0 = *mz;
+                }
+                if land && landed.is_none() {
+                    *landed = Some(tt);
+                    pend[i].1 = tt - *t0 <= 30;
+                }
+            }
+            if land {
+                land_t = tt;
+                rock_t = None;
+                if open.is_some_and(|(t0, _, _)| tt - t0 <= 30) {
+                    armed = Some(tt);
+                }
+            }
+        }
+        chains.push(links);
+        for (mz, clean) in &pend {
+            acc.pop += f64::from(u8::from(*mz > 40.0));
+            acc.clean += f64::from(u8::from(*clean));
+        }
+    }
+    chains.sort_unstable();
+    acc.gap.sort_unstable();
+    let n = acc.n.max(1.0);
+    serde_json::json!({"delay": delay, "from_rock": from_rock, "contact": contact, "mid_presses": acc.n,
+        "popoff_rate": acc.pop / n, "clean_rate": acc.clean / n, "wheels_0_1_2": acc.w, "vz": acc.vz / n,
+        "abs_roll_deg": acc.roll / n, "abs_roll_rate": acc.rr / n, "susp_max_uu": acc.susp / n,
+        "land_to_press_p50": acc.gap.get(acc.gap.len() / 2), "links_per_seed_p50": chains.get(chains.len() / 2),
+        "links_per_seed_mean": chains.iter().sum::<usize>() as f64 / chains.len().max(1) as f64})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `STAGE0_DELAY=1`: the press-delay sweep (0-24 ticks, after landing / after the first rock, any / 1-2 wheels).
+    #[test]
+    fn stage0_delay_sweep() {
+        if std::env::var("STAGE0_DELAY").ok().as_deref() != Some("1") {
+            eprintln!("skipped: set STAGE0_DELAY=1");
+            return;
+        }
+        let n: usize = std::env::var("STAGE0_N").ok().and_then(|v| v.parse().ok()).unwrap_or(400);
+        let seeds: Vec<_> = crate::chain_seed::link_seeds().iter().filter(|s| s.pre).take(n).collect();
+        for from_rock in [false, true] {
+            for contact in [false, true] {
+                for d in (0..=24).step_by(2) {
+                    println!("DELAY {}", delay_sweep(&seeds, d, from_rock, contact, 360));
+                }
+            }
+        }
+    }
+
 
     #[test]
     fn titan_seeds_load_and_rotate_to_plus_y() {
