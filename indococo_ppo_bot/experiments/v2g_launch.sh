@@ -149,10 +149,14 @@ if [[ ! -s $BASE ]]; then
   vg=$(gal "$START_CK"); bm=$(drill "$START_CK" musty); bd=$(drill "$START_CK" double_tap)
   echo "{\"ckpt\":\"$START_CK\",\"1v1\":$v1,\"2v2\":$v2,\"3v3\":$v3,\"galactus_1v1\":${vg:-null},\"drill_musty\":${bm:-null},\"drill_double_tap\":${bd:-null}}" > $BASE.tmp && mv $BASE.tmp $BASE
 fi
+rowf() { # the current mid row to a file, echoes "@path" (a row can exceed the 128 KB single-argument limit)
+  printf '%s' "$row" > $X/logs/row_cur.json; echo "@$X/logs/row_cur.json"
+}
 gate() { # mid.jsonl row -> "ok ..." | "fail <reasons>" (V2g guardrails, Emmett)
   "$PYT" - "$BASE" "$1" "$GATE_FRAC" "$X/logs/metrics.jsonl" "$OPP2_KEY" "$X/logs/mid.jsonl" <<'PY'
 import json, sys
-b, r, frac, mpath, opp = json.load(open(sys.argv[1])), json.loads(sys.argv[2]), float(sys.argv[3]), sys.argv[4], sys.argv[5]
+a = sys.argv[2]  # "@file" (a mid row is over the 128 KB argv limit since the per-spot drill / split keys)
+b, r, frac, mpath, opp = json.load(open(sys.argv[1])), json.load(open(a[1:])) if a[:1] == "@" else json.loads(a), float(sys.argv[3]), sys.argv[4], sys.argv[5]
 mids = [json.loads(l) for l in open(sys.argv[6]) if l.strip()] if len(sys.argv) > 6 else []
 avg = lambda rows, k: sum(x[k] for x in rows) / len(rows)
 base = [b[k] for k in ("1v1", "2v2", "3v3")]
@@ -193,7 +197,8 @@ PY
 chain_gate() { # mid.jsonl row, steps since start -> "ok ..." | "fail <reasons>" (Emmett's chain progress gates)
   "$PYT" - "$BASE" "$1" "$2" <<'PY'
 import json, sys
-b, r, rel = json.load(open(sys.argv[1])), json.loads(sys.argv[2]), int(sys.argv[3])
+a = sys.argv[2]
+b, r, rel = json.load(open(sys.argv[1])), json.load(open(a[1:])) if a[:1] == "@" else json.loads(a), int(sys.argv[3])
 rows = [r[k] for k in ("vs_tm13_1v1", "vs_tm13_2v2", "vs_tm13_3v3") if r.get(k)]
 base = [b[k] for k in ("1v1", "2v2", "3v3")]
 if not rows:
@@ -265,20 +270,20 @@ PY
   dm=$(drill "$ck" musty); dd=$(drill "$ck" double_tap)
   row="{\"steps\":$now,\"ckpt\":\"$ck\",\"vs_tm13_1v1\":${r1:-null},\"vs_tm13_2v2\":${r2:-null},\"vs_tm13_3v3\":${r3:-null}$vb,\"vs_galactus_1v1\":${g1:-null},\"drill_musty\":${dm:-null},\"drill_double_tap\":${dd:-null}}"
   # Chiefs' proxy (h2h slots since f7ae752): links per dash landing and links per car-minute, side A vs TM13.
-  px=$("$PYT" -c 'import json,sys; r=json.loads(sys.argv[1]); rows=[r[k] for k in ("vs_tm13_1v1","vs_tm13_2v2","vs_tm13_3v3") if r.get(k)]; w=sum(x["wavedashes_per_car_min_a"] for x in rows); c=sum(x["chain_dashes_per_car_min_a"] for x in rows); t=sum(x.get("tick_links_per_car_min_a",0) for x in rows); n=sum(x.get("tick_mean_chain_len_a",0) for x in rows); print(json.dumps({"proxy_links_per_dash_vs_tm13": c / w if w else None, "proxy_links_per_car_min_vs_tm13": c / len(rows) if rows else None, "tick_links_per_car_min_vs_tm13": t / len(rows) if rows else None, "tick_mean_chain_len_vs_tm13": n / len(rows) if rows else None}))' "$row")
-  row="${row%\}},${px#\{}"
+  px=$("$PYT" -c 'import json,sys; a=sys.argv[1]; r=json.load(open(a[1:])) if a[:1]=="@" else json.loads(a); rows=[r[k] for k in ("vs_tm13_1v1","vs_tm13_2v2","vs_tm13_3v3") if r.get(k)]; w=sum(x["wavedashes_per_car_min_a"] for x in rows); c=sum(x["chain_dashes_per_car_min_a"] for x in rows); t=sum(x.get("tick_links_per_car_min_a",0) for x in rows); n=sum(x.get("tick_mean_chain_len_a",0) for x in rows); print(json.dumps({"proxy_links_per_dash_vs_tm13": c / w if w else None, "proxy_links_per_car_min_vs_tm13": c / len(rows) if rows else None, "tick_links_per_car_min_vs_tm13": t / len(rows) if rows else None, "tick_mean_chain_len_vs_tm13": n / len(rows) if rows else None}))' "$(rowf)")
+  [[ -n $px ]] && row="${row%\}},${px#\{}"
   # Dodge split (h2h dodge_split_a: A = link-like floor-pose dodges within 0.6 s of a landing, B = others; the full block
   # stays inside vs_tm13_*; this adds the per-mode n / links / landed / pop-off / fwd-diag share). Needs the eval binary built
   # with src/dodge_split.rs; an older binary has no dodge_split_a and the key comes out {}.
-  ds=$("$PYT" "$C/tools/dodge_split_table.py" --row "$row" 2>>$X/logs/eval_fail.log)
+  ds=$("$PYT" "$C/tools/dodge_split_table.py" --row "$(rowf)" 2>>$X/logs/eval_fail.log)
   [[ -n $ds ]] && row="${row%\}},${ds#\{}"
   echo "$row" >> $X/logs/mid.jsonl
   log "V2 chunk done at $now"
   if (( (now - O) / GUARD_EVERY > $(cat $X/logs/guard_last 2>/dev/null || echo 0) )); then
     echo $(( (now - O) / GUARD_EVERY )) > $X/logs/guard_last
-    cg=$(chain_gate "$row" $((now - O))); log "V2g chain gates: $cg"
+    cg=$(chain_gate "$(rowf)" $((now - O))); log "V2g chain gates: $cg"
     [[ $cg == fail* ]] && echo $(( $(cat $X/logs/chain_gate_fails 2>/dev/null || echo 0) + 1 )) > $X/logs/chain_gate_fails
-    g=$(gate "$row"); log "V2g guardrails: $g"
+    g=$(gate "$(rowf)"); log "V2g guardrails: $g"
     if [[ $g == fail* ]]; then
       nf=$(( $(cat $X/logs/guard_fails 2>/dev/null || echo 0) + 1 )); echo $nf > $X/logs/guard_fails
       if (( nf >= 2 )); then halve_chain; echo 0 > $X/logs/guard_fails; log "V2g: two guardrail failures -> chain setter weights halved"; fi

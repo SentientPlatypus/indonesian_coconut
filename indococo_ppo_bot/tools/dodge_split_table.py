@@ -54,6 +54,7 @@ def compact(row):
 
 if __name__ == "__main__":
     if sys.argv[1] == "--row":
-        print(json.dumps({"dodge_split_vs_tm13": compact(json.loads(sys.argv[2]))}))
+        a = sys.argv[2]  # row json, or "@file" (a mid row can exceed the 128 KB argv limit)
+        print(json.dumps({"dodge_split_vs_tm13": compact(json.load(open(a[1:])) if a[:1] == "@" else json.loads(a))}))
     else:
         print(tables(sys.argv[1:]))
