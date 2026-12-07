@@ -2249,6 +2249,7 @@ fn main() {
             arg(2).parse().expect("rows"),
             arg(3).parse().expect("iters"),
         ),
+        "galactus-drill" => galactus_drill_eval(Path::new(arg(1)), arg(2), arg(3).parse().expect("episodes"), arg(4).parse().expect("threads")),
         "galactus-h2h" => galactus_h2h(
             Path::new(arg(1)),
             Path::new(arg(2)),
@@ -2344,6 +2345,132 @@ fn link_counts(arena: &rlgymppo::rlgym::rocketsim::Arena) -> Vec<(u32, u32)> {
 /// low 31 bits, so the worker seed sits above the game index and the result is checked distinct after the mask.
 fn gal_kickoff_seed(seed: u64, gid: usize) -> u64 {
     ((seed << 20) ^ gid as u64 ^ 0x5eed_0000) & 0x7fff_ffff
+}
+
+/// V2g drill smoke / eval: `galactus-drill <ckpt> <musty|double_tap> <episodes> <threads>`, 1v1. The candidate defends,
+/// the attacker is the drill's (Galactus playback for `handoff_s`, then the Rust port from INDOCOCO_GALACTUS_DIR; with
+/// GDRILL_ATTACKER=playback the whole recorded path). GDRILL_PASSIVE=1 = defender sends no input (the port validation:
+/// does the attack still land / score). Prints one JSON line: Drill/* rates (mean over episodes), per spot concede,
+/// attack-hit timing vs the recorded hit, env steps / s.
+fn galactus_drill_eval(ckpt: &Path, set: &str, episodes: usize, threads: usize) {
+    use indococo_bot::galactus_drill::{Attacker, GalactusDrill};
+    init_from_default(true).expect("load collision meshes");
+    let attacker = match std::env::var("GDRILL_ATTACKER").as_deref() {
+        Ok("playback") => Attacker::Playback,
+        _ => Attacker::Galactus,
+    };
+    if attacker == Attacker::Galactus {
+        assert!(indococo_bot::galactus_drill::port_available(), "set INDOCOCO_GALACTUS_DIR (Rust Galactus weights)");
+    }
+    let drill = GalactusDrill { set: set.to_string(), attacker, ..Default::default() };
+    let mix = vec![WeightedSetter {
+        opp_weights: Default::default(),
+        mode_weights: Default::default(),
+        weight: 1.0,
+        kind: indococo_bot::setters::SetterKind::GalactusDrill(drill),
+    }];
+    let passive = std::env::var("GDRILL_PASSIVE").is_ok_and(|v| v == "1");
+    let per = episodes.div_ceil(threads);
+    let t0 = std::time::Instant::now();
+    let res: Vec<(Vec<(String, f64)>, Vec<f32>, u64)> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..threads).map(|t| {
+            let mix = &mix;
+            s.spawn(move || drill_worker(mix, ckpt, per, passive, 7100 + t as u64))
+        }).collect();
+        hs.into_iter().map(|h| h.join().expect("worker")).collect()
+    });
+    let mut sums: std::collections::BTreeMap<String, (f64, f64)> = Default::default();
+    let (mut errs, mut steps) = (Vec::new(), 0u64);
+    for (m, e, st) in res {
+        for (k, v) in m {
+            let x = sums.entry(k).or_default();
+            x.0 += v;
+            x.1 += 1.0;
+        }
+        errs.extend(e);
+        steps += st;
+    }
+    errs.sort_by(f32::total_cmp);
+    let q = |p: f64| errs.get(((errs.len() as f64 - 1.0).max(0.0) * p) as usize).copied().unwrap_or(f32::NAN);
+    let within = errs.iter().filter(|e| e.abs() <= 0.15).count() as f64 / errs.len().max(1) as f64;
+    let rates: serde_json::Map<String, serde_json::Value> = sums.into_iter().map(|(k, (s, n))| (k, serde_json::json!({"mean": s / n, "n": n}))).collect();
+    let secs = t0.elapsed().as_secs_f64();
+    println!("{}", serde_json::json!({
+        "a": ckpt, "set": set, "attacker": format!("{attacker:?}"), "passive": passive, "episodes": per * threads,
+        "rates": rates, "attack_hit_minus_recorded_s": {"p10": q(0.1), "p50": q(0.5), "p90": q(0.9), "within_0p15": within, "n": errs.len()},
+        "env_steps": steps, "seconds": secs, "env_steps_per_s": steps as f64 / secs,
+    }));
+}
+
+/// One thread of [`galactus_drill_eval`]: 8 envs, greedy candidate (3% random actions as h2h), drill hook before physics
+/// exactly as `sim.rs` (pre_step -> drill pre_physics -> V2 1-tick release -> 8 ticks).
+fn drill_worker(mix: &[WeightedSetter], ckpt: &Path, episodes: usize, passive: bool, seed: u64) -> (Vec<(String, f64)>, Vec<f32>, u64) {
+    use rlgymppo::CriticExtraProvider as _;
+    const ENVS: usize = 8;
+    let dev = Device::flex();
+    let na = load_actor(ckpt, &dev);
+    let mut nrng = SmallRng::seed_from_u64(seed);
+    let (mut out, mut errs, mut steps, mut done) = (Vec::new(), Vec::new(), 0u64, 0usize);
+    struct G {
+        env: BotEnv,
+        state: GameState,
+        obs: Vec<Vec<f32>>,
+    }
+    let new_game = || {
+        let mut env = indococo_bot::env::create_env_sized(&RewardConfig::default(), mix, 1);
+        let (state, obs, _) = env.reset();
+        G { env, state, obs }
+    };
+    let mut gs: Vec<G> = (0..ENVS).map(|_| new_game()).collect();
+    let mut live = ENVS.min(episodes);
+    while done < episodes {
+        let oa: Vec<&Vec<f32>> = gs.iter().take(live).flat_map(|g| g.obs.iter()).collect();
+        let aa = argmax_actions(&na, &oa, &dev);
+        let mut ia = 0;
+        for g in gs.iter_mut().take(live) {
+            let acts: Vec<usize> = g.obs.iter().map(|_| {
+                let x = aa[ia];
+                ia += 1;
+                if nrng.random_bool(RATES_RANDOM_ACTION) { nrng.random_range(0..N_ACTIONS) } else { x }
+            }).collect();
+            g.env.pre_step(&g.state, &acts);
+            if passive {
+                if let Some(d) = g.env.get_shared_info().drill() {
+                    let def = 1 - d.attacker;
+                    g.env.arena.set_car_controls(def, rlgymppo::rlgym::rocketsim::CarControls::DEFAULT);
+                }
+            }
+            let st = g.state.clone();
+            g.env.shared_info.pre_physics(&mut g.env.arena, &st);
+            let rel = if rlgymppo::dash_macro::enabled() { rlgymppo::dash_macro::release(&mut g.env.arena) } else { Vec::new() };
+            if rel.is_empty() {
+                g.env.step_physics(indococo_bot::consts::TICK_SKIP);
+            } else {
+                g.env.step_physics(1);
+                rlgymppo::dash_macro::restore(&mut g.env.arena, &rel);
+                g.env.step_physics(indococo_bot::consts::TICK_SKIP - 1);
+            }
+            let res = g.env.post_step();
+            steps += 1;
+            if res.is_terminal || res.truncated {
+                if let Some(d) = g.env.get_shared_info().drill() {
+                    out.extend(d.metrics());
+                    let spot = d.spot;
+                    let conceded = matches!(d.end, Some(indococo_bot::galactus_drill::End::Goal { conceded: true }));
+                    out.push((format!("concede@{spot}"), f64::from(u8::from(conceded))));
+                    if let Some(h) = d.attack_hit {
+                        errs.push(h - d.bank.seeds[d.seed].t_hit);
+                    }
+                }
+                done += 1;
+                *g = new_game();
+            } else {
+                (g.state, g.obs) = (res.state, res.obs);
+            }
+        }
+        live = ENVS.min(episodes.saturating_sub(done)).max(1);
+    }
+    (out, errs, steps)
 }
 
 fn galactus_h2h(ckpt: &Path, gdir: &Path, games: usize, threads: usize, dump: Option<&Path>) {
