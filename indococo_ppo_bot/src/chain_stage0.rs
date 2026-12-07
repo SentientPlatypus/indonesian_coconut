@@ -110,13 +110,18 @@ impl Truth {
 
     /// (dodge start, landing) after one physics tick.
     pub fn tick(&mut self, st: &CarState) -> (bool, bool) {
-        let start = st.has_flipped && !self.prev_flipped && st.phys.pos.z < dash_macro::MAX_Z;
-        self.prev_flipped = st.has_flipped;
         let wheels = st.wheels_with_contact().iter().filter(|w| w.is_some()).count();
-        if st.has_flipped && wheels < 3 {
+        self.tick_raw(st.has_flipped, wheels, st.phys.pos.z)
+    }
+
+    /// [`Self::tick`] from the raw fields (any simulator).
+    pub fn tick_raw(&mut self, has_flipped: bool, wheels: usize, z: f32) -> (bool, bool) {
+        let start = has_flipped && !self.prev_flipped && z < dash_macro::MAX_Z;
+        self.prev_flipped = has_flipped;
+        if has_flipped && wheels < 3 {
             self.dodge_air = true;
         }
-        let land = self.dodge_air && wheels >= 3 && st.phys.pos.z < 40.0;
+        let land = self.dodge_air && wheels >= 3 && z < 40.0;
         if land {
             self.dodge_air = false;
         }
@@ -477,6 +482,79 @@ mod tests {
                     if pass_strict { "PASS" } else { "FAIL" }
                 );
             }
+        }
+    }
+}
+
+/// Same TickOracle on the CPU RocketSim crate (`rocketsim_cpu`, v3 port; `--features kwi45_cpu_pred`), to tell a
+/// RocketGPU artifact from RocketSim physics: `STAGE0_CPU=1 cargo test --release --features train,ripple,kwi45_cpu_pred
+/// --lib chain_stage0::cpu -- --nocapture`.
+#[cfg(all(test, feature = "kwi45_cpu_pred"))]
+mod cpu {
+    use super::*;
+    use rocketsim_cpu as rs;
+
+    fn v(x: Vec3A) -> rs::Vec3A {
+        rs::Vec3A::new(x.x, x.y, x.z)
+    }
+
+    fn run(c0: &CarState, dir0: Dir, ticks: usize) -> Run {
+        rs::init(concat!(env!("CARGO_MANIFEST_DIR"), "/../collision_meshes"), true).expect("collision meshes");
+        let mut a = rs::Arena::new(rs::GameMode::Soccar);
+        let c = a.add_car(rs::Team::Blue, rs::CarBodyConfig::OCTANE);
+        a.sleep_ball();
+        a.edit_ball_state(|b| b.phys.pos = rs::Vec3A::new(3500.0, 4500.0, 93.0));
+        let mut core = rs::CarCore::DEFAULT;
+        core.phys.pos = v(c0.phys.pos);
+        core.phys.vel = v(c0.phys.vel);
+        core.phys.ang_vel = v(c0.phys.ang_vel);
+        let m = c0.phys.rot_mat;
+        core.phys.rot_mat = rs::Mat3A::from_cols(v(m.x_axis), v(m.y_axis), v(m.z_axis));
+        core.boost = 0.0;
+        a.set_car_state(c, core);
+        a.refresh_car_contacts(c);
+        let neutral = rs::CarControls { throttle: 0.0, handbrake: true, ..rs::CarControls::DEFAULT };
+        let (mut dir, mut truth, mut trace, mut prev_jump) = (dir0, Truth::default(), Vec::with_capacity(ticks + 1), false);
+        a.set_car_controls(c, neutral);
+        a.step_tick();
+        trace.push((false, true)); // the seed is landed: tick 0 is an armed landing
+        for _ in 0..ticks {
+            let st = a.get_car_state(c);
+            let w = st.wheels_with_contact().iter().filter(|w| w.is_some()).count();
+            let pose = w < 3 && !st.has_jumped && !st.has_flipped && !st.has_double_jumped && st.phys.pos.z < dash_macro::MAX_Z;
+            let press = pose && !prev_jump;
+            a.set_car_controls(c, if press { rs::CarControls { jump: true, pitch: dir.pitch, roll: dir.roll, ..neutral } } else { neutral });
+            prev_jump = press;
+            a.step_tick();
+            let st = a.get_car_state(c);
+            let w = st.wheels_with_contact().iter().filter(|w| w.is_some()).count();
+            let ev = truth.tick_raw(st.has_flipped, w, st.phys.pos.z);
+            if ev.0 {
+                dir.roll = -dir.roll;
+            }
+            trace.push(ev);
+        }
+        score(&trace, true)
+    }
+
+    #[test]
+    fn stage0_cpu_tick_oracle() {
+        if std::env::var("STAGE0_CPU").ok().as_deref() != Some("1") {
+            eprintln!("skipped: set STAGE0_CPU=1");
+            return;
+        }
+        for pre in [true, false] {
+            let seeds: Vec<_> = crate::chain_seed::link_seeds().iter().filter(|s| s.pre == pre).collect();
+            let runs: Vec<Run> = seeds.iter().map(|s| run(&link_car(s, None), Dir { pitch: s.dodge_pitch, roll: s.dodge_roll }, 360)).collect();
+            let (lpl, spl, med, ng) = summary(&runs);
+            let mut ch: Vec<usize> = runs.iter().map(|r| r.max_links_in_chain).collect();
+            ch.sort_unstable();
+            let mut sc: Vec<usize> = runs.iter().map(|r| r.max_strict_chain).collect();
+            sc.sort_unstable();
+            println!(
+                "STAGE0_CPU rows={} TickOracle: seeds {} links/armed {lpl:.3} wavedash links/armed {spl:.3} median gap {med} (n {ng}) median chain {} best {} median wavedash chain {} best {}",
+                if pre { "pre" } else { "land" }, seeds.len(), ch[ch.len() / 2], ch[ch.len() - 1], sc[sc.len() / 2], sc[sc.len() - 1]
+            );
         }
     }
 }

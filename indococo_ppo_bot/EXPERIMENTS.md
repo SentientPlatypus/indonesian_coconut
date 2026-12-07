@@ -5874,3 +5874,8 @@ these chains (short landings between 2-wheel rocks), so per-step h2h chain count
 tick-0 rising edge) gets 95-98% of TickOracle, and the trigger adds nothing. The limit is the RocketGPU response to a
 dodge-only flip from the two-wheel pose: about half the link dodges launch the car instead of skidding into a dash, so
 chains stop at 1-2. G0 (median chain >= 4) fails for every schedule including the 120 Hz bound.
+
+**Same TickOracle on CPU RocketSim** (`chain_stage0::cpu`, `rocketsim_cpu` v3 port, same seeds / truth / scorer):
+pre links 0.878, wavedash 0.472, gap 10, median chain 2 (best 4); land links 0.910, wavedash 0.389, gap 10, median chain 1
+(best 3). Within 0.01 of RocketGPU, so the dodge launch from the two-wheel pose is RocketSim physics, not a RocketGPU
+artifact. Whether the real game launches the same way is open (Titan chains say it does not, or Titan steers around it).
