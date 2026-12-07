@@ -1,0 +1,60 @@
+--- a/rlgymppo/src/lib.rs
++++ b/rlgymppo/src/lib.rs
+@@ -647,6 +647,13 @@
+         let _ = state;
+         [0.0; 30]
+     }
++    /// V2g (indococo `galactus_drill`): runs after the step's controls are set and before its physics; may state-set
++    /// cars / ball and override controls on `arena` (`state` = the step's decision state). Returns true when it changed
++    /// the arena state, so the RocketGPU batch backend re-uploads this env. Default: nothing.
++    fn pre_physics(&mut self, arena: &mut rlgym::rocketsim::Arena, state: &rlgym::GameState) -> bool {
++        let _ = (arena, state);
++        false
++    }
+ }
+ 
+ static CRITIC_EXTRA_WIDTH: AtomicUsize = AtomicUsize::new(0);
+--- a/rlgymppo/src/environment/sim.rs
++++ b/rlgymppo/src/environment/sim.rs
+@@ -230,6 +230,7 @@
+     pub fn step(&mut self, actions: &[ACT::Input]) -> StepResult {
+         let t0 = std::time::Instant::now();
+         self.env.pre_step(&self.last_state, actions);
++        self.env.shared_info.pre_physics(&mut self.env.arena, &self.last_state);
+         let released = if super::dash_macro::enabled() { super::dash_macro::release(&mut self.env.arena) } else { Vec::new() };
+         if released.is_empty() {
+             self.env.step_physics(ACT::get_tick_skip());
+@@ -283,11 +284,14 @@
+         r
+     }
+ 
+-    /// KWI-45 RocketGPU batch backend: the env's own pre-step (parse actions, set the arena's controls).
+-    pub fn rgpu_pre_step(&mut self, actions: &[ACT::Input]) {
++    /// KWI-45 RocketGPU batch backend: the env's own pre-step (parse actions, set the arena's controls), then the
++    /// shared info's pre-physics hook. True when the hook changed the arena state (the batch env must be re-uploaded).
++    pub fn rgpu_pre_step(&mut self, actions: &[ACT::Input]) -> bool {
+         let t0 = std::time::Instant::now();
+         self.env.pre_step(&self.last_state, actions);
++        let dirty = self.env.shared_info.pre_physics(&mut self.env.arena, &self.last_state);
+         self.phys_s += t0.elapsed().as_secs_f64();
++        dirty
+     }
+ 
+     pub fn rgpu_arena(&self) -> &rlgym::rocketsim::Arena {
+--- a/rlgymppo/src/environment/batch_sim.rs
++++ b/rlgymppo/src/environment/batch_sim.rs
+@@ -1722,7 +1722,13 @@
+             for g in 0..self.games.len() {
+                 let ps = self.player_offsets[g];
+                 let n = self.np[g];
+-                self.games[g].rgpu_pre_step(&actions[ps..ps + n]);
++                let dirty = self.games[g].rgpu_pre_step(&actions[ps..ps + n]);
++                if dirty {
++                    // V2g drill playback: the hook state-set this env's cars / ball (shortcut: a full env upload per
++                    // playback step, ~1 s of a 0.06-share drill episode; upgrade to a per-object upload if it shows in prep time).
++                    let (gi, e) = rb.loc[g];
++                    rb.groups[gi].set_env(e, self.games[g].rgpu_arena_mut());
++                }
+                 if dash {
+                     let r = super::dash_macro::release(self.games[g].rgpu_arena_mut());
+                     if !r.is_empty() {

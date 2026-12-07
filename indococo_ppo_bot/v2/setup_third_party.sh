@@ -73,6 +73,13 @@ if [[ ${V2E_LINK_PATCH:-1} == 1 && ${V2F_WINDOW_PATCH:-1} == 1 ]]; then
     echo "applied indococo-ppo-v2f-window.patch"
   fi
 fi
+# V2g Galactus defence drills: CriticExtraProvider::pre_physics hook (shared info state-sets the scripted attacker / ball
+# before each step's physics; the rgpu batch backend re-uploads a dirty env). V2G_DRILL_PATCH=0 skips it.
+if [[ ${V2G_DRILL_PATCH:-1} == 1 && ! -e $T/indococo-ppo/.v2g_drill_patched ]]; then
+  ( cd "$T/indococo-ppo" && patch -p1 --no-backup-if-mismatch < "$P/indococo-ppo-v2g-drill-hook.patch" ) || exit 1
+  echo "indococo-ppo-v2g-drill-hook.patch $(sha256sum "$P/indococo-ppo-v2g-drill-hook.patch" | cut -c1-12)" > "$T/indococo-ppo/.v2g_drill_patched"
+  echo "applied indococo-ppo-v2g-drill-hook.patch"
+fi
 if [[ ! -e $T/rocketsim_cpu/Cargo.toml ]]; then
   cp -r "$B/vendor/rocketsim" "$T/rocketsim_cpu"
   python3 - "$T/rocketsim_cpu/Cargo.toml" <<'PY'
