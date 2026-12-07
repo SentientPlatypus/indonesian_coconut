@@ -598,7 +598,9 @@ impl DrillEp {
         let set = self.bank.set;
         let b = |x: bool| f64::from(u8::from(x));
         let end = self.end.unwrap_or(End::Timeout);
-        vec![
+        let off = self.bank.seeds.get(self.seed).map_or(f32::NAN, |s| s.offset_s);
+        let conceded = end == End::Goal { conceded: true };
+        let mut m = vec![
             (format!("Drill/{set} concede rate"), b(end == End::Goal { conceded: true })),
             (format!("Drill/{set} touch-first rate"), b(self.touched_first)),
             (format!("Drill/{set} goal-side at hit rate"), b(self.goal_side)),
@@ -609,7 +611,16 @@ impl DrillEp {
             (format!("Drill/{set} attacker hit rate"), b(self.attack_hit.is_some())),
             (format!("Drill/{set} port share"), b(self.port)),
             (format!("Drill/{set} concede rate @{}", self.spot), b(end == End::Goal { conceded: true })),
-        ]
+        ];
+        // Emmett (2026-12-07): how often the goal-side / touch bonuses fire, by spawn spot, seed offset and both.
+        for tag in [self.spot.to_string(), format!("off{off:.1}"), format!("{}_off{off:.1}", self.spot)] {
+            m.push((format!("Drill/{set} goal-side at hit rate @{tag}"), b(self.goal_side)));
+            m.push((format!("Drill/{set} touch-first rate @{tag}"), b(self.touched_first)));
+            if !tag.starts_with(self.spot) || tag.contains("_off") {
+                m.push((format!("Drill/{set} concede rate @{tag}"), b(conceded)));
+            }
+        }
+        m
     }
 }
 
