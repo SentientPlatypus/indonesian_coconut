@@ -747,9 +747,9 @@ mod hop_physics {
             a.step_tick();
             let s = a.get_car_state(c);
             let floor = s.is_on_ground() && s.phys.pos.z < 40.0;
-            if std::env::var("HOP_TRACE").is_ok_and(|v| v == "1") && k >= t0 && k < t0 + 8 && hop < 3 {
+            if std::env::var("HOP_TRACE").is_ok_and(|v| v == "1") && k + 3 >= t0 && k < t0 + 8 && hop < 3 {
                 let w = s.wheels_with_contact().iter().filter(|w| w.is_some()).count();
-                eprintln!("r{release} hop{hop} k{k} +{} jump{} z{:.1} w{w} ground{} hj{} hf{} isj{}", k - t0, u8::from(ct.jump), s.phys.pos.z,
+                eprintln!("r{release} hop{hop} k{k} +{} jump{} ft{:.3} z{:.1} w{w} ground{} hj{} hf{} isj{}", k - t0, u8::from(ct.jump), s.flip_time, s.phys.pos.z,
                     u8::from(s.is_on_ground()), u8::from(s.has_jumped), u8::from(s.has_flipped), u8::from(s.is_jumping));
             }
             if s.has_flipped && !prev_flipped {
@@ -906,6 +906,50 @@ mod hop_physics {
             let q = |v: &Vec<f32>, p: f64| v.get(((v.len() as f64 - 1.0) * p) as usize).copied().unwrap_or(f32::NAN);
             println!("PRESS roll [{lo},{hi}] shift {shift}: seeds {n} pressed {} |roll| p25 {:.1} p50 {:.1} p75 {:.1} z p50 {:.1} |rr| p50 {:.2}",
                 rs.len(), q(&rs, 0.25), q(&rs, 0.5), q(&rs, 0.75), q(&zs, 0.5), q(&rr, 0.5));
+        }
+    }
+
+    /// Trace vs arena around a wavedash landing: `TRACE_DODGE=1` prints per tick the trace sample (has_flipped,
+    /// flip_time, floor) and the arena's has_flipped, for the first Titan land seed re-dodged once.
+    #[test]
+    fn trace_dodge_flags() {
+        if std::env::var("TRACE_DODGE").ok().as_deref() != Some("1") {
+            eprintln!("skipped: set TRACE_DODGE=1");
+            return;
+        }
+        let mut tr = ChainDashTracker::new(v2g());
+        for sd in crate::chain_seed::link_seeds().iter().filter(|s| !s.pre).take(3) {
+            init(concat!(env!("CARGO_MANIFEST_DIR"), "/../collision_meshes"), true).expect("collision meshes");
+            Arena::v2f_set_link_teams(0);
+            let mut a = Arena::new(GameMode::Soccar);
+            Arena::v2f_set_link_teams(-1);
+            let c = a.add_car(Team::Blue, CarBodyConfig::OCTANE);
+            a.sleep_ball();
+            a.set_car_state_full(c, link_car(sd, None));
+            let neutral = CarControls { throttle: 0.0, handbrake: true, ..CarControls::DEFAULT };
+            let view = |a: &Arena| crate::state::StateView::from_game_state(&rlgymppo::rlgym::GameState {
+                game_mode: GameMode::Soccar, tick_count: a.tick_count(), ball: *a.get_ball_state(),
+                cars: vec![(*a.get_car_info(0), *a.get_car_state(0))], boost_pads: Vec::new(), events: Vec::new(),
+            });
+            tr.reset(&view(&a));
+            let mut ar = Vec::new();
+            for k in 0..96u64 {
+                let press = k == 1 && std::env::var("TRACE_NOPRESS").is_err();
+                a.set_car_controls(c, if press { CarControls { jump: true, pitch: -1.0, ..neutral } } else { neutral });
+                a.step_tick();
+                let st = *a.get_car_state(c);
+                ar.push((st.has_flipped, st.flip_time, st.wheels_with_contact().iter().filter(|w| w.is_some()).count()));
+                if k % 8 == 7 {
+                    let v = view(&a);
+                    let smp = samples_from_trace(&crate::v2e::V2eStep::from_arena(&a), 0, v.tick_count);
+                    for (j, x) in smp.iter().enumerate() {
+                        let (hf, ft, w) = ar[(k - 7) as usize + j];
+                        println!("TD k{} tick{} trace hf{} ft{:.3} floor{} pose{} | arena hf{} ft{:.3} w{}", k - 7 + j as u64, x.tick, u8::from(x.has_flipped), x.flip_time, u8::from(x.on_floor), u8::from(x.floor_pose), u8::from(hf), ft, w);
+                    }
+                    let p = tr.step_v2e(&v, &[smp]);
+                    println!("TD decision end k{k}: dodged {} links {:.3} chain links {}", p[0].dodged, p[0].links, tr.v2e_chain_links(0));
+                }
+            }
         }
     }
 
