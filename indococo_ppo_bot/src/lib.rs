@@ -54,8 +54,8 @@ pub mod sim_parity;
 mod chain_feasibility;
 #[cfg(all(test, feature = "train"))]
 mod chain_truth;
-#[cfg(all(test, feature = "train"))]
-mod chain_stage0;
+#[cfg(feature = "train")]
+pub mod chain_stage0;
 
 /// Collection-thread CUDA stream used when `async_collect` is on.
 /// Registered with `rlgymppo::set_collect_stream_hook`.

@@ -3,7 +3,7 @@
 #    270-wide models; the chain links come from the dash macro (`dash_macro = true`, plus INDOCOCO_V2G_REEDGE if Stage 0
 #    says so; see EXPERIMENTS.md "V2g Stage 0").
 #  - chain setters 0.20 total, Emmett's split: mid_chain 0.10 -> 0.04, ground 0.05 -> 0.03, mixed 0.03 -> 0.01, airborne
-#    chain_dash 0.02, new chain_seed 0.10 (Titan dash-landing seeds, nose down ~11 deg, spin <= 4 rad/s). Sum unchanged
+#    chain_dash 0.02, new chain_seed 0.10 (Titan link-pose seeds). Sum unchanged
 #    (1.01, normalized).
 #  - Galactus defence drills (galactus_drill, sets musty and double_tap): weight 0 in self-play, 0.07 each in
 #    frozen-opponent rollouts (opp_weights past / TM13 / TM3_final), i.e. ~3% of all episodes each at opponents.chance 0.5
@@ -183,13 +183,11 @@ variant = "mid_chain"
 weight = 0.04
 speed = [800.0, 1800.0]
 boost = [0.0, 50.0]
-# V2g chain_seed (Emmett's split, 0.10): cars 0 / 1 spawn as a just-landed Titan dash (flip left, < 3 wheels down),
-# aimed at the ball from 1500-3500 uu, boost 0-50.
+# V2g chain_seed (Emmett's split, 0.10): cars 0 / 1 spawn in a Titan link pose (Chiefs' link `land` rows: rocked onto
+# two wheels after a dash, jump / flip unused), aimed at the ball from 1500-3500 uu, boost 0-50.
 [[state_setters]]
 kind = "chain_seed"
 weight = 0.10
-nose_down_deg = [6.0, 16.0]
-spin = 4.0
 ball_dist = [1500.0, 3500.0]
 boost = [0.0, 50.0]
 # V2g Galactus defence drills (frozen-opponent rollouts only). musty: Chiefs' -1.0 / -1.5 s seeds (V2e#5 excluded),
