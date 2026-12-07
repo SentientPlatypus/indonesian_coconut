@@ -82,6 +82,11 @@ pub struct ChainDashParams {
     /// floor-pose dodge) with z never above this (uu) since the link's dodge. 0 = off (V2f/V2g).
     /// shortcut: z sampled at decision ends (8 ticks; the trace has no z); a pop above it shorter than 8 ticks is missed.
     pub v2g2_bonus_max_z: f64,
+    /// V2g2: on the per-tick trace a dodge start is only a `has_flipped` rise. The decision-level rule "or flip_time
+    /// drops while has_flipped was off" (a dodge + landing inside one 8-tick step) misfires per tick: flip_time keeps
+    /// running after a dodge's landing and wraps ~0.65 s after the press, so a car back on 3-4 wheels gets a phantom
+    /// dodge, a phantom link if inside the window (V2g 75262M 3v3: 485 of 530 tracker links, 87% of link pay).
+    pub v2g2_tick_flip_rise_only: bool,
 }
 
 /// V2e regulator state (process-wide: all envs share one multiplier). EMA of the chain_dash share of |reward|, and the
@@ -149,6 +154,7 @@ impl Default for ChainDashParams {
             v2f_link_max_speed: 2200.0,
             v2f_clawback_drop: 200.0,
             v2g2_bonus_max_z: 0.0,
+            v2g2_tick_flip_rise_only: false,
         }
     }
 }
@@ -670,7 +676,8 @@ impl ChainDashTracker {
                     continue;
                 }
                 let tick = s.tick;
-                let dodged = !d.prev_has_flipped && (s.has_flipped || s.flip_time + 1e-6 < d.prev_flip_time);
+                let dodged = !d.prev_has_flipped
+                    && (s.has_flipped || (!p.v2g2_tick_flip_rise_only && s.flip_time + 1e-6 < d.prev_flip_time));
                 pay.dodged |= dodged;
                 let landed = !d.prev_floor && s.on_floor;
                 let dir = if s.forward_speed > 0.0 || toward_ball { 1.0 } else { p.v2e_away_scale };
@@ -1172,6 +1179,27 @@ mod tests {
         cycle(&mut t, 5, 2200.0, 2260.0);
         let hi = cycle(&mut t, 9, 2260.0, 2320.0);
         assert!((hi - net(60.0)).abs() < 1e-9, "2nd link above 2200: no bonus ({hi})");
+    }
+
+    /// V2g2: a flip_time wrap after the dodge's landing (has_flipped already off, car on the floor) is a dodge for the
+    /// V2e rule and a phantom link inside the window; with `v2g2_tick_flip_rise_only` it is nothing, real dodges still
+    /// link.
+    #[test]
+    fn v2g2_flip_time_wrap_on_the_floor_is_no_link() {
+        let ground = |k: u64, sp: f64, ft: f64| TickSample { on_ground: true, ..ts(k, false, false, ft, sp, true) };
+        let dodge = |k: u64, sp: f64| TickSample { on_ground: true, floor_pose: true, ..ts(k, true, true, 0.0, sp, true) };
+        let air = |k: u64, sp: f64| TickSample { has_flipped: true, flip_time: 0.02, ..ts(k, true, true, 0.02, sp, false) };
+        let run = |on: bool| -> (f64, u32) {
+            let mut t = ChainDashTracker::new(ChainDashParams { v2g2_tick_flip_rise_only: on, ..ChainDashParams::default() });
+            t.reset(&st(0, car(17.0, 1000.0, true, false, 1.0)));
+            let c = car(17.0, 0.0, true, false, 1.0);
+            // entry dodge, landing (has_flipped off, flip_time still running 0.60), wrap to 0.01 on the floor, landing again
+            let mut pay = t.step_v2e(&st(4, c.clone()), &[vec![ground(1, 1000.0, 0.5), dodge(2, 1000.0), air(3, 1000.0), ground(4, 1100.0, 0.60)]])[0].links;
+            pay += t.step_v2e(&st(8, c), &[vec![ground(5, 1150.0, 0.61), ground(6, 1200.0, 0.01), ground(7, 1250.0, 0.02), ground(8, 1300.0, 0.03)]])[0].links;
+            (pay, t.v2e_chain_links(0))
+        };
+        assert_eq!(run(true), (0.0, 0), "no phantom link with the fix");
+        assert!(run(false).1 >= 1, "V2g counts the wrap as a link");
     }
 
     /// V2g2 (b): with `v2g2_bonus_max_z` 40, a 2nd+ link whose car is above z 40 at a decision end after the dodge gets

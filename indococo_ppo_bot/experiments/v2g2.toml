@@ -6,7 +6,11 @@
 #  - (3a) no-ground-jump-since-landing rule NOT added: in real sim physics (chain_stage0::hop_physics) a ground jump
 #    followed by a dodge press 1-3 ticks later never pays a link (the 1- and 2-tick presses do not dodge at all with the
 #    wheels still down; later dodges start with 0 floor wheels).
+#  - per-tick dodge start = has_flipped rise only (v2g2_tick_flip_rise_only): V2g's "flip_time drop while has_flipped
+#    off" rule fires when flip_time wraps ~0.65 s after a dodge whose car is already back on the floor, paying phantom
+#    links (V2g 75262M 3v3: 485 of 530 tracker links, none of them a dodge the arena saw; EXPERIMENTS.md "V2g2").
 extends = "v2g.toml"
 
 [chain_dash]
 v2g2_bonus_max_z = 40.0
+v2g2_tick_flip_rise_only = true
