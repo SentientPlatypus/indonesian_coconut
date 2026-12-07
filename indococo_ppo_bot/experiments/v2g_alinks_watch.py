@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """V2g A-link side watcher (Emmett, 2026-12-07). Runs in tmux `v2g_alinks` under `taskset -c 24-31 nice -n 19`.
 
-For each new exp_V2g/logs/mid.jsonl row (only the newest if several are pending): h2h of that row's checkpoint vs TM13
+For each new $X/logs/mid.jsonl row (only the newest if several are pending): h2h of that row's checkpoint vs TM13
 with the analysis binary (A-link counter + hop pay), 1000 / 600 / 400 games (1v1 / 2v2 / 3v3), 8 threads, then one
-row appended to exp_V2g/logs/alinks.jsonl. First row = the V2d 74841M baseline (from the baseline h2h outputs).
+row appended to $X/logs/alinks.jsonl. First row = the V2d 74841M baseline (copied from exp_V2g or from out5).
+X (INDOCOCO_WATCH_X, default /home/ubuntu/ippo_runs/exp_V2g2) and the mid tag (INDOCOCO_WATCH_TAG, default V2g2_mid)
+are env overrides so the same watcher can follow V2g2 after V2g stops.
 A link: dodge in floor pose within 0.60 s of a floor landing, no jump since that landing (src/dodge_split.rs).
 Gates on the pooled A-link rate (A links / car-minute over the three modes) vs V2d:
   +0.5B: >= 2x V2d;  +1B: >= 3x V2d and mean A-chain length >= 1.5.
@@ -11,12 +13,13 @@ The old tick-link counter (tick_links_per_car_min) is kept beside it.
 """
 import json, os, subprocess, sys, time
 
-X = "/home/ubuntu/ippo_runs/exp_V2g"
+X = os.environ.get("INDOCOCO_WATCH_X", "/home/ubuntu/ippo_runs/exp_V2g2")
+MID_TAG = os.environ.get("INDOCOCO_WATCH_TAG", "V2g2_mid")
 V = "/opt/dlami/nvme/v2/v2g_ana"
 BE = "/opt/dlami/nvme/v2/v2g_analysis_bin/indococo-train-ana5"
 TM13 = X + "/opponents/TM13"
 MID, OUT = X + "/logs/mid.jsonl", X + "/logs/alinks.jsonl"
-WD = V + "/watch"
+WD = os.path.join(V, "watch_" + os.path.basename(X.rstrip("/")))
 START0 = 74_841_200_000
 MODES = [(1, 1000), (2, 600), (3, 400)]
 THREADS = 8
@@ -120,13 +123,13 @@ def gate(rel, p, base):
 
 
 def main():
-    print(f"{time.ctime()} watcher up pid {os.getpid()}", flush=True)
+    print(f"{time.ctime()} watcher up pid {os.getpid()} X={X} tag={MID_TAG}", flush=True)
     while True:
         base = baseline()
         if base is None:
             time.sleep(60)
             continue
-        last = max([r.get("steps", 0) for r in rows(OUT) if r.get("tag") == "V2g_mid"], default=0)
+        last = max([r.get("steps", 0) for r in rows(OUT) if r.get("tag") == MID_TAG], default=0)
         todo = [r for r in rows(MID) if r.get("ckpt") and r.get("steps", 0) > last]
         if not todo:
             time.sleep(60)
@@ -141,7 +144,7 @@ def main():
             continue
         rel = (steps - START0) / 1e9
         p = pooled(modes)
-        append({"tag": "V2g_mid", "ckpt": ck, "steps": steps, "rel_B": rel, "skipped_mid_rows": skipped,
+        append({"tag": MID_TAG, "ckpt": ck, "steps": steps, "rel_B": rel, "skipped_mid_rows": skipped,
                 "modes": modes, "pooled": p, "gate": gate(rel, p, base), "time": time.strftime("%Y-%m-%dT%H:%M:%S%z")})
         if any(rows(MID)[-1:]) and rows(MID)[-1]["steps"] != steps:
             print(f"{time.ctime()} note: a newer mid row landed while this one ran", flush=True)
