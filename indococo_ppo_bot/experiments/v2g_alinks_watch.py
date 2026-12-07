@@ -126,8 +126,8 @@ def main():
         if base is None:
             time.sleep(60)
             continue
-        done = {r.get("steps") for r in rows(OUT) if r.get("tag") == "V2g_mid"}
-        todo = [r for r in rows(MID) if r.get("ckpt") and r.get("steps") not in done]
+        last = max([r.get("steps", 0) for r in rows(OUT) if r.get("tag") == "V2g_mid"], default=0)
+        todo = [r for r in rows(MID) if r.get("ckpt") and r.get("steps", 0) > last]
         if not todo:
             time.sleep(60)
             continue
