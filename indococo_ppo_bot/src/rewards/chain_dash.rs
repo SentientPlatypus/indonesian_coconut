@@ -78,6 +78,16 @@ pub struct ChainDashParams {
     /// V2f: the chain's flat bonus is clawed back when the chain ends more than this (uu/s) below its entry speed.
     /// 0 = off.
     pub v2f_clawback_drop: f64,
+    /// V2g2: a dodge is not a link when the car has jumped (`has_jumped` at the end of the dodge's decision): a
+    /// jump-then-dodge hop off the floor (the ts8 macro's 1-tick release makes these 1-2 tick jump-dodges with a wheel
+    /// still touching) ends the chain instead of paying. Two-wheel rock dodges (dodge-only) keep `has_jumped` false.
+    /// shortcut: decision-end `has_jumped` (the kernel ring has no jump flag); a rock link after a jump in the same 8 ticks
+    /// is also refused; upgrade by adding has_jumped to `RgV2eSnap`.
+    pub v2g2_no_jump_links: bool,
+    /// V2g2: > 0 holds the 2nd+ link flat bonus until the car is back in floor pose (settled at a floor landing or a
+    /// floor-pose dodge) with z never above this (uu) since the link's dodge. 0 = off (V2f/V2g).
+    /// shortcut: z sampled at decision ends (8 ticks; the trace has no z); a pop above it shorter than 8 ticks is missed.
+    pub v2g2_bonus_max_z: f64,
 }
 
 /// V2e regulator state (process-wide: all envs share one multiplier). EMA of the chain_dash share of |reward|, and the
@@ -144,6 +154,8 @@ impl Default for ChainDashParams {
             v2f_link_min_gain: 50.0,
             v2f_link_max_speed: 2200.0,
             v2f_clawback_drop: 200.0,
+            v2g2_no_jump_links: false,
+            v2g2_bonus_max_z: 0.0,
         }
     }
 }
@@ -185,6 +197,8 @@ struct CarDash {
     dodge_is_link: bool,
     /// V2e net chain state.
     v2e: V2eChain,
+    /// V2g2: max decision-end z since the pending link's dodge.
+    link_max_z: f64,
 }
 
 /// V2e: one chain = an entry dodge (speed before it < `v2e_chain_start_max`, checked once) and the links after it.
@@ -249,6 +263,12 @@ impl ChainDashTracker {
     #[must_use]
     pub fn new(params: ChainDashParams) -> Self {
         Self { params, cars: Vec::new() }
+    }
+
+    /// V2e links in car `car`'s current chain (0 when no chain / a new chain just started); eval read-out.
+    #[must_use]
+    pub fn v2e_chain_links(&self, car: usize) -> u32 {
+        self.cars.get(car).map_or(0, |d| d.v2e.links)
     }
 
     pub fn reset(&mut self, initial: &StateView) {
@@ -648,6 +668,9 @@ impl ChainDashTracker {
             };
             let to_ball = (state.ball.pos - c.pos).truncate().normalize_or_zero();
             let toward_ball = c.vel.truncate().dot(to_ball) > 0.0;
+            if d.pending_link {
+                d.link_max_z = d.link_max_z.max(c.pos.z);
+            }
             for s in smp {
                 if s.demoed {
                     *d = CarDash::default();
@@ -667,7 +690,10 @@ impl ChainDashTracker {
                 if dodged {
                     let v = &d.v2e;
                     let gap = v.last_floor_land.map(|l| tick.saturating_sub(l));
-                    let is_link = v.active && s.floor_pose && matches!(gap, Some(g) if g <= link_window);
+                    let is_link = v.active
+                        && s.floor_pose
+                        && matches!(gap, Some(g) if g <= link_window)
+                        && !(p.v2g2_no_jump_links && c.has_jumped);
                     d.dodge = Some((tick, d.prev_hspeed));
                     if is_link {
                         let g = gap.unwrap_or(0);
@@ -684,6 +710,7 @@ impl ChainDashTracker {
                         v.link_idx = v.links;
                         d.pending_link = true;
                         d.dodge_is_link = true;
+                        d.link_max_z = c.pos.z;
                     } else {
                         d.pending_link = false;
                         d.dodge_is_link = false;
@@ -718,6 +745,7 @@ impl ChainDashTracker {
                         && pend_idx <= v.links
                         && pend_start < p.v2f_link_max_speed
                         && s.hspeed - pend_start >= p.v2f_link_min_gain
+                        && (p.v2g2_bonus_max_z <= 0.0 || ((landed || s.floor_pose) && d.link_max_z <= p.v2g2_bonus_max_z))
                     {
                         let b = p.v2f_link_bonus.min((p.v2f_link_bonus_cap - v.bonus_paid).max(0.0));
                         v.bonus_paid += b;
@@ -1152,5 +1180,77 @@ mod tests {
         cycle(&mut t, 5, 2200.0, 2260.0);
         let hi = cycle(&mut t, 9, 2260.0, 2320.0);
         assert!((hi - net(60.0)).abs() < 1e-9, "2nd link above 2200: no bonus ({hi})");
+    }
+
+    /// V2g2 (a): with `v2g2_no_jump_links`, a jump-then-dodge hop inside the link window is not a link (pays 0 and ends
+    /// the chain); a two-wheel rock dodge (has_jumped false) still pays. Off (V2g), the hop pays.
+    #[test]
+    fn v2g2_hop_pays_nothing_rock_link_pays() {
+        let ground = |k: u64, sp: f64| TickSample { on_ground: true, ..ts(k, false, false, 1.0, sp, true) };
+        let dodge = |k: u64, sp: f64| TickSample { on_ground: true, floor_pose: true, ..ts(k, true, true, 0.0, sp, true) };
+        let air = |k: u64, sp: f64| TickSample { has_flipped: true, flip_time: 0.02, ..ts(k, true, true, 0.02, sp, false) };
+        let run = |t: &mut ChainDashTracker, ticks: Vec<TickSample>, jumped: bool| -> f64 {
+            let last = ticks.last().unwrap().tick;
+            let mut c = car(17.0, 0.0, true, false, 1.0);
+            c.has_jumped = jumped;
+            t.step_v2e(&st(last, c), &[ticks]).iter().map(|x| x.links).sum()
+        };
+        // entry dash, then a link: its dodge decision (dodge + air) then its landing decision
+        let link = |on: bool, jumped: bool| -> f64 {
+            let mut t = ChainDashTracker::new(ChainDashParams { v2g2_no_jump_links: on, ..ChainDashParams::default() });
+            t.reset(&st(0, car(17.0, 1000.0, true, false, 1.0)));
+            run(&mut t, vec![ground(1, 1000.0), dodge(2, 1000.0), air(3, 1000.0), ground(4, 1100.0)], false);
+            run(&mut t, vec![ground(5, 1100.0), dodge(6, 1100.0), air(7, 1100.0)], jumped);
+            run(&mut t, vec![ground(8, 1200.0)], false)
+        };
+        let want = (200.0 / CAR_MAX_SPEED) * ChainDashParams::default().v2e_link_scale;
+        assert!((link(true, false) - want).abs() < 1e-9, "rock link pays");
+        assert_eq!(link(true, true), 0.0, "hop: no link pay");
+        assert!((link(false, true) - want).abs() < 1e-9, "V2g (off): the hop pays");
+    }
+
+    /// V2g2 (b): with `v2g2_bonus_max_z` 40, a 2nd+ link whose car is above z 40 at a decision end after the dodge gets
+    /// no flat bonus (net pay stays); one that stays down gets it; cap and clawback as V2f.
+    #[test]
+    fn v2g2_bonus_held_until_down_without_pop() {
+        let ground = |k: u64, sp: f64| TickSample { on_ground: true, ..ts(k, false, false, 1.0, sp, true) };
+        let dodge = |k: u64, sp: f64| TickSample { on_ground: true, floor_pose: true, ..ts(k, true, true, 0.0, sp, true) };
+        let air = |k: u64, sp: f64| TickSample { has_flipped: true, flip_time: 0.02, ..ts(k, true, true, 0.02, sp, false) };
+        let p = ChainDashParams { v2f_link_bonus: 0.5, v2g2_bonus_max_z: 40.0, ..ChainDashParams::default() };
+        let run = |t: &mut ChainDashTracker, ticks: Vec<TickSample>, z: f64| -> f64 {
+            let last = ticks.last().unwrap().tick;
+            t.step_v2e(&st(last, car(z, 0.0, true, false, 1.0)), &[ticks]).iter().map(|x| x.links).sum()
+        };
+        // one dash cycle from tick k: dodge decision ends at z `peak`, landing decision at 17
+        let cycle = |t: &mut ChainDashTracker, k: u64, a: f64, b: f64, peak: f64| {
+            run(t, vec![ground(k, a), dodge(k + 1, a), air(k + 2, a)], peak) + run(t, vec![ground(k + 3, b)], 17.0)
+        };
+        let net = |uu: f64| (uu / CAR_MAX_SPEED) * p.v2e_link_scale;
+        let mut t = ChainDashTracker::new(p.clone());
+        t.reset(&st(0, car(17.0, 1000.0, true, false, 1.0)));
+        assert_eq!(cycle(&mut t, 1, 1000.0, 1100.0, 28.0), 0.0, "entry");
+        let l1 = cycle(&mut t, 5, 1100.0, 1200.0, 28.0);
+        assert!((l1 - net(200.0)).abs() < 1e-9, "1st link: no bonus ({l1})");
+        let l2 = cycle(&mut t, 9, 1200.0, 1300.0, 28.0);
+        assert!((l2 - (net(100.0) + 0.5)).abs() < 1e-9, "2nd link stays down: bonus ({l2})");
+        let l3 = cycle(&mut t, 13, 1300.0, 1400.0, 75.0);
+        assert!((l3 - net(100.0)).abs() < 1e-9, "3rd link popped to z 75: no bonus ({l3})");
+        let l4 = cycle(&mut t, 17, 1400.0, 1500.0, 28.0);
+        assert!((l4 - (net(100.0) + 0.5)).abs() < 1e-9, "4th link down again: bonus ({l4})");
+        // chain ends at 700 < 1000 - 200: both bonuses (1.0) clawed back
+        let end = run(&mut t, (21..70).map(|k| ground(k, 700.0)).collect(), 17.0);
+        assert!((end + 1.0).abs() < 1e-9, "clawback {end}");
+        // cap: 14 down links of +60 from 600 -> 12 x 0.5 = 6
+        let mut t = ChainDashTracker::new(p.clone());
+        t.reset(&st(0, car(17.0, 600.0, true, false, 1.0)));
+        let mut sp = 600.0;
+        cycle(&mut t, 1, sp, sp + 60.0, 28.0);
+        sp += 60.0;
+        let mut total = 0.0;
+        for n in 0..14u64 {
+            total += cycle(&mut t, 5 + 4 * n, sp, sp + 60.0, 28.0);
+            sp += 60.0;
+        }
+        assert!((total - (net(sp - 600.0) + 6.0)).abs() < 1e-6, "capped total {total}");
     }
 }
