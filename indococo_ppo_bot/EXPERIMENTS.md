@@ -5772,3 +5772,50 @@ replay-proxy floor dashes/min, trainer-driven vs RLBot agent (1 pkt / 2 pkts per
 V2f2 4.7 / 3.0 / 3.8; links 0.2-0.9/min for both. The deploy path does not suppress V2f2's dashes in sim. h2h
 `wavedashes` / `chain_dashes` now count the replay proxy (`ReplayProxyDash`), so earlier mid.jsonl values (old,
 looser detector) are not comparable. Next run: V2d inputs (270 wide), from V2d.
+
+## V2g: Galactus defence drills, chain_seed, Stage 0 (built 2026-12-07, NOT launched)
+
+Plan: Emmett Johnson (drills, Stage 0 gate, guardrails); start V2d `v2d_74841M` (270 wide), V2e obs and the link trigger
+off, as deploy runs 270-wide models. Code / configs: README "V2g", `experiments/{train_v2g,v2g}.toml`,
+`experiments/v2g_launch.sh` (refuses to start without `STAGE0_OK=1`).
+
+**Config vs V2f2.** Setters: ground 0.03, mixed 0.01, mid_chain 0.04, air chain 0.02, new `chain_seed` 0.10 (chain
+total 0.20); `galactus_drill` musty and double_tap, weight 0 in self-play, 0.07 each vs past / TM13 / TM3_final.
+Reward: `chain_dash` 80, link bonus 1.0, cap 6, clawback 200, `setter_scale.galactus_drill.chain_dash = 0` (no dash pay
+in drills); drill bonus: touch before the attack hit, goal-side at the hit. Launcher guardrails every 0.5B: dodges
+>= 0.70x and kickoff flips >= 0.8x the V2d baseline, h2h vs V2d >= 45%, `RewardShare/chain_dash` <= 3%; two failures
+halve the chain setter weights. Mid-eval adds the drill evals and proxy links per dash / per car-min.
+
+**Stage 0 (RocketGPU compat arena, deploy macro: 1-tick release, trigger off; 1500 Titan seeds, 1400 uu/s+).** Links
+per armed landing: Alternate 0.000 (3027 landings, landing -> dodge p50 30 ticks), Cycle3 0.000 (proxy dashes 95,
+proxy links 95), Hold 0.000 (landing -> dodge 6-7 ticks, but the next dodge is not a wavedash), Oracle 0.000. Trigger
+on: all 0.000. Per-tick greedy controller (24 configs x 100 seeds): best 0.015 links per armed landing, longest chain 1.
+A held-press re-edge (jump plan 1-3 ticks) gave 0.000-0.008 and was dropped (no macro or deploy change).
+**G0 (>= 0.7, median gap <= 24 ticks, >= 4 links from 1400) fails everywhere.** Two seed bugs found on the way and
+fixed in `chain_seed` / `galactus_drill`: RocketGPU's `refresh_car_contacts` is a no-op and `CarState::DEFAULT` reads
+as on the ground (a seeded press became a ground jump); `has_flipped = true` turned the press into a double jump.
+
+**V2d 74841M baseline vs TM13 (ReplayProxyDash counter, f7ae752; 112 games each, V2E off).**
+
+| | 1v1 | 2v2 | 3v3 |
+|---|---|---|---|
+| wins-losses | 85-27 | 64-48 | 68-44 |
+| dodges / car-min | 18.58 | 15.22 | 15.37 |
+| kickoff flip rate | 0.991 | 0.522 | 0.435 |
+| proxy dashes / car-min | 3.42 | 7.34 | 9.05 |
+| proxy chains / car-min | 0.287 | 0.355 | 0.287 |
+| half-flips / car-min | 0.032 | 0.112 | 0.176 |
+
+**Drill smoke (`indococo-train galactus-drill`, 400 episodes per set, Galactus port after 1 s).**
+
+| | concede | touch first | save | timeout | goal-side at hit | jump/aerial before hit | attacker hit |
+|---|---|---|---|---|---|---|---|
+| musty, V2f2 1796619237 | 0.463 | 0.010 | 0.120 | 0.417 | 0.830 | 0.635 | 0.948 |
+| musty, V2d 74841M | 0.463 | 0.022 | 0.128 | 0.410 | 0.787 | 0.637 | 0.927 |
+| double tap, V2f2 | 0.575 | 0.115 | 0.193 | 0.233 | 0.403 | 0.542 | 0.655 |
+| double tap, V2d | 0.555 | 0.100 | 0.217 | 0.228 | 0.403 | 0.515 | 0.637 |
+
+Clears: 0 in every run. Port validation (passive defender, 304 episodes): concede port / full playback, musty 0.592 /
+0.526, double tap 0.697 / 0.589; attack hit minus recorded hit p50 +0.10 s (musty, 60% within 0.15 s) and +0.03 s
+(double tap, 78%) for the port, +0.03 / 0.00 s for the playback. Throughput (CPU, 8 envs): 2.9k env steps/s with the
+port, 3.2k with playback (port ~10-15% per drill step; drills are ~6% of episode starts: 0.14 of 1.15 setter weight in the 50% frozen-opponent games, ~4 s each).

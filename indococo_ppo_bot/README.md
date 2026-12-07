@@ -111,6 +111,43 @@ binary embeds the meshes.
 
 ## V2 architecture (branch `indococo-ppo-V2`)
 
+**V2g (staged, NOT launched; EXPERIMENTS.md "V2g").** Start V2d (270 wide), V2e obs and the V2f link trigger off
+(as deploy runs 270-wide models), `experiments/train_v2g.toml` + `v2g.toml`, launcher `experiments/v2g_launch.sh`
+(refuses to start without `STAGE0_OK=1`: Stage 0 failed, see below). New pieces and their data flow:
+- *Galactus defence drills* (`src/galactus_drill.rs`, setter `kind = "galactus_drill"`, `set = "musty" | "double_tap"`).
+  Offline: `tools/galactus_drill/build_bank.py` turns Chiefs' replay seed sets (`/workspace/replay-analysis/
+  galactus_{musty,doubletap}_seeds`) into `assets/galactus_drill/<set>_seeds.csv` (start states: ball, Galactus car,
+  our car; uu, uu/s, rad/s, quat, boost; per-seed weight, recorded hit / wall times, rebound spot) and `<set>_paths.csv`
+  (Galactus car + ball at 30 Hz from the seed to the hit + 0.3 s). Musty: the -1.0 / -1.5 s rows, V2e#5 excluded (28
+  seeds). Double tap: true double taps (offsets 0 / -0.5 + backboard hit) half the draws, reads off our backboard the
+  other half (34 seeds; reads off Galactus's own back / side wall dropped). The banks are embedded (`include_str!`,
+  `dir` overrides) and parsed once into a static cache with unit checks and normalized cumulative weights.
+  Episode: `apply` draws seed (weighted), our spot (8 spots, default 30/40/30 actual / ready / failure), left/right
+  mirror and noise, turns the frame so the defended net is ours, state-sets ball + Galactus + defender (explicit flip
+  state and wheel-contact flags: RocketGPU's `refresh_car_contacts` is a no-op), and hands a `DrillEp` to `SharedInfo`
+  (`SetterLog::start_drill`). Each step, after `pre_step` sets the policy controls and before physics,
+  `CriticExtraProvider::pre_physics` (fork patch `v2/patches/indococo-ppo-v2g-drill-hook.patch`, called by `sim.rs`
+  and the rgpu batch loop, which re-uploads a dirty env with `set_env`) plays the recorded attacker / ball for
+  `handoff_s` (1 s; whole path for `full_playback` seeds or `attacker = "playback"`), then drives the attacker with the
+  Rust Galactus port (`INDOCOCO_GALACTUS_DIR`, 1-step action delay). After physics `SharedInfo::update` runs
+  `DrillEp::update`: attack hit, defender touch (stops the playback), touch-before-second-touch bonus (window from the
+  wall hit / seed to the attack hit), goal-side bonus at the hit, jump / aerial-contact-before-hit flag, and the end
+  (goal, save, clear past midfield, ~4 s timeout). `CombinedReward` adds the per-car drill bonus after the reward mix
+  (`Reward/galactus_drill`); saves / concedes stay on the normal terms; `setter_scale.galactus_drill.chain_dash = 0`.
+  `DrillEnd` (terminal) and `BotTruncate` (timeout) end the episode; `Drill/<set> *` metrics (concede, touch-first,
+  goal-side at hit, save / clear / timeout, jump-or-aerial before hit, attacker hit, port share, concede per spot)
+  go to metrics.jsonl. Eval: `indococo-train galactus-drill <ckpt> <set> <episodes> <threads>` (same hook order as
+  `sim.rs`; `GDRILL_PASSIVE=1` / `GDRILL_ATTACKER=playback` for the port validation). Drills run only in frozen-opponent
+  rollouts (`weight = 0`, `opp_weights`). Limits: the fullgpu backend computes rewards on the GPU (no drill bonus); a
+  Galactus *league* opponent is not possible on the rgpu batch backend (it asserts no external opponents).
+- *chain_seed* (`src/chain_seed.rs`): cars 0 / 1 spawn as a just-landed Titan dash (`assets/chain_seed/titan_land.csv`,
+  1500 replay landings: speed, height, spin), nose down 6-16 deg, spin clamped to 4 rad/s, flip left, front wheels
+  down (`set_contact_flags(false, [front])`), aimed at the ball.
+- *Stage 0* (`src/chain_stage0.rs`, test-only): Titan seeds on the RocketGPU compat arena, stepped like the trainer
+  (8-tick steps, V2 1-tick release, optional kernel link trigger), four step schedules plus a per-tick greedy sweep;
+  tick-exact link truth (dodge -> floor landing <= 30 ticks, next dodge <= 36 ticks after the landing) and Chiefs'
+  `ReplayProxyDash` per step. Gate G0: links per armed landing >= 0.7, median gap <= 24 ticks, >= 4 links from 1400.
+
 **V2e (staged, not launched; DESIGN.md "V2e staged").** V2d plus, behind env toggles that default off:
 `INDOCOCO_V2E_OBS=1` appends 78 obs columns after the 270 block (per car x 6 slots: 4 wheel contact bits, 4 suspension
 compressions / 20 uu, world contact normal, flip_time, auto_flip_timer; width 348), and `INDOCOCO_V2E_CHAIN=1` switches
