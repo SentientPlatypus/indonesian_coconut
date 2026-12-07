@@ -315,7 +315,8 @@ impl<SI: SharedInfoReport + TickResets> Reward<SI> for CombinedReward {
                 t.reward.set_v2e(v2e);
             }
         }
-        let total = self.step_view_for(&view, shared_info.setter_kind());
+        let mut total = self.step_view_for(&view, shared_info.setter_kind());
+        let bonus = shared_info.drill_bonus().to_vec();
         if rlgymppo_utils::kwi48_dump::on() {
             let mut p = crate::kwi48::pack(state, shared_info.tick_resets());
             p.extend_from_slice(&crate::team::global_step().to_le_bytes());
@@ -403,6 +404,13 @@ impl<SI: SharedInfoReport + TickResets> Reward<SI> for CombinedReward {
         if let Some((tau, shift)) = self.last_spirit {
             report["Team/tau"] += AvgTracker::from(tau as f32);
             report["RewardAbs/team_spirit_shift"] += AvgTracker::from(shift as f32);
+        }
+        // V2g: `galactus_drill` pay (touch before the attack hit, goal-side at the hit), individual, after the mix.
+        if !bonus.is_empty() {
+            for (t, b) in total.iter_mut().zip(&bonus) {
+                *t += b;
+            }
+            report["Reward/galactus_drill"] += AvgTracker::from((bonus.iter().sum::<f64>() / bonus.len() as f64) as f32);
         }
         total.into_iter().map(|x| x as f32).collect()
     }

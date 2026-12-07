@@ -207,6 +207,10 @@ pub enum SetterKind {
     /// V2e + air dribble: one car with the ball resting on / just above its roof, grounded or rising
     /// (`team_setters::AirDribbleRoof`).
     AirDribbleRoof(crate::team_setters::AirDribbleRoof),
+    /// V2g: Galactus defense drill from a replay seed set (`crate::galactus_drill`): musty, double tap, ...
+    GalactusDrill(crate::galactus_drill::GalactusDrill),
+    /// V2g: a car that just landed a Titan dash, pre-armed for the next link (`crate::chain_seed`).
+    ChainSeed(crate::chain_seed::ChainSeed),
 }
 
 impl SetterKind {
@@ -242,6 +246,8 @@ impl SetterKind {
             Self::LowBoostLive(_) => "low_boost_live",
             Self::TwoVOne(_) => "two_v_one",
             Self::AirDribbleRoof(_) => "air_dribble_roof",
+            Self::GalactusDrill(_) => "galactus_drill",
+            Self::ChainSeed(_) => "chain_seed",
         }
     }
 
@@ -262,7 +268,9 @@ impl SetterKind {
             | Self::LowAirTurn(_)
             | Self::LowBoostLive(_)
             | Self::TwoVOne(_)
-            | Self::AirDribbleRoof(_) => true,
+            | Self::AirDribbleRoof(_)
+            | Self::GalactusDrill(_)
+            | Self::ChainSeed(_) => true,
             _ => false,
         }
     }
@@ -300,6 +308,8 @@ pub trait SetterLog {
     /// ST33: whether this start used an opponent-conditioned mix (`opp` is
     /// then the opponent's name). Default: ignored.
     fn record_opponent_mix(&mut self, _opp: Option<&str>, _chosen: &'static str) {}
+    /// V2g: a `galactus_drill` episode started (`crate::galactus_drill`). Default: ignored (no playback, no pay).
+    fn start_drill(&mut self, _ep: crate::galactus_drill::DrillEp) {}
 }
 
 /// The weighted setter mix. Entries with weight 0 are dropped.
@@ -486,7 +496,7 @@ pub fn build_mix<SI: SharedInfoRng + SetterLog + CurriculumLog + 'static>(
 }
 
 impl SetterKind {
-    fn build<SI: SharedInfoRng + CurriculumLog + 'static>(
+    fn build<SI: SharedInfoRng + CurriculumLog + SetterLog + 'static>(
         &self,
     ) -> Box<dyn StateSetter<SI> + Send> {
         match *self {
@@ -532,6 +542,12 @@ impl SetterKind {
             Self::LowBoostLive(ref s) => Box::new(s.clone()),
             Self::TwoVOne(ref s) => Box::new(s.clone()),
             Self::AirDribbleRoof(ref s) => Box::new(s.clone()),
+            Self::GalactusDrill(ref s) => {
+                // Load (and unit-check) the bank at startup, not at the first drill episode.
+                let _ = crate::galactus_drill::bank(&s.set, s.dir.as_deref());
+                Box::new(s.clone())
+            }
+            Self::ChainSeed(ref s) => Box::new(s.clone()),
         }
     }
 }

@@ -18,6 +18,8 @@ pub mod h2h_counters;
 pub mod expert;
 #[cfg(feature = "train")]
 pub mod galactus;
+pub mod galactus_drill;
+pub mod chain_seed;
 #[cfg(feature = "torch")]
 mod league_stream;
 #[cfg(feature = "train")]

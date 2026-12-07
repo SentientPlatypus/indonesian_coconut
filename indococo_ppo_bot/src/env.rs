@@ -52,6 +52,8 @@ pub struct SharedInfo {
     v2e: crate::v2e::V2eStep,
     /// V2e: separate tick-by-tick detector for the `Events/* (tick)` metrics.
     v2e_events: crate::rewards::chain_dash::ChainDashTracker,
+    /// V2g: the running `galactus_drill` episode (playback / port, pay, end; `crate::galactus_drill`).
+    drill: Option<crate::galactus_drill::DrillEp>,
 }
 
 impl Default for SharedInfo {
@@ -76,6 +78,7 @@ impl From<u64> for SharedInfo {
             kwi48_pred: crate::obs::PredCache::default(),
             v2e: crate::v2e::V2eStep::default(),
             v2e_events: crate::rewards::chain_dash::ChainDashTracker::default(),
+            drill: None,
         }
     }
 }
@@ -140,6 +143,10 @@ impl SharedInfoProvider for SharedInfo {
         }
         self.count_events(gs);
         self.critic_extra.update(&StateView::from_game_state(gs));
+        if let Some(d) = self.drill.as_mut() {
+            d.update(gs);
+        }
+        self.report_drill();
     }
 }
 
@@ -311,11 +318,17 @@ impl SetterLog for SharedInfo {
         if let Some(a) = self.attempt {
             self.finish_attempt(a, false);
         }
+        self.report_drill();
+        self.drill = None;
         self.setter = chosen;
         for &label in labels {
             self.metrics[format!("Setters/{label} share").as_str()] +=
                 AvgTracker::from(label == chosen);
         }
+    }
+
+    fn start_drill(&mut self, ep: crate::galactus_drill::DrillEp) {
+        self.drill = Some(ep);
     }
 
     fn record_opponent_mix(&mut self, opp: Option<&str>, chosen: &'static str) {
@@ -337,6 +350,10 @@ pub trait TickResets {
     fn v2e(&self) -> Option<&crate::v2e::V2eStep> {
         None
     }
+    /// V2g: per-car `galactus_drill` pay of the last step (raw reward units; empty = none).
+    fn drill_bonus(&self) -> &[f64] {
+        &[]
+    }
 }
 
 impl TickResets for SharedInfo {
@@ -351,9 +368,40 @@ impl TickResets for SharedInfo {
     fn v2e(&self) -> Option<&crate::v2e::V2eStep> {
         Some(&self.v2e)
     }
+
+    fn drill_bonus(&self) -> &[f64] {
+        self.drill.as_ref().map_or(&[], |d| d.bonus.as_slice())
+    }
 }
 
 impl SharedInfo {
+    /// `Drill/*` metrics once per drill episode (when it ends, or when the next episode starts).
+    fn report_drill(&mut self) {
+        let Some(d) = self.drill.as_mut() else { return };
+        if d.reported || d.end.is_none() {
+            return;
+        }
+        d.reported = true;
+        for (k, v) in d.metrics() {
+            self.metrics[k.as_str()] += AvgTracker::from(v);
+        }
+    }
+
+    /// V2g drill: is the running drill episode over (save / clear = terminal; timeout = truncation)?
+    #[must_use]
+    pub fn drill_terminal(&self) -> bool {
+        self.drill.as_ref().is_some_and(crate::galactus_drill::DrillEp::terminal)
+    }
+    #[must_use]
+    pub fn drill_timed_out(&self) -> bool {
+        self.drill.as_ref().is_some_and(crate::galactus_drill::DrillEp::timed_out)
+    }
+    /// The running drill episode (tests / eval).
+    #[must_use]
+    pub fn drill(&self) -> Option<&crate::galactus_drill::DrillEp> {
+        self.drill.as_ref()
+    }
+
     /// Setter that started the current episode (its `kind`).
     #[must_use]
     pub fn setter(&self) -> &'static str {
@@ -387,6 +435,9 @@ impl rlgymppo::CriticExtraProvider for SharedInfo {
         let s = self.kwi48_pred.update(state);
         std::array::from_fn(|j| s[j / 6][j % 6])
     }
+    fn pre_physics(&mut self, arena: &mut Arena, state: &GameState) -> bool {
+        self.drill.as_mut().is_some_and(|d| d.pre_physics(arena, state))
+    }
 }
 
 impl SharedInfoReport for SharedInfo {
@@ -402,9 +453,35 @@ pub type BotEnv = Env<
     LookupNoMask,
     CombinedReward,
     AnyTerminal<SharedInfo>,
-    NoTouchCondition<NO_TOUCH_TICKS>,
+    BotTruncate,
     SharedInfo,
 >;
+
+/// V2g: a `galactus_drill` episode ends on a save or a clear (goals end through `OnGoalCondition`).
+#[derive(Default)]
+pub struct DrillEnd;
+
+impl rlgymppo_utils::rlgym::Terminal<SharedInfo> for DrillEnd {
+    fn reset(&mut self, _initial_state: &GameState, _shared_info: &mut SharedInfo) {}
+    fn is_terminal(&mut self, _state: &GameState, shared_info: &mut SharedInfo) -> bool {
+        shared_info.drill_terminal()
+    }
+}
+
+/// `NO_TOUCH_TIMEOUT_S = 30`, plus the V2g drill timeout (`galactus_drill` `timeout_s`, ~4 s).
+#[derive(Default)]
+pub struct BotTruncate(NoTouchCondition<NO_TOUCH_TICKS>);
+
+impl rlgymppo_utils::rlgym::Truncate<SharedInfo> for BotTruncate {
+    fn reset(&mut self, initial_state: &GameState, shared_info: &mut SharedInfo) {
+        rlgymppo_utils::rlgym::Truncate::<SharedInfo>::reset(&mut self.0, initial_state, shared_info);
+    }
+    fn should_truncate(&mut self, state: &GameState, shared_info: &mut SharedInfo) -> bool {
+        // Both run every step (the no-touch counter must see every state).
+        let no_touch = rlgymppo_utils::rlgym::Truncate::<SharedInfo>::should_truncate(&mut self.0, state, shared_info);
+        no_touch || shared_info.drill_timed_out()
+    }
+}
 
 /// An Octane arena (1v1, or [`crate::obs::team_size`] per team) with the configured rewards and reset mix
 /// (see [`crate::setters`]; [`crate::setters::default_mix`] is the old fixed one).
@@ -531,8 +608,8 @@ pub fn create_env_sized(rewards: &RewardConfig, setters: &[WeightedSetter], per_
         V2DefaultObs::default(),
         LookupNoMask::default(),
         rewards.build(),
-        any_terminal![OnGoalCondition, GameEndedCondition<GAME_TICKS>],
-        NoTouchCondition::default(),
+        any_terminal![OnGoalCondition, GameEndedCondition<GAME_TICKS>, DrillEnd],
+        BotTruncate::default(),
         SharedInfo::default(),
     )
 }
@@ -583,7 +660,6 @@ mod tests {
             late.air_time_since_jump = 1.3;
             assert!(!wants_release(&held(), &dodge(), &late), "flip window over");
         }
-
     }
 
     /// V2 dash macro on a real arena: jump held for one 8-tick step, then "jump + forward" for the next. Without the

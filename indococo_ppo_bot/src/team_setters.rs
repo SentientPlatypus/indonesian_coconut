@@ -1709,5 +1709,47 @@ mod v2d_setter_tests {
         assert_eq!(r.weights.air_dribble_carry, o.weights.air_dribble_carry);
         assert_eq!(r.weights.goal, o.weights.goal);
     }
+
+    /// V2g templates: chain setters 0.20 with Emmett's split + chain_seed 0.10, the two Galactus drills only in
+    /// frozen-opponent rollouts (weight 0, opp_weights 0.07), everything else as train_v2f.toml; v2g.toml = v2f.toml with
+    /// the link bonus 1.0 and no chain-dash pay inside the drills.
+    #[test]
+    fn v2g_templates() {
+        let fill = |t: &str| {
+            let mut text = t.to_string();
+            for (k, v) in [("@RUN@", "/tmp/x"), ("@ITERATIONS@", "1"), ("@WARM@", "0"), ("@HOLD@", "0"), ("@KEEP@", "3")] {
+                text = text.replace(k, v);
+            }
+            text
+        };
+        let parse = |t: &str| -> Vec<crate::setters::WeightedSetter> {
+            let v: toml::Value = toml::from_str(&fill(t)).expect("train toml");
+            v["state_setters"].clone().try_into().expect("state_setters")
+        };
+        let new = parse(include_str!("../experiments/train_v2g.toml"));
+        let old = parse(include_str!("../experiments/train_v2f.toml"));
+        let w = |l: &[crate::setters::WeightedSetter], k: &str| l.iter().filter(|s| s.kind.label() == k).map(|s| s.weight).sum::<f32>();
+        assert!((w(&new, "chain_dash") + w(&new, "chain_seed") - 0.20).abs() < 1e-6);
+        assert!((w(&new, "chain_seed") - 0.10).abs() < 1e-6);
+        let total: f32 = new.iter().map(|s| s.weight).sum();
+        assert!((total - 1.01).abs() < 1e-5, "{total}");
+        for k in ["kickoff", "aerial_defense", "air_dribble_roof", "two_v_one", "replay", "recovery", "demo_threat", "reset_shot"] {
+            assert!((w(&new, k) - w(&old, k)).abs() < 1e-6, "{k} changed");
+        }
+        let drills: Vec<_> = new.iter().filter(|s| s.kind.label() == "galactus_drill").collect();
+        assert_eq!(drills.len(), 2);
+        for d in &drills {
+            assert_eq!(d.effective_weight(1, None), 0.0, "no drill in self-play");
+            for o in ["past", "TM13", "TM3_final"] {
+                assert!((d.effective_weight(2, Some(o)) - 0.07).abs() < 1e-6, "{o}");
+            }
+        }
+        let r: crate::rewards::RewardConfig = toml::from_str(include_str!("../experiments/v2g.toml")).expect("v2g.toml");
+        let f: crate::rewards::RewardConfig = toml::from_str(include_str!("../experiments/v2f.toml")).expect("v2f.toml");
+        assert_eq!(r.weights.chain_dash, 80.0);
+        assert_eq!((r.chain_dash.v2f_link_bonus, r.chain_dash.v2f_link_bonus_cap, r.chain_dash.v2f_clawback_drop), (1.0, 6.0, 200.0));
+        assert_eq!(r.setter_scale["galactus_drill"]["chain_dash"], 0.0, "no dash pay in the drills");
+        assert_eq!((r.weights.goal, r.weights.air_dribble_carry), (f.weights.goal, f.weights.air_dribble_carry));
+    }
 }
 
