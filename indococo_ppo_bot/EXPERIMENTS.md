@@ -5931,3 +5931,49 @@ Findings (V2g; V2d is within noise of it):
 - A links pop off (max z > 40 before landing) 32% / 53% / 54% in 1v1 / 2v2 / 3v3 (n 28 / 34 / 54), vs Titan 5.5% (all links), 0.27% mid-chain.
 - Press |roll| p50 in A 4-6.5 deg (Titan 17.5), V2d 4-10.
 Caveat: pop12 is 12 physics ticks (0.1 s); Titan's numbers use 12 frames at 30 Hz (= 48 ticks, `pop48`).
+
+## V2g A links, hop pay, V2g2 staging (2026-12-07, Emmett's next steps)
+
+**A-link counter** (`dodge_split.rs`, analysis / V2g2 eval binaries; old tick-link counter kept beside it). A link = a
+bucket-A dodge (floor pose within 0.60 s of a floor landing) with no jump since that landing. Bug found and fixed while
+building it: RocketSim raises `has_jumped` together with `has_flipped` on the press tick of a rock (2-wheel, no jump)
+dodge, so a jump is a `has_jumped` edge on a tick without a dodge start (421a7ac). A chain = armed landing of a non-A-link
+dodge, extended by each A link whose landing re-arms; mean length = (starts + links) / starts.
+
+V2d v2d_74841M re-baseline vs TM13 (side A, 1000 / 600 / 400 games, `v2g_ana/out5/`, first row of
+`exp_V2g/logs/alinks.jsonl`):
+
+| mode | games | win | A links | A links / car-min | A-chain starts | mean A-chain len | hist 1,2,3,4,5 | old tick links / car-min |
+|---|---|---|---|---|---|---|---|---|
+| 1v1 | 1000 | 0.769 | 36 | 0.125 | 875 | 1.033 | 850, 21, 4, 0, 0 | 0.322 |
+| 2v2 | 600 | 0.662 | 76 | 0.108 | 5217 | 1.010 | 5177, 33, 4, 2, 1 | 0.381 |
+| 3v3 | 400 | 0.605 | 107 | 0.120 | 7778 | 1.009 | 7714, 55, 9, 0, 0 | 0.373 |
+| pooled | | | 219 | **0.116** | 13870 | 1.011 | | |
+
+Gates (watcher, pooled over modes): +0.5B A links/car-min >= 2x = 0.232; +1B >= 3x = 0.349 and mean A-chain >= 1.5.
+V2g 75,161.9M (watcher, 8 threads): pooled 0.083 (0.72x V2d), mean A-chain 1.008; a 4-thread rerun of the same
+checkpoint gave 0.096 / 0.119 / 0.101 per mode (noise at these counts is ~±20%).
+
+**Hop pay** (`INDOCOCO_HOP_PAY=1`: the run's chain_dash tracker per tick on the trace; a link "jumped" if a ground jump
+came after its floor landing). Tracker links (V2g chain_dash, 0.3 s window) and how many had a jump since the landing:
+
+| ckpt | mode | tracker links | jumped | jumped paid | pay jumped | no-jump paid | pay no-jump |
+|---|---|---|---|---|---|---|---|
+| V2d 74841M | 1v1 / 2v2 / 3v3 | 88 / 306 / 521 | 1 / 1 / 2 | 1 / 1 / 2 | 1.00 / 1.00 / 1.18 | 47 / 123 / 181 | 36.5 / 78.3 / 113.7 |
+| V2g 75161.9M | 1v1 / 2v2 / 3v3 | 78 / 258 / 585 | 0 / 0 / 2 | 0 / 0 / 2 | 0 / 0 / 1.58 | 44 / 99 / 204 | 31.8 / 64.0 / 121.1 |
+
+So jump-then-dodge hops get ~1% of chain link pay (0.4% of links). Real-sim test `chain_stage0::hop_physics`
+(`INDOCOCO_V2E_CHAIN=1 cargo test --release --features train,ripple --lib chain_stage0::hop_physics -- --nocapture`):
+a car at 1000 uu/s jumps and presses jump + forward 2-8 ticks later (1-7 release ticks), three hops in a row, 6 ticks
+after each floor landing: the 1- and 2-release-tick presses do not dodge at all (>= 3 wheels still down for 5 ticks after
+the jump); every dodge that does start is airborne (0 floor wheels): 0 tracker links, 0 pay, 0 bonus in every case.
+Control: Titan `land` seeds re-dodged from 2 wheels, no jump: 1341 links, pay 369.3 (V2g) / 300.3 (V2g2 with the z-40
+hold). **Decision: no (3a)**. The first (3a) draft read decision-end `has_jumped` and was dropped: rock dodges set it, so
+it refused real links (1341 -> 352 links in the control; 6-18 of the real tracker links per mode had it set at the end).
+
+**V2g2 staged** (`experiments/v2g2.toml`, `train_v2g2.toml`, `v2g2_launch.sh`; `v2g_launch.sh` gains `ORIGIN`,
+`ANCHOR_CK`, `BASE_SRC`, defaults = V2g). (3b) `v2g2_bonus_max_z = 40`: the 2nd+ link flat bonus settles only at a floor
+landing / floor-pose dodge with decision-end z <= 40 since the link's dodge (unit test
+`v2g2_bonus_held_until_down_without_pop`). Link pay window 0.3 s, everything else V2g. Source `/opt/dlami/nvme/v2/v2g2_src`
+(= repo), binaries `/opt/dlami/nvme/v2/v2g2_bin/indococo-train` (cuda, md5 dda0453b) and `indococo-train-eval` (cpu,
+fd2eeb5c).
