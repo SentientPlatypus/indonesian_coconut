@@ -4882,6 +4882,9 @@ struct HopRec {
     jumped_end: bool,
     /// Floor wheels at the dodge tick.
     floor_wheels: u32,
+    /// The dodge split's call on the same dodge (its press within 1 tick): 0 none (z >= 150 or no match), 1 bucket B,
+    /// 2 bucket A with a jump since the landing, 3 A link.
+    split: u8,
     pay: f64,
 }
 
@@ -4910,7 +4913,7 @@ fn hop_params() -> Option<indococo_bot::rewards::chain_dash::ChainDashParams> {
 
 /// One decision of [`Hop`]: the 8 trace ticks fed one at a time (same per-tick logic as training's batch call), the
 /// jump edges `jt[k][car]` from the arena. Links / pay go to `recs[side]`.
-fn hop_step(h: &mut Hop, arena: &rlgymppo::rlgym::rocketsim::Arena, view: &StateView, jt: &[Vec<(bool, bool)>], sides: &[usize], recs: &mut [Vec<HopRec>; 2], unattr: &mut [f64; 2]) {
+fn hop_step(h: &mut Hop, arena: &rlgymppo::rlgym::rocketsim::Arena, view: &StateView, jt: &[Vec<(bool, bool, u8)>], sides: &[usize], recs: &mut [Vec<HopRec>; 2], unattr: &mut [f64; 2]) {
     use indococo_bot::rewards::chain_dash::samples_from_trace;
     let v2e = indococo_bot::v2e::V2eStep::from_arena(arena);
     let n = view.cars.len();
@@ -4933,7 +4936,7 @@ fn hop_step(h: &mut Hop, arena: &rlgymppo::rlgym::rocketsim::Arena, view: &State
             }
             // a jump = has_jumped rising without has_flipped rising on the same tick (RocketSim raises both on a
             // rock dodge's press tick)
-            let (hj, hf) = jt[k][i];
+            let (hj, hf, _) = jt[k][i];
             if hj && !c.prev_has_jumped && !(hf && !c.prev_has_flipped) {
                 c.jumped = true;
             }
@@ -4946,14 +4949,15 @@ fn hop_step(h: &mut Hop, arena: &rlgymppo::rlgym::rocketsim::Arena, view: &State
             if pays[i].dodged {
                 let after = h.tracker.v2e_chain_links(i);
                 c.open = if after > 0 && after == before[i] + 1 {
-                    recs[sides[i]].push(HopRec { jumped: c.jumped, jumped_end: view.cars[i].has_jumped, floor_wheels: fw[i][k], pay: 0.0 });
+                    let split = [k, k.saturating_sub(1), (k + 1).min(7)].iter().map(|&j| jt[j][i].2).find(|&x| x > 0).unwrap_or(0);
+                    recs[sides[i]].push(HopRec { jumped: c.jumped, jumped_end: view.cars[i].has_jumped, floor_wheels: fw[i][k], split, pay: 0.0 });
                     Some(recs[sides[i]].len() - 1)
                 } else {
                     None
                 };
             }
             c.prev_floor = s.on_floor;
-            (c.prev_has_jumped, c.prev_has_flipped) = jt[k][i];
+            (c.prev_has_jumped, c.prev_has_flipped) = (jt[k][i].0, jt[k][i].1);
         }
     }
 }
@@ -4973,6 +4977,11 @@ fn hop_report(r: &[HopRec], unattr: f64) -> serde_json::Value {
             "jumped_end0": cnt(&|x| x.jumped && !x.jumped_end), "jumped_end1": cnt(&|x| x.jumped && x.jumped_end)},
         "floor_wheels_at_dodge_0_4": {"nojump": fw[0], "jumped": fw[1]},
         "pay_unattributed": unattr,
+        // the same dodges by the dodge split's call: none (z >= 150 / unmatched), B, A with a jump, A link
+        "by_split": (["none", "B", "A_jumped", "A_link"].iter().enumerate().map(|(c, n)| (n.to_string(), serde_json::json!({
+            "links": cnt(&|x| x.split as usize == c), "paid": cnt(&|x| x.split as usize == c && x.pay > 0.0),
+            "pay": sum(&|x| x.split as usize == c), "nojump_pay": sum(&|x| x.split as usize == c && !x.jumped),
+        }))).collect::<serde_json::Map<_, _>>()),
     })
 }
 
@@ -5073,16 +5082,21 @@ fn h2h_worker(mix: &[WeightedSetter], a: &Path, b: &Path, games: usize, seed: u6
             }).collect();
             let sides: Vec<usize> = g.prev.cars.iter().map(|c| usize::from(c.team != g.a_team)).collect();
             let (tl, tkr, sp) = (&mut g.tick, &mut tk, &mut g.split);
-            let mut jt: Vec<Vec<(bool, bool)>> = Vec::with_capacity(8);
+            let mut jt: Vec<Vec<(bool, bool, u8)>> = Vec::with_capacity(8);
             let res = indococo_bot::env::step_env_ticks(&mut g.env, &g.state, &acts, |arena| {
-                jt.push((0..tl.len()).map(|i| (arena.get_car_state(i).has_jumped, arena.get_car_state(i).has_flipped)).collect());
+                let mut row: Vec<(bool, bool, u8)> = (0..tl.len()).map(|i| (arena.get_car_state(i).has_jumped, arena.get_car_state(i).has_flipped, 0)).collect();
                 for (i, t) in tl.iter_mut().enumerate() {
                     let st = arena.get_car_state(i);
                     let w = st.wheels_with_contact().iter().filter(|x| x.is_some()).count();
                     let e = t.tick(st.has_flipped, w, st.phys.pos.z, (st.flip_rel_torque.x, st.flip_rel_torque.y));
                     indococo_bot::h2h_counters::tick_link_add(tkr, sides[i], e);
+                    let n0 = sp[i].recs.len();
                     sp[i].tick(dodge_pose(arena, i));
+                    if let Some(r) = sp[i].recs.get(n0) {
+                        row[i].2 = if r.alink { 3 } else if r.bucket_a { 2 } else { 1 };
+                    }
                 }
+                jt.push(row);
             });
             let view = g.env.get_shared_info().view(&res.state);
             if let (Some(h), false) = (g.hop.as_mut(), res.is_terminal || res.truncated) {
