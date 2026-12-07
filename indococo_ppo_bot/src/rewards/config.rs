@@ -1479,6 +1479,18 @@ mod extends_tests {
         assert!(c.build().terms.iter().any(|t| t.name == "chain_dash"));
     }
 
+    /// V2g2 = v2g.toml + the z-40 bonus hold only.
+    #[test]
+    fn v2g2_is_v2g_plus_bonus_hold() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("experiments");
+        let c = RewardConfig::from_file(&dir.join("v2g2.toml")).unwrap();
+        let g = RewardConfig::from_file(&dir.join("v2g.toml")).unwrap();
+        assert_eq!(c.chain_dash, super::ChainDashParams { v2g2_bonus_max_z: 40.0, ..g.chain_dash.clone() });
+        assert_eq!((c.chain_dash.v2f_link_bonus, c.chain_dash.v2e_link_window_s), (1.0, 0.3));
+        assert_eq!(serde_json::to_value(&c.weights).unwrap(), serde_json::to_value(&g.weights).unwrap());
+        assert!(c.build().terms.iter().any(|t| t.name == "chain_dash"));
+    }
+
     /// V2c: role terms back (none fading), Titan-style demos, small chain bonus; builds.
     #[test]
     fn v2c_roles_demos_chain() {

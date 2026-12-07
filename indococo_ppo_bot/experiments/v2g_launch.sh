@@ -95,7 +95,7 @@ if ! ls $X/checkpoints 2>/dev/null | grep -qE '^[0-9]+$'; then
   cp -r $C/experiments $C/config $X/cfg/; cp $B0 $X/indococo-train; cp $BE0 $X/indococo-train-eval
   mkdir -p $X/checkpoints/$INIT; cp $START_CK/actor.bpk $START_CK/critic.bpk $X/checkpoints/$INIT/
   sed -E "s/^cumulative_timesteps = .*/cumulative_timesteps = $START/" $START_CK/stats.toml > $X/checkpoints/$INIT/stats.toml
-  cp $START_CK/actor.bpk $X/anchor/; cp $TM13/actor.bpk $X/opponents/TM13/; cp $TM3/actor.bpk $X/opponents/TM3_final/
+  cp ${ANCHOR_CK:-$START_CK}/actor.bpk $X/anchor/; cp $TM13/actor.bpk $X/opponents/TM13/; cp $TM3/actor.bpk $X/opponents/TM3_final/
   if [[ $INDOCOCO_V2E_OBS == 1 ]]; then
     # 270 -> 348: zero rows for the new input columns (actor + critic); widen-v2e verifies the first-layer rows
     # (WIDEN_V2E line, actor_first_layer_exact / critic_first_layer_exact) and the logit / value parity.
@@ -108,14 +108,18 @@ if ! ls $X/checkpoints 2>/dev/null | grep -qE '^[0-9]+$'; then
     ( cd "$MESH_REPO" && nice -n 19 $B0 widen-v2e $X/anchor_src $X/anchor_v2e ) >> $X/logs/widen_v2e.log 2>&1 || die "widen-v2e anchor failed"
     cp $X/anchor_v2e/actor.bpk $X/anchor/
   fi
+  if [[ -n ${BASE_SRC:-} ]]; then cp $BASE_SRC $X/logs/v2d_flip_baseline.json || die "BASE_SRC $BASE_SRC"; fi
   if [[ -n $V2B ]]; then mkdir -p $X/opponents/${OPP2_NAME}_eval; cp $V2B/actor.bpk $V2B/stats.toml $X/opponents/${OPP2_NAME}_eval/; fi
   echo "$START_CK $START" > $X/START
-  log "V2 start from $START_CK ($START); anchor = its actor; opponents TM13 + TM3_final"
+  log "V2 start from $START_CK ($START); anchor = ${ANCHOR_CK:-$START_CK} actor; opponents TM13 + TM3_final"
 fi
 CFG=${CFG:-$X/cfg}; B=${B_RUN:-$X/indococo-train}; BE=${BE_RUN:-$X/indococo-train-eval}
 [[ -x $B && -x $BE && -s $CFG/experiments/$TRAIN_TMPL && -s $CFG/experiments/$REWARD_TMPL ]] || die "missing $B / $BE / $CFG templates"
-read _ START0 < $X/START; END=$((START0 + STEPS))
-printf 'extends = "%s"\n[team]\nspirit_origin = %s.0\n' "$CFG/experiments/$REWARD_TMPL" "$START0" > $X/v2_rewards.toml
+read _ START0 < $X/START
+# V2g2: ORIGIN = the parent run's start (a branch keeps its end, lr hold, KL anchor decay, team spirit and gate ages);
+# default START0 (V2g behaviour). WARM_REL stays relative to this run's own start.
+O=${ORIGIN:-$START0}; END=$((O + STEPS))
+printf 'extends = "%s"\n[team]\nspirit_origin = %s.0\n' "$CFG/experiments/$REWARD_TMPL" "$O" > $X/v2_rewards.toml
 sim_env() {
   unset RLGYMPPO_SIM_BACKEND RLGYMPPO_RGPU KWI45_SHARE_MESH KWI47_NOLOCK KWI47_PIN KWI47_ONE_GROUP KWI47_STREAM KWI47_NOEVENTS
   case $V2_SIM in
@@ -124,7 +128,7 @@ sim_env() {
       export RLGYMPPO_SIM_BACKEND=$V2_SIM RLGYMPPO_RGPU=1 KWI45_SHARE_MESH=1 KWI47_NOLOCK=1 KWI47_PIN=1 KWI47_ONE_GROUP=1 KWI47_STREAM=1 KWI47_NOEVENTS=1 ;;
     *) die "V2_SIM=$V2_SIM" ;;
   esac
-  export RLGYMPPO_KL_ANCHOR=$X/anchor/actor.bpk RLGYMPPO_KL_ANCHOR_COEF=$KL_COEF RLGYMPPO_KL_ANCHOR_T0=$((START0 + KL_HOLD)) RLGYMPPO_KL_ANCHOR_HALF_LIFE=$KL_HALF
+  export RLGYMPPO_KL_ANCHOR=$X/anchor/actor.bpk RLGYMPPO_KL_ANCHOR_COEF=$KL_COEF RLGYMPPO_KL_ANCHOR_T0=$((O + KL_HOLD)) RLGYMPPO_KL_ANCHOR_HALF_LIFE=$KL_HALF
 }
 h2h() { # n a b games
   ( cd "$MESH_REPO" && unset RLGYMPPO_SIM_BACKEND RLGYMPPO_RGPU && export INDOCOCO_V2E_OBS_AUG=0 && INDOCOCO_TEAM_SIZE=$1 H2H_REWARD_CONFIG=$X/v2_rewards.toml nice -n 19 "$BE" h2h "$2" "$3" "$4" "$EV_THREADS" 2>>$X/logs/eval_fail.log | tail -1 ); }
@@ -214,7 +218,7 @@ while :; do
   f=$(free_gb /opt/dlami/nvme); (( f >= MIN_FREE_GB )) || die "low disk: nvme ${f}G < ${MIN_FREE_GB}G"
   stop=$(( now + CHUNK )); (( stop > END )) && stop=$END
   left=$(( (stop - now + TPI - 1) / TPI ))
-  sed -e "s|@RUN@|$X|g" -e "s|@ITERATIONS@|$left|" -e "s|@WARM@|$((START0 + WARM_REL))|" -e "s|@HOLD@|$((START0 + HOLDREL))|" -e "s|@KEEP@|$KEEP|" \
+  sed -e "s|@RUN@|$X|g" -e "s|@ITERATIONS@|$left|" -e "s|@WARM@|$((START0 + WARM_REL))|" -e "s|@HOLD@|$((O + HOLDREL))|" -e "s|@KEEP@|$KEEP|" \
       $CFG/experiments/$TRAIN_TMPL > $X/train_v2.toml
   grep -qE '^epochs = 1$' $X/train_v2.toml || die "epochs != 1"
   ! grep -qE '^[a-z_]*bf16 = true' $X/train_v2.toml || die "bf16 on"
@@ -259,9 +263,9 @@ PY
   [[ -n $ds ]] && row="${row%\}},${ds#\{}"
   echo "$row" >> $X/logs/mid.jsonl
   log "V2 chunk done at $now"
-  if (( (now - START0) / GUARD_EVERY > $(cat $X/logs/guard_last 2>/dev/null || echo 0) )); then
-    echo $(( (now - START0) / GUARD_EVERY )) > $X/logs/guard_last
-    cg=$(chain_gate "$row" $((now - START0))); log "V2g chain gates: $cg"
+  if (( (now - O) / GUARD_EVERY > $(cat $X/logs/guard_last 2>/dev/null || echo 0) )); then
+    echo $(( (now - O) / GUARD_EVERY )) > $X/logs/guard_last
+    cg=$(chain_gate "$row" $((now - O))); log "V2g chain gates: $cg"
     [[ $cg == fail* ]] && echo $(( $(cat $X/logs/chain_gate_fails 2>/dev/null || echo 0) + 1 )) > $X/logs/chain_gate_fails
     g=$(gate "$row"); log "V2g guardrails: $g"
     if [[ $g == fail* ]]; then
