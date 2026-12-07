@@ -140,13 +140,18 @@ binary embeds the meshes.
   `sim.rs`; `GDRILL_PASSIVE=1` / `GDRILL_ATTACKER=playback` for the port validation). Drills run only in frozen-opponent
   rollouts (`weight = 0`, `opp_weights`). Limits: the fullgpu backend computes rewards on the GPU (no drill bonus); a
   Galactus *league* opponent is not possible on the rgpu batch backend (it asserts no external opponents).
-- *chain_seed* (`src/chain_seed.rs`): cars 0 / 1 spawn as a just-landed Titan dash (`assets/chain_seed/titan_land.csv`,
-  1500 replay landings: speed, height, spin), nose down 6-16 deg, spin clamped to 4 rad/s, flip left, front wheels
-  down (`set_contact_flags(false, [front])`), aimed at the ball.
-- *Stage 0* (`src/chain_stage0.rs`, test-only): Titan seeds on the RocketGPU compat arena, stepped like the trainer
-  (8-tick steps, V2 1-tick release, optional kernel link trigger), four step schedules plus a per-tick greedy sweep;
-  tick-exact link truth (dodge -> floor landing <= 30 ticks, next dodge <= 36 ticks after the landing) and Chiefs'
-  `ReplayProxyDash` per step. Gate G0: links per armed landing >= 0.7, median gap <= 24 ticks, >= 4 links from 1400.
+- *chain_seed* (`src/chain_seed.rs`): cars 0 / 1 spawn in a Titan chain-link pose (Chiefs' link `land` rows,
+  `assets/chain_seed/titan_link_seeds.csv`: full replay orientation rocked onto two wheels, z 26-30, speed, spin),
+  turned toward the ball; jump / flip flags and timers clear; no wheel contacts written (the first tick computes them).
+  A Titan link is dodge-only: a jump + direction press with < 3 wheels down flips straight from that pose.
+- *Stage 0* (`src/chain_stage0.rs`; `pub` under `train` for the cross-check): the link seeds on the RocketGPU compat
+  arena, stepped like the trainer (8-tick steps, the deploy macro's V2 1-tick release, optional kernel link trigger).
+  Schedules Alternate / Cycle3 / Hold, `Oracle` (ts8: press on steps that start in the link pose) and `TickOracle`
+  (120 Hz physics bound). `Truth` per tick: dodge = `has_flipped` rising; armed = a landing (>= 3 wheels, z < 40)
+  <= 30 ticks after its dodge; link = the next dodge <= 36 ticks after an armed landing (ReplayProxyDash's rule at tick
+  resolution); wavedash link = also lands as a dash. Gate G0: links per armed landing >= 0.7, median gap <= 24 ticks,
+  median chain >= 4 at 1400 uu/s (reported for both link kinds). `indococo-train chain-crosscheck <ckpt> <episodes>
+  [team size]` scores self-play per tick with `Truth` next to the per-step proxy.
 
 **V2e (staged, not launched; DESIGN.md "V2e staged").** V2d plus, behind env toggles that default off:
 `INDOCOCO_V2E_OBS=1` appends 78 obs columns after the 270 block (per car x 6 slots: 4 wheel contact bits, 4 suspension

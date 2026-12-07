@@ -5819,3 +5819,58 @@ Clears: 0 in every run. Port validation (passive defender, 304 episodes): conced
 0.526, double tap 0.697 / 0.589; attack hit minus recorded hit p50 +0.10 s (musty, 60% within 0.15 s) and +0.03 s
 (double tap, 78%) for the port, +0.03 / 0.00 s for the playback. Throughput (CPU, 8 envs): 2.9k env steps/s with the
 port, 3.2k with playback (port ~10-15% per drill step; drills are ~6% of episode starts: 0.14 of 1.15 setter weight in the 50% frozen-opponent games, ~4 s each).
+
+## V2g Stage 0 redo: scorer fix, dodge-only Titan link seeds (2026-12-07, ~02:00-03:00 ET)
+
+**What was wrong with the first Stage 0 (all 0.000).**
+1. *Scorer.* It armed the link window on ANY landing after a dodge (including 0.6 s floats) and counted a link only if
+   the next dodge itself landed within 30 ticks. Chiefs' `ReplayProxyDash` (the h2h counter) arms only on a dash
+   (dodge -> floor <= 0.25 s) and counts any dodge within 0.3 s of it. Cycle3's 95 proxy links were proxy dashes followed
+   by a ground hop + dodge (jump held 8 ticks, dodge at z ~45, then a 0.5 s float): links by the proxy, not by the
+   strict rule. Fixed: `Truth` + `score` arm on dash landings and count proxy-rule links, and report "wavedash links"
+   (the link also lands as a dash) separately.
+2. *Seeds.* The `titan_land` seeds were nose-down only (the replay roll was dropped) and spawned on the floor with
+   `has_flipped`; RocketGPU state sets read contacts from the written flags (`refresh_car_contacts` is a no-op). Fixed
+   to a falling spawn first (Emmett): it lands at tick ~7 and then settles on four wheels for good, so the link pose
+   (< 3 wheels, flags clear) never appears and Oracle never presses (tick trace below).
+3. *Controller model.* Chiefs (`titan_link_controls.md`): a Titan link is dodge-only (no jump in 98.9% of 11,995 links),
+   from a rocked two-wheel pose (z 26-30, |roll| ~17 deg). New seeds: Chiefs' link `land` / `pre` rows with the full
+   orientation; after one tick 1256 / 1488 `pre` seeds and 757 / 1488 `land` seeds sit on 2 wheels, 3 / 30 on 4.
+
+**Tick trace, one Oracle attempt** (`pre` seed 0, TickOracle; `trace3.log` on EC2): t0 z 29.3, 2 wheels, flags clear ->
+t1 dodge (dodge-only link) -> t7 lands (3 wheels, flags reset) -> t11 rocks back to 2 wheels -> t12 second dodge-only
+link (5 ticks after landing) -> the car does NOT skid: with 2 wheels still in contact vz climbs +7 -> +357 uu/s over
+16 ticks and it flies to z 133 (dodge torque pivoting it on the front wheels), so that link is not a dash and the chain
+ends. That launch is where most chains break.
+
+**Cross-check on V2d self-play** (`chain-crosscheck`, v2d_74841M vs itself, 40 kickoff episodes per mode, per-tick
+`Truth` vs per-step proxy): 1v1 proxy 7 links / 118 dashes (0.20 links/car-min), truth 13 links (0.37/car-min), 7 / 7
+proxy links matched by a truth link; 2v2 proxy 36 links (0.36/car-min), truth 41 (0.41/car-min), 33 / 36 matched. Wavedash
+links only 1 / 13 and 4 / 41: V2d's "chains" are single links (dash, then any dodge ~30 ticks later). Chained links
+(gap counted) 1 per mode.
+
+**Stage 0 after the fix** (1488 seeds per row set, 3 s, deploy macro, trigger off; "links" = proxy rule, "wd" = wavedash
+links, per armed landing; median gap in ticks; chain = median longest chain at 1400 uu/s; G0 FAIL for all):
+
+| seeds | schedule | links | wd | gap | chain | best |
+|---|---|---|---|---|---|---|
+| pre | Alternate | 1.000 | 0.422 | 16 | 2 | 4 |
+| pre | Cycle3 | 0.997 | 0.247 | 33 | 1 | 4 |
+| pre | Hold | 0.875 | 0.436 | 17 | 1 | 4 |
+| pre | Oracle (ts8) | 0.861 | 0.451 | 16 | 2 | 3 |
+| pre | TickOracle (120 Hz) | 0.878 | 0.472 | 10 | 2 | 4 |
+| land | Alternate | 1.000 | 0.204 | 16 | 1 | 4 |
+| land | Cycle3 | 0.998 | 0.329 | 24 | 1 | 4 |
+| land | Hold | 0.937 | 0.214 | 17 | 1 | 3 |
+| land | Oracle (ts8) | 0.884 | 0.362 | 16 | 1 | 3 |
+| land | TickOracle (120 Hz) | 0.906 | 0.395 | 10 | 1 | 3 |
+
+Directions are the seed's next-dodge torque (roll sign flipped each dodge). Forced directions, TickOracle pre / land:
+forward wd 0.25 / 0.11, forward-diagonal 0.35 / 0.25, side 0.55 / 0.57 (links 0.67 / 0.73, best chain 4). Kernel trigger on
+(V2f2 rule): identical to off within 0.01. Proxy at 8-tick sampling sees only 10-25% of the tick-truth dash landings in
+these chains (short landings between 2-wheel rocks), so per-step h2h chain counts undercount Titan-style chains.
+
+**Reading.** The ts8 deploy macro is not the limit: Oracle (press at steps that start in the link pose; a fresh press is a
+tick-0 rising edge) gets 95-98% of TickOracle, and the trigger adds nothing. The limit is the RocketGPU response to a
+dodge-only flip from the two-wheel pose: about half the link dodges launch the car instead of skidding into a dash, so
+chains stop at 1-2. G0 (median chain >= 4) fails for every schedule including the 120 Hz bound.
