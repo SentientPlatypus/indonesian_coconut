@@ -2249,6 +2249,12 @@ fn main() {
             arg(2).parse().expect("rows"),
             arg(3).parse().expect("iters"),
         ),
+        "popoff" => popoff(
+            Path::new(arg(1)),
+            arg(2).parse().expect("episodes"),
+            arg(3),
+            args.get(4).map_or(1, |t| t.parse().expect("team size")),
+        ),
         "chain-crosscheck" => chain_crosscheck(
             Path::new(arg(1)),
             arg(2).parse().expect("episodes"),
@@ -2357,6 +2363,175 @@ fn gal_kickoff_seed(seed: u64, gid: usize) -> u64 {
 /// GDRILL_ATTACKER=playback the whole recorded path). GDRILL_PASSIVE=1 = defender sends no input (the port validation:
 /// does the attack still land / score). Prints one JSON line: Drill/* rates (mean over episodes), per spot concede,
 /// attack-hit timing vs the recorded hit, env steps / s.
+/// V2g pop-off check (Emmett / Chiefs, 2026-12-07): `ckpt` self-play from `setter` (`kickoff` | `chain_seed`), greedy +
+/// 3% random, deploy macro as h2h. Every dodge below z 150 from the rocked pose (1-2 wheels at the press tick, z < 40)
+/// is logged with the press-tick pose (pre-tick wheels, per-wheel suspension compression, z, vz, roll, roll rate, pitch)
+/// and its outcome: pop-off = max z > 40 within 12 ticks, cut at the next dodge. Links use the per-tick truth
+/// (h2h_counters::TickLink); a link is `seeded` while its chain runs unbroken from a chain_seed spawn (cars 0 / 1; the
+/// spawn counts as an armed landing), `mid` when the next dodge is a link too. Also the spawn pose after 0-3 ticks.
+fn popoff(ckpt: &Path, episodes: usize, setter: &str, team_size: usize) {
+    use indococo_bot::h2h_counters::{TICK_LAND_MAX, TICK_LINK_MAX};
+    init_from_default(true).expect("load collision meshes");
+    let kind = match setter {
+        "kickoff" => indococo_bot::setters::SetterKind::Kickoff,
+        "chain_seed" => indococo_bot::setters::SetterKind::ChainSeed(Default::default()),
+        _ => panic!("setter kickoff | chain_seed"),
+    };
+    let mix = vec![WeightedSetter { opp_weights: Default::default(), mode_weights: Default::default(), weight: 1.0, kind }];
+    let dev = Device::flex();
+    let na = load_actor(ckpt, &dev);
+    let mut nrng = SmallRng::seed_from_u64(4243);
+    #[derive(Clone, Copy, Default)]
+    struct Pose { w: usize, susp: [f32; 4], z: f32, vz: f32, roll: f32, roll_rate: f32, pitch: f32 }
+    #[derive(Clone)]
+    struct Ev { pose: Pose, link: bool, seeded: bool, mid: bool, max_z: f32, ticks: usize, done: bool }
+    // shortcut: a link's "mid" flag only looks one dodge ahead (the next dodge links to it); fine for pop-off rates.
+    #[derive(Default, Clone)]
+    struct Car { prev_flipped: bool, dodge_air: bool, t: u64, dodge: Option<(u64, bool)>, armed: Option<u64>, chain_seeded: bool, open: Option<usize>, last_ev: Option<usize> }
+    let pose = |arena: &rlgymppo::rlgym::rocketsim::Arena, v2e: &[rlgymppo::rlgym::rocketsim::ffi::RgV2eCar], i: usize| -> Pose {
+        let st = arena.get_car_state(i);
+        let m = st.phys.rot_mat;
+        let (f, rt, u) = (m.x_axis, m.y_axis, m.z_axis);
+        let susp = v2e.get(i).map_or([f32::NAN; 4], |c| c.susp_comp_uu);
+        Pose { w: st.wheels_with_contact().iter().filter(|x| x.is_some()).count(), susp, z: st.phys.pos.z, vz: st.phys.vel.z,
+            roll: (-rt.z).atan2(u.z).to_degrees(), roll_rate: st.phys.ang_vel.dot(f), pitch: f.z.clamp(-1.0, 1.0).asin().to_degrees() }
+    };
+    let mut evs: Vec<Ev> = Vec::new();
+    let mut spawn: Vec<Vec<Pose>> = vec![Vec::new(); 4];
+    let mut zero_wheel_presses = 0usize;
+    let tick = indococo_bot::consts::TICK_SKIP as usize;
+    for _ep in 0..episodes {
+        let mut env = indococo_bot::env::create_env_sized(&RewardConfig::default(), &mix, team_size);
+        let (mut state, mut obs, _) = env.reset();
+        let n = state.cars.len();
+        let seeded = setter == "chain_seed";
+        let mut cars: Vec<Car> = (0..n).map(|i| Car { prev_flipped: env.arena.get_car_state(i).has_flipped, armed: (seeded && i < 2).then_some(0),
+            chain_seeded: seeded && i < 2, ..Car::default() }).collect();
+        let mut t_ep = 0usize;
+        for _ in 0..(300 * 15) {
+            let oa: Vec<&Vec<f32>> = obs.iter().collect();
+            let acts: Vec<usize> = argmax_actions(&na, &oa, &dev)
+                .into_iter()
+                .map(|x| if nrng.random_bool(RATES_RANDOM_ACTION) { nrng.random_range(0..N_ACTIONS) } else { x })
+                .collect();
+            env.pre_step(&state, &acts);
+            let rel = if rlgymppo::dash_macro::enabled() { rlgymppo::dash_macro::release(&mut env.arena) } else { Vec::new() };
+            for k in 0..tick {
+                let v2e = env.arena.v2e_cars();
+                let pre: Vec<Pose> = (0..n).map(|i| pose(&env.arena, &v2e, i)).collect();
+                if seeded && t_ep < 4 {
+                    for i in 0..2.min(n) {
+                        spawn[t_ep].push(pre[i]);
+                    }
+                }
+                env.step_physics(1);
+                t_ep += 1;
+                if k == 0 && !rel.is_empty() {
+                    rlgymppo::dash_macro::restore(&mut env.arena, &rel);
+                }
+                for i in 0..n {
+                    let st = *env.arena.get_car_state(i);
+                    let c = &mut cars[i];
+                    c.t += 1;
+                    let z = st.phys.pos.z;
+                    if let Some(e) = c.open {
+                        let ev = &mut evs[e];
+                        ev.max_z = ev.max_z.max(z);
+                        ev.ticks += 1;
+                        if ev.ticks >= 12 {
+                            ev.done = true;
+                            c.open = None;
+                        }
+                    }
+                    let w = st.wheels_with_contact().iter().filter(|x| x.is_some()).count();
+                    if st.has_flipped && !c.prev_flipped {
+                        if let Some(e) = c.open.take() {
+                            evs[e].done = true; // cut at the next dodge
+                        }
+                        if z < 150.0 {
+                            let link = c.armed.is_some_and(|a| c.t - a <= TICK_LINK_MAX);
+                            if !link {
+                                c.chain_seeded = false;
+                            }
+                            // the previous dodge's event is mid-chain when this dodge links to it
+                            if let (true, Some(e)) = (link, c.last_ev) {
+                                evs[e].mid = true;
+                            }
+                            c.last_ev = None;
+                            let p = pre[i];
+                            if p.w == 0 {
+                                zero_wheel_presses += 1;
+                            }
+                            if (1..=2).contains(&p.w) && p.z < 40.0 {
+                                evs.push(Ev { pose: p, link, seeded: link && c.chain_seeded, mid: false, max_z: z, ticks: 0, done: false });
+                                c.open = Some(evs.len() - 1);
+                                c.last_ev = Some(evs.len() - 1);
+                            }
+                            c.dodge = Some((c.t, link));
+                        } else {
+                            c.dodge = None;
+                        }
+                        c.armed = None;
+                    }
+                    c.prev_flipped = st.has_flipped;
+                    if st.has_flipped && w < 3 {
+                        c.dodge_air = true;
+                    }
+                    if c.dodge_air && w >= 3 && z < 40.0 {
+                        c.dodge_air = false;
+                        if let Some((t0, _)) = c.dodge.take() {
+                            if c.t - t0 <= TICK_LAND_MAX {
+                                c.armed = Some(c.t);
+                            }
+                        }
+                    }
+                    if c.armed.is_some_and(|a| c.t - a > TICK_LINK_MAX) {
+                        c.armed = None;
+                        c.chain_seeded = false;
+                    }
+                }
+            }
+            let res = env.post_step();
+            if res.is_terminal || res.truncated {
+                break;
+            }
+            (state, obs) = (res.state, res.obs);
+        }
+    }
+    let group = |f: &dyn Fn(&Ev) -> bool| {
+        let g: Vec<&Ev> = evs.iter().filter(|e| f(e)).collect();
+        let nn = g.len().max(1) as f64;
+        let mean = |h: &dyn Fn(&Ev) -> f64| g.iter().map(|e| h(e)).sum::<f64>() / nn;
+        let mut wh = [0usize; 3];
+        for e in &g {
+            wh[e.pose.w.min(2)] += 1;
+        }
+        let susp: Vec<f64> = (0..4).map(|k| mean(&|e| e.pose.susp[k].into())).collect();
+        serde_json::json!({"n": g.len(), "popoff_rate": g.iter().filter(|e| e.max_z > 40.0).count() as f64 / nn,
+            "wheels_1_2": [wh[1], wh[2]], "z": mean(&|e| e.pose.z.into()), "vz": mean(&|e| e.pose.vz.into()),
+            "abs_roll_deg": mean(&|e| e.pose.roll.abs().into()), "abs_roll_rate": mean(&|e| e.pose.roll_rate.abs().into()),
+            "pitch_deg": mean(&|e| e.pose.pitch.into()),
+            "susp_comp_uu": susp,
+            "susp_max_uu": mean(&|e| e.pose.susp.iter().cloned().fold(0.0f32, f32::max).into())})
+    };
+    let sp: Vec<serde_json::Value> = spawn.iter().enumerate().map(|(t, ps)| {
+        let nn = ps.len().max(1) as f64;
+        let m = |h: &dyn Fn(&Pose) -> f64| ps.iter().map(|p| h(p)).sum::<f64>() / nn;
+        let mut wh = [0usize; 5];
+        for p in ps { wh[p.w.min(4)] += 1; }
+        serde_json::json!({"tick": t, "n": ps.len(), "wheels": wh, "z": m(&|p| p.z.into()), "vz": m(&|p| p.vz.into()),
+            "abs_roll_deg": m(&|p| p.roll.abs().into()), "pitch_deg": m(&|p| p.pitch.into()), "abs_roll_rate": m(&|p| p.roll_rate.abs().into())})
+    }).collect();
+    println!("{}", serde_json::json!({
+        "a": ckpt, "setter": setter, "episodes": episodes, "team_size": team_size, "zero_wheel_dodges_below_150": zero_wheel_presses,
+        "rocked_dodges": group(&|_| true), "links": group(&|e| e.link), "links_seeded": group(&|e| e.seeded),
+        "links_natural": group(&|e| e.link && !e.seeded), "non_links": group(&|e| !e.link),
+        "links_seeded_mid": group(&|e| e.seeded && e.mid), "links_natural_mid": group(&|e| e.link && !e.seeded && e.mid),
+        "links_last": group(&|e| e.link && !e.mid),
+        "spawn_pose": if setter == "chain_seed" { serde_json::Value::Array(sp) } else { serde_json::Value::Null },
+    }));
+}
+
 /// V2g Stage 0 cross-check: `ckpt` self-play (kickoffs, greedy + 3% random as h2h, V2 1-tick release), every car
 /// scored per physics tick with the Stage 0 truth (`chain_stage0::Truth` / `score`) and per 8-tick step with the h2h
 /// proxy (`ReplayProxyDash`). Prints the totals and how many proxy links have a truth link within one step.
@@ -4556,7 +4731,7 @@ fn h2h(a: &Path, b: &Path, games: usize, threads: usize) {
     }];
     let per = games.div_ceil(threads);
     let roles = h2h_role_params();
-    let res: Vec<[u64; N_H2H]> = std::thread::scope(|s| {
+    let res: Vec<([u64; N_H2H], [u64; indococo_bot::h2h_counters::N_TICK])> = std::thread::scope(|s| {
         let hs: Vec<_> = (0..threads)
             .map(|t| {
                 let mix = &mix;
@@ -4567,9 +4742,13 @@ fn h2h(a: &Path, b: &Path, games: usize, threads: usize) {
         hs.into_iter().map(|h| h.join().expect("worker")).collect()
     });
     let mut tot = [0u64; N_H2H];
-    for r in &res {
+    let mut tk = [0u64; indococo_bot::h2h_counters::N_TICK];
+    for (r, t) in &res {
         for i in 0..N_H2H {
             tot[i] += r[i];
+        }
+        for i in 0..tk.len() {
+            tk[i] += t[i];
         }
     }
     let [w, l, d, ra, rb, ua, ub, da, db] = <[u64; 9]>::try_from(&tot[..9]).expect("9");
@@ -4597,6 +4776,20 @@ fn h2h(a: &Path, b: &Path, games: usize, threads: usize) {
         // V2f2 (eval only): window links per car-minute, trigger-released vs raw pass-through (h2h_counters::LinkCounter).
         out[format!("links_trigger_per_car_min_{s}")] = (tot[77 + k] as f64 / car_min.max(1e-9)).into();
         out[format!("links_raw_per_car_min_{s}")] = (tot[79 + k] as f64 / car_min.max(1e-9)).into();
+        // V2g per-tick link counter (Stage 0 truth, h2h_counters::TickLink): the chain gate metric; the proxy
+        // (wavedashes / chain_dashes above) stays beside it. Chain length = dodges per chain (start + links).
+        use indococo_bot::h2h_counters::{TICK_DIRS, TICK_SIDE};
+        let o = k * TICK_SIDE;
+        out[format!("tick_dashes_per_car_min_{s}")] = (tk[o] as f64 / car_min.max(1e-9)).into();
+        out[format!("tick_links_per_car_min_{s}")] = (tk[o + 1] as f64 / car_min.max(1e-9)).into();
+        out[format!("tick_links_per_dash_{s}")] = (tk[o + 1] as f64 / tk[o].max(1) as f64).into();
+        out[format!("tick_mean_chain_len_{s}")] = ((tk[o + 2] + tk[o + 1]) as f64 / tk[o + 2].max(1) as f64).into();
+        let mut dirs = serde_json::Map::new();
+        for (c, name) in TICK_DIRS.iter().enumerate() {
+            dirs.insert(name.to_string(), serde_json::json!({"dodges": tk[o + 3 + c], "clean": tk[o + 8 + c],
+                "clean_rate": tk[o + 8 + c] as f64 / tk[o + 3 + c].max(1) as f64}));
+        }
+        out[format!("tick_dodge_dirs_{s}")] = dirs.into();
     }
     out["link_trigger_mask"] = serde_json::json!({"a": h2h_link_side(a), "b": h2h_link_side(b)});
     // TM1 team metrics (team modes only): per side a / b.
@@ -4639,14 +4832,16 @@ fn h2h(a: &Path, b: &Path, games: usize, threads: usize) {
     println!("{out}");
 }
 
-fn h2h_worker(mix: &[WeightedSetter], a: &Path, b: &Path, games: usize, seed: u64, roles: indococo_bot::team::RoleParams) -> [u64; N_H2H] {
+fn h2h_worker(mix: &[WeightedSetter], a: &Path, b: &Path, games: usize, seed: u64, roles: indococo_bot::team::RoleParams) -> ([u64; N_H2H], [u64; indococo_bot::h2h_counters::N_TICK]) {
     const ENVS: usize = 8;
     let dev = Device::flex();
     let (na, nb) = (load_actor(a, &dev), load_actor(b, &dev));
     let mut rng = SmallRng::seed_from_u64(seed);
     let mut out = [0u64; N_H2H];
+    let mut tk = [0u64; indococo_bot::h2h_counters::N_TICK];
     let mut started = 0usize;
     struct G {
+        tick: Vec<indococo_bot::h2h_counters::TickLink>,
         env: BotEnv,
         state: GameState,
         obs: Vec<Vec<f32>>,
@@ -4691,7 +4886,8 @@ fn h2h_worker(mix: &[WeightedSetter], a: &Path, b: &Path, games: usize, seed: u6
         flips.reset(&prev);
         let mut links = indococo_bot::h2h_counters::LinkCounter::default();
         links.reset(&link_counts(&env.arena));
-        G { env, state, obs, prev, a_team, uses, touches, roles, live, gid, dash, clock, flips, links }
+        let tick = (0..state.cars.len()).map(|i| indococo_bot::h2h_counters::TickLink::new(env.arena.get_car_state(i).has_flipped)).collect();
+        G { tick, env, state, obs, prev, a_team, uses, touches, roles, live, gid, dash, clock, flips, links }
     };
     let mut gs: Vec<G> = (0..ENVS).map(|k| new_game(k, &mut started)).collect();
     while gs.iter().any(|g| g.live) {
@@ -4713,7 +4909,16 @@ fn h2h_worker(mix: &[WeightedSetter], a: &Path, b: &Path, games: usize, seed: u6
                 let x = if c.team == g.a_team { ia += 1; aa[ia - 1] } else { ib += 1; ab[ib - 1] };
                 if rng.random_bool(RATES_RANDOM_ACTION) { rng.random_range(0..N_ACTIONS) } else { x }
             }).collect();
-            let res = indococo_bot::env::step_env(&mut g.env, &g.state, &acts);
+            let sides: Vec<usize> = g.prev.cars.iter().map(|c| usize::from(c.team != g.a_team)).collect();
+            let (tl, tkr) = (&mut g.tick, &mut tk);
+            let res = indococo_bot::env::step_env_ticks(&mut g.env, &g.state, &acts, |arena| {
+                for (i, t) in tl.iter_mut().enumerate() {
+                    let st = arena.get_car_state(i);
+                    let w = st.wheels_with_contact().iter().filter(|x| x.is_some()).count();
+                    let e = t.tick(st.has_flipped, w, st.phys.pos.z, (st.flip_rel_torque.x, st.flip_rel_torque.y));
+                    indococo_bot::h2h_counters::tick_link_add(tkr, sides[i], e);
+                }
+            });
             let view = g.env.get_shared_info().view(&res.state);
             traj_line(&mut traj, g.gid, g.a_team, &view, res.is_terminal || res.truncated);
             let used = g.uses.get_rewards(&view);
@@ -4853,7 +5058,7 @@ fn h2h_worker(mix: &[WeightedSetter], a: &Path, b: &Path, games: usize, seed: u6
         use std::io::Write;
         f.flush().expect("traj flush");
     }
-    out
+    (out, tk)
 }
 
 /// `ripple-h2h`: the candidate checkpoint (greedy, CPU) against the Rust Ripple port,
