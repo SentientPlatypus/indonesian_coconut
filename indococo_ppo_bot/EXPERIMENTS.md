@@ -79,6 +79,7 @@ Body sections below are in chronological-note order, not run order. This table i
 | V2c | training (launched 2026-12-02 3:05 PM ET, tmux `v2c`) | from V2b final `exp_V2/checkpoints/1796211465` (67386.2M); role terms back, Titan-style demos, angled / recovery / demo-chase starts; 5B cap. Mid export 70712.9M for Gene's manual test: `checkpoints_to_test/v2c_70712M.bpk` | n/a (not promoted; team_best stays TM13). Mid vs TM13 104 g: 1v1 72-32, 2v2 73-31, 3v3 66-38; vs V2b 56 g: 28-28 in all three. | [V2c launch](#v2c-launch-2026-12-02) |
 | V2d | training (launched 2026-12-03 11:56 AM ET, tmux `v2d`) | from V2c final `exp_V2c/checkpoints/1796316536` (71013.5M); chain-dash pay, boost_waste, low-air / low-boost starts; 5B cap to 76013.5M. Mid export 74841.2M for Gene's manual test: `checkpoints_to_test/v2d_74841M.bpk` | n/a (not promoted; team_best stays TM13). Mid vs TM13 104 g: 1v1 79-25, 2v2 63-41, 3v3 68-36; vs V2c 56 g: 30-26 / 29-27 / 24-31 (1 draw in 3v3). | [V2d](#v2d-chain-dash-pay-boost_waste-low-air--low-boost-starts-demo-support-v2c-stopped-at-710135m-2026-12-03) |
 | V2e | training (launched 2026-12-04; resumed in tmux `v2e2` at 75,863.3M) | from V2d 75,542.6M; 348-wide obs, in-step link trigger, net-chain pay; air-dribble resume (`air_dribble_carry` + `air_dribble_roof`). Mid export 79470.5M for Gene's manual test: `checkpoints_to_test/v2e_79470M.bpk` | n/a (not promoted; team_best stays TM13). Mid vs TM13 104 g: 1v1 95-9, 2v2 94-10, 3v3 84-20; vs V2d 104 g: 73-31 / 87-17 / 72-32. | [V2e mid-checkpoint 79470.5M](#v2e-mid-checkpoint-794705m-pushed-for-genes-test-2026-12-05) |
+| V2f2 | training (launched 2026-12-06 5:36 AM ET, tmux `v2f2`) | from V2d 75,542.6M; 348-wide obs, V2f2 deploy-r5 2-tick never-drop link trigger, V2f reward/setter config. Mid export 77065.7M for Gene's manual test: `checkpoints_to_test/v2f2_77065M.bpk` | n/a (not promoted; team_best stays TM13). Mid vs TM13 104 g: 1v1 78-26, 2v2 70-34, 3v3 61-43; vs V2d 104 g: 54-50 / 51-53 / 52-51 (1 draw); sim Galactus 31-73 (V2d baseline 22-82). | [V2f2 mid-checkpoint 77065.7M](#v2f2-mid-checkpoint-770657m-pushed-for-genes-test-2026-12-06) |
 | Eval fidelity (E1–E3) | report-only tooling + findings (2026-11-23) | — | n/a (no promotion rule changed) | [Eval fidelity](#eval-fidelity-galactus-headline-metric-diag-fix-rust-vs-c-engine-2026-11-23) |
 
 Three arms, all warm-started from the full 430.8M checkpoint (actor, critic
@@ -5743,3 +5744,20 @@ Link metric on that Galactus eval (candidate, per car-minute): trigger 0.00, raw
 
 **Full run.** `exp_V2f2` (nvme, symlinked), tmux `v2f2`, `v2f2_bin/full.sh` (same launcher and settings as V2f), started
 10:36 UTC (5:36 AM ET) from V2d 75,542.6M, 5B steps; first the launcher computes the V2d baseline with the new eval.
+
+## V2f2 mid-checkpoint 77065.7M, pushed for Gene's test (2026-12-06)
+
+Gene (t510u): "push most recent model. IM going to check it runs correctly before I go to sleep tonight."
+Actor-only export of live ckpt `exp_V2f2/checkpoints/1796611148` (`cumulative_timesteps = 77065700000`)
+as `checkpoints_to_test/v2f2_77065M.bpk` (32,605,544 bytes, md5 `b637ee5a94d675f9b56a77fe43907496`,
+sha256 `a91c2579c693c8fad2de11d89c43be743fb00c8995f2a7764da543e3ab675a37`). **Not promoted**;
+team_best stays TM13. Testing notes: `checkpoints_to_test/v2f2_77065M.md`. The pack binaries
+already on this branch are deploy-r5 (source `15ac93b`, binaries `9fe5217`): a 348-wide actor
+auto-detects V2e obs and the V2f2 2-tick never-drop link trigger, with no flags. Mid-eval
+(CPU, dash macro + wheels on): vs TM13 (104 g) 1v1 78-26 (75.0%), 2v2 70-34 (67.3%),
+3v3 61-43 (58.7%); vs V2d (104 g) 54-50 (51.9%), 51-53 (49.0%), 52-51 with 1 draw
+(50.5% decisive); vs Galactus (sim, 104 g 1v1) 31-73 (29.8%), V2d baseline 22-82.
+Dodges vs TM13: 18.3 / 14.7 / 14.4 per car-min. Linux `--selftest` 1/2/3 on this file:
+`actor input 348`, `dash_macro true`, `obs_wheels true`, `build 15ac93b@20261206T0824Z deploy-r5`,
+forward pass OK. The V2f2 trainer was not touched (actor.bpk copied off the box; no file
+written on the tight EC2 disks).

@@ -889,7 +889,7 @@ ST20r did not do its job.
 | **V2b final (not promoted)** | `exp_V2/checkpoints/1796211465` | 67386.2M | finished 2026-12-02 6:39 AM ET at the 5B cap (dash macro, wheel obs, chain_dash 40, vel_ball_to_goal 6). Last mid vs TM13 (104 g): 1v1 70.2% (73-31), 2v2 68.3% (71-33), 3v3 67.3% (70-34). `checkpoints_to_test/v2b_67386M.bpk`; play in `rlbot_indococo_ppo/`. team_best stays TM13. |
 | **TM14 final (not promoted)** | `exp_TM14/checkpoints/1795959693` | 65386.1M | finals 2026-11-29 9:23 AM ET: GCO (TM14b from 63,909.2M: GCO + chain_dash 40, overlap on, c04a547); h2h vs TM10 0.593/0.557, Galactus 0.137/0.098, Nexto 0.688/0.613, gate passed (score 0.4795) but team_best kept at TM13. `checkpoints_to_test/tm14_65386M.bpk`. |
 
-The RLBot pack on this branch (`../rlbot_indococo_ppo/`) ships V2b as `weights/v2b` and, with no flags, loads the newest `.bpk` in `weights/` (a bare file or `weights/<name>/actor.bpk`) for every mode, with dash macro, wheel obs and tick skip 8 on. A 348-wide V2e actor also turns on the V2e obs columns and the in-step link trigger. Just copy a checkpoint into `rlbot_indococo_ppo/weights/` and restart the bot. Latest mid-export: `checkpoints_to_test/v2e_79470M.bpk`.
+The RLBot pack on this branch (`../rlbot_indococo_ppo/`) ships V2b as `weights/v2b` and, with no flags, loads the newest `.bpk` in `weights/` (a bare file or `weights/<name>/actor.bpk`) for every mode, with dash macro, wheel obs and tick skip 8 on. A 348-wide V2e actor also turns on the V2e obs columns and the in-step link trigger. Just copy a checkpoint into `rlbot_indococo_ppo/weights/` and restart the bot. If an older paste such as `v2e_79470M.bpk` is still in `weights/`, remove or rename it (newest mtime wins). Latest mid-export: `checkpoints_to_test/v2f2_77065M.bpk`.
 
 ST25 is the current best (manual promote, user-approved 2026-11-11 12:16 PM ET).
 Selected checkpoint `exp_ST25/checkpoints/1794413355` at 20727.5M, continued from ST24's
@@ -1149,7 +1149,7 @@ After each run's finals, `st_launch.sh` runs the same tool detached into `~/ippo
 (`indococo-rlbot` for Linux, `indococo-rlbot.exe` for Windows), and
 `weights/`. `bot.toml` is a plain launch with no flags. The binary
 loads the newest `.bpk` in `weights/` (paste a file such as
-`weights/v2e_79470M.bpk`, or use `weights/<name>/actor.bpk`) and uses
+`weights/v2f2_77065M.bpk`, or use `weights/<name>/actor.bpk`) and uses
 it in 1v1 / 2v2 / 3v3, with dash macro, wheel obs and tick skip 8 on
 by default. A 348-wide actor also enables the V2e obs extras and the
 in-step link trigger, with no flags. Restart the bot after pasting so

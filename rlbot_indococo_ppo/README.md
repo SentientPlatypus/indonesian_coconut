@@ -41,7 +41,7 @@ bot. No flags.
 
 Both binaries run inference on the CPU with Burn and embed the collision
 meshes, so the package needs neither Python nor a GPU. More eval numbers:
-`../checkpoints_to_test/v2e_79470M.md`, `../checkpoints_to_test/v2d_74841M.md` and `../checkpoints_to_test/v2b_67386M.md`.
+`../checkpoints_to_test/v2f2_77065M.md`, `../checkpoints_to_test/v2e_79470M.md`, `../checkpoints_to_test/v2d_74841M.md` and `../checkpoints_to_test/v2b_67386M.md`.
 
 ## Install on Windows (RLBot GUI)
 
@@ -50,15 +50,18 @@ meshes, so the package needs neither Python nor a GPU. More eval numbers:
    Keep `indococo-rlbot.exe`, `bot.toml`, `loadout.toml` and `weights/`
    together; the exe looks for `weights/` next to itself.
 3. To play a checkpoint, copy the `.bpk` into `weights/` (for example
-   `weights/v2e_79470M.bpk`). The `weights/<name>/actor.bpk` layout still
+   `weights/v2f2_77065M.bpk`). The `weights/<name>/actor.bpk` layout still
    works. If there are several, the newest file by modification time is
-   used. Restart the bot after pasting so it reloads. Use this folder's
-   binaries for a 348-wide V2e file; an older pre-V2e exe will refuse it.
+   used — remove or rename an older paste such as `v2e_79470M.bpk` so it
+   cannot win. Restart the bot after pasting so it reloads. Use this
+   folder's deploy-r5 binaries (commits `15ac93b` / `9fe5217`) for a
+   348-wide V2f2 file and the V2f2 trigger; an older pre-V2e exe will
+   refuse it, and a deploy-r4 exe will not apply the V2f2 trigger.
 4. In the RLBot GUI, add this folder (Add bot / browse to `bot.toml`).
 5. Drag **Indonesian Coconut (indococo-ppo)** into a 1v1, 2v2 or 3v3 slot and start the match.
 6. The RLBot console should print a line like
-   `indococo-rlbot: loaded ...weights\v2e_79470M.bpk (32,605,544 bytes, actor input 348, ... obs_wheels true, dash_macro true, tick_skip 8)`.
-   A 270-wide paste still logs `actor input 270`. If `obs_wheels` or `dash_macro` is false, an override turned them off.
+   `indococo-rlbot: loaded ...weights\v2f2_77065M.bpk (32,605,544 bytes, actor input 348, ... obs_wheels true, dash_macro true, tick_skip 8; build 15ac93b@20261206T0825Z deploy-r5, ...)`.
+   A 270-wide paste still logs `actor input 270`. If `obs_wheels` or `dash_macro` is false, an override turned them off. Linux logs `15ac93b@20261206T0824Z deploy-r5`.
 
 You do not need to set flags or environment variables. `bot.toml` runs
 `indococo-rlbot.exe` with no arguments. Dash macro, wheel obs and tick
