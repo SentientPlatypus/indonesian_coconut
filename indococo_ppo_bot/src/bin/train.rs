@@ -2249,6 +2249,11 @@ fn main() {
             arg(2).parse().expect("rows"),
             arg(3).parse().expect("iters"),
         ),
+        "chain-crosscheck" => chain_crosscheck(
+            Path::new(arg(1)),
+            arg(2).parse().expect("episodes"),
+            args.get(3).map_or(1, |t| t.parse().expect("team size")),
+        ),
         "galactus-drill" => galactus_drill_eval(Path::new(arg(1)), arg(2), arg(3).parse().expect("episodes"), arg(4).parse().expect("threads")),
         "galactus-h2h" => galactus_h2h(
             Path::new(arg(1)),
@@ -2352,6 +2357,96 @@ fn gal_kickoff_seed(seed: u64, gid: usize) -> u64 {
 /// GDRILL_ATTACKER=playback the whole recorded path). GDRILL_PASSIVE=1 = defender sends no input (the port validation:
 /// does the attack still land / score). Prints one JSON line: Drill/* rates (mean over episodes), per spot concede,
 /// attack-hit timing vs the recorded hit, env steps / s.
+/// V2g Stage 0 cross-check: `ckpt` self-play (kickoffs, greedy + 3% random as h2h, V2 1-tick release), every car
+/// scored per physics tick with the Stage 0 truth (`chain_stage0::Truth` / `score`) and per 8-tick step with the h2h
+/// proxy (`ReplayProxyDash`). Prints the totals and how many proxy links have a truth link within one step.
+fn chain_crosscheck(ckpt: &Path, episodes: usize, team_size: usize) {
+    use indococo_bot::chain_stage0::{score, Truth};
+    use indococo_bot::rewards::chain_dash::ReplayProxyDash;
+    init_from_default(true).expect("load collision meshes");
+    let mix = vec![WeightedSetter { opp_weights: Default::default(), mode_weights: Default::default(), weight: 1.0,
+        kind: indococo_bot::setters::SetterKind::Kickoff }];
+    let dev = Device::flex();
+    let na = load_actor(ckpt, &dev);
+    let mut nrng = SmallRng::seed_from_u64(4242);
+    let tick = indococo_bot::consts::TICK_SKIP as usize;
+    let (mut pd, mut pl, mut matched, mut car_ticks) = (0usize, 0usize, 0usize, 0usize);
+    let mut runs = Vec::new();
+    let mut examples = Vec::new();
+    for ep in 0..episodes {
+        let mut env = indococo_bot::env::create_env_sized(&RewardConfig::default(), &mix, team_size);
+        let (mut state, mut obs, _) = env.reset();
+        let n = state.cars.len();
+        let mut truth: Vec<Truth> = (0..n).map(|i| Truth::new(&env.arena.get_car_state(i), false)).collect();
+        let mut trace: Vec<Vec<(bool, bool)>> = vec![Vec::new(); n];
+        let mut proxy = ReplayProxyDash::default();
+        proxy.reset(&indococo_bot::state::StateView::from_game_state(&state));
+        let mut plinks: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for _ in 0..(300 * 15) {
+            let oa: Vec<&Vec<f32>> = obs.iter().collect();
+            let acts: Vec<usize> = argmax_actions(&na, &oa, &dev)
+                .into_iter()
+                .map(|x| if nrng.random_bool(RATES_RANDOM_ACTION) { nrng.random_range(0..N_ACTIONS) } else { x })
+                .collect();
+            env.pre_step(&state, &acts);
+            let rel = if rlgymppo::dash_macro::enabled() { rlgymppo::dash_macro::release(&mut env.arena) } else { Vec::new() };
+            for k in 0..tick {
+                env.step_physics(1);
+                if k == 0 && !rel.is_empty() {
+                    rlgymppo::dash_macro::restore(&mut env.arena, &rel);
+                }
+                for i in 0..n {
+                    trace[i].push(truth[i].tick(&env.arena.get_car_state(i)));
+                }
+            }
+            let res = env.post_step();
+            for (i, e) in proxy.step(&indococo_bot::state::StateView::from_game_state(&res.state)).into_iter().enumerate() {
+                pd += usize::from(e.dash);
+                if e.link {
+                    pl += 1;
+                    plinks[i].push(trace[i].len() - 1);
+                }
+            }
+            if res.is_terminal || res.truncated {
+                break;
+            }
+            (state, obs) = (res.state, res.obs);
+        }
+        for i in 0..n {
+            let r = score(&trace[i], false);
+            car_ticks += trace[i].len();
+            for &t in &plinks[i] {
+                // the proxy sees a dodge at the end of the step it started in: a truth link starting in that step
+                let hit = r.link_ticks.iter().any(|&s| s + tick > t && s <= t);
+                matched += usize::from(hit);
+                if examples.len() < 12 {
+                    let lo = t.saturating_sub(60);
+                    let ev: Vec<String> = (lo..=t.min(trace[i].len() - 1))
+                        .filter(|&u| trace[i][u].0 || trace[i][u].1)
+                        .map(|u| format!("{}{}", if trace[i][u].0 { "D" } else { "L" }, u as isize - t as isize))
+                        .collect();
+                    examples.push(format!("ep{ep} car{i} proxy link at tick {t}: truth link {hit}; events (D dodge / L landing, ticks rel.) {}", ev.join(" ")));
+                }
+            }
+            runs.push(r);
+        }
+    }
+    let (lpl, spl, med, ng) = indococo_bot::chain_stage0::summary(&runs);
+    let sum = |f: fn(&indococo_bot::chain_stage0::Run) -> usize| runs.iter().map(f).sum::<usize>();
+    let mins = car_ticks as f64 / 120.0 / 60.0;
+    for e in &examples {
+        eprintln!("{e}");
+    }
+    println!("{}", serde_json::json!({
+        "a": ckpt, "episodes": episodes, "team_size": team_size, "car_minutes": mins,
+        "proxy": {"dashes": pd, "links": pl, "links_per_car_min": pl as f64 / mins},
+        "truth": {"landings": sum(|r| r.dash_landings), "armed": sum(|r| r.armed_counted), "links": sum(|r| r.armed_with_link),
+            "wavedash_links": sum(|r| r.armed_with_strict), "links_per_car_min": sum(|r| r.armed_with_link) as f64 / mins,
+            "links_per_armed": lpl, "wavedash_links_per_armed": spl, "median_gap": med, "chained_links": ng},
+        "proxy_links_with_truth_link": matched,
+    }));
+}
+
 fn galactus_drill_eval(ckpt: &Path, set: &str, episodes: usize, threads: usize) {
     use indococo_bot::galactus_drill::{Attacker, GalactusDrill};
     init_from_default(true).expect("load collision meshes");
