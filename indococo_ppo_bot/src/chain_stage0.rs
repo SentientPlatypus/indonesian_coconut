@@ -680,3 +680,191 @@ mod cpu {
         }
     }
 }
+
+/// Emmett (Dec 7): does the V2g chain_dash link pay / 2nd+ link bonus fire on jump-then-dodge hops, in real sim
+/// physics? A car on the floor at 1000 uu/s does three hops in a row: ground jump (1 tick), `release` ticks with jump
+/// up, then jump + pitch forward (the dodge press, `release + 1` ticks after the jump press), lands, and hops again 2
+/// ticks after the floor landing (inside the 0.3 s link window). The tracker runs once per 8-tick decision on the
+/// RocketGPU per-tick trace, exactly as training does. Needs the trace on: `INDOCOCO_V2E_CHAIN=1 cargo test --release
+/// --features train,ripple --lib chain_stage0::hop_physics -- --nocapture` (skipped otherwise: the env is read once
+/// per process and would change other tests).
+#[cfg(test)]
+mod hop_physics {
+    use super::*;
+    use crate::rewards::chain_dash::{samples_from_trace, ChainDashParams, ChainDashTracker};
+
+    #[derive(Debug, Default)]
+    struct Hops {
+        /// physics ticks from the jump press to the dodge start, per hop (None = no dodge happened)
+        dodge_after_jump: Vec<Option<u64>>,
+        /// ticks from the last floor landing to the dodge start, per hop
+        gap: Vec<Option<u64>>,
+        links: u32,
+        link_pay: f64,
+    }
+
+    fn run(release: usize, p: ChainDashParams) -> Hops {
+        init(concat!(env!("CARGO_MANIFEST_DIR"), "/../collision_meshes"), true).expect("collision meshes");
+        Arena::v2f_set_link_teams(0);
+        let mut a = Arena::new(GameMode::Soccar);
+        Arena::v2f_set_link_teams(-1);
+        let c = a.add_car(Team::Blue, CarBodyConfig::OCTANE);
+        a.sleep_ball();
+        a.edit_ball_state(|b| b.phys.pos = Vec3A::new(3500.0, 4500.0, 93.0));
+        let mut st = *a.get_car_state(c);
+        st.phys.pos = Vec3A::new(0.0, -3000.0, 17.0);
+        st.phys.vel = Vec3A::new(0.0, 1000.0, 0.0);
+        st.phys.rot_mat = rlgymppo::rlgym::rocketsim::Mat3A::from_cols(Vec3A::Y, -Vec3A::X, Vec3A::Z);
+        st.boost = 0.0;
+        a.set_car_state_full(c, st);
+        let drive = CarControls { throttle: 1.0, ..CarControls::DEFAULT };
+        let view = |a: &Arena| crate::state::StateView::from_game_state(&rlgymppo::rlgym::GameState {
+            game_mode: GameMode::Soccar,
+            tick_count: a.tick_count(),
+            ball: *a.get_ball_state(),
+            cars: vec![(*a.get_car_info(0), *a.get_car_state(0))],
+            boost_pads: Vec::new(),
+            events: Vec::new(),
+        });
+        let mut t = ChainDashTracker::new(p);
+        let mut h = Hops::default();
+        // schedule relative to `t0` (2 ticks after the last floor landing): jump press at t0, dodge press at t0+release+1
+        let (mut t0, mut hop, mut flying, mut prev_floor, mut prev_flipped, mut last_land) = (40u64, 0usize, false, true, false, 0u64);
+        for k in 0..600u64 {
+            let mut ct = drive;
+            if hop < 3 && !flying {
+                if k == t0 {
+                    ct.jump = true;
+                } else if k == t0 + release as u64 + 1 {
+                    ct.jump = true;
+                    ct.pitch = -1.0;
+                    flying = true;
+                    h.dodge_after_jump.push(None);
+                    h.gap.push(None);
+                }
+            }
+            a.set_car_controls(c, ct);
+            a.step_tick();
+            let s = a.get_car_state(c);
+            let floor = s.is_on_ground() && s.phys.pos.z < 40.0;
+            if std::env::var("HOP_TRACE").is_ok_and(|v| v == "1") && k >= t0 && k < t0 + 8 && hop < 3 {
+                let w = s.wheels_with_contact().iter().filter(|w| w.is_some()).count();
+                eprintln!("r{release} hop{hop} k{k} +{} jump{} z{:.1} w{w} ground{} hj{} hf{} isj{}", k - t0, u8::from(ct.jump), s.phys.pos.z,
+                    u8::from(s.is_on_ground()), u8::from(s.has_jumped), u8::from(s.has_flipped), u8::from(s.is_jumping));
+            }
+            if s.has_flipped && !prev_flipped {
+                *h.dodge_after_jump.last_mut().unwrap() = Some(k - t0);
+                *h.gap.last_mut().unwrap() = Some(k - last_land);
+            }
+            if floor && !prev_floor {
+                last_land = k;
+                if flying {
+                    flying = false;
+                    hop += 1;
+                    t0 = k + 6;
+                }
+            }
+            (prev_floor, prev_flipped) = (floor, s.has_flipped);
+            if k % 8 == 7 {
+                let v = view(&a);
+                let smp = samples_from_trace(&crate::v2e::V2eStep::from_arena(&a), 0, v.tick_count);
+                if k == 7 {
+                    t.reset(&v);
+                }
+                h.link_pay += t.step_v2e(&v, &[smp]).iter().map(|x| x.links).sum::<f64>();
+            }
+        }
+        h.links = t.v2e_chain_links(0);
+        h
+    }
+
+    /// Positive control: Titan `land` link seeds (a dash about to land) re-dodged from the 2-wheel pose with no jump
+    /// (TickOracle press), the tracker reset with the seed's dodge unseen so it opens the chain. Returns (links, pay).
+    fn rock(p: ChainDashParams) -> (u32, f64) {
+        let (mut links, mut pay) = (0u32, 0.0f64);
+        for sd in crate::chain_seed::link_seeds().iter().filter(|s| !s.pre) {
+            init(concat!(env!("CARGO_MANIFEST_DIR"), "/../collision_meshes"), true).expect("collision meshes");
+            Arena::v2f_set_link_teams(0);
+            let mut a = Arena::new(GameMode::Soccar);
+            Arena::v2f_set_link_teams(-1);
+            let c = a.add_car(Team::Blue, CarBodyConfig::OCTANE);
+            a.sleep_ball();
+            a.edit_ball_state(|b| b.phys.pos = Vec3A::new(3500.0, 4500.0, 93.0));
+            a.set_car_state_full(c, link_car(sd, None));
+            let neutral = CarControls { throttle: 0.0, handbrake: true, ..CarControls::DEFAULT };
+            let view = |a: &Arena| crate::state::StateView::from_game_state(&rlgymppo::rlgym::GameState {
+                game_mode: GameMode::Soccar,
+                tick_count: a.tick_count(),
+                ball: *a.get_ball_state(),
+                cars: vec![(*a.get_car_info(0), *a.get_car_state(0))],
+                boost_pads: Vec::new(),
+                events: Vec::new(),
+            });
+            let mut t = ChainDashTracker::new(p.clone());
+            let mut v0 = view(&a);
+            v0.cars[0].has_flipped = false;
+            t.reset(&v0);
+            let (mut dir, mut prev_jump) = (Dir { pitch: sd.dodge_pitch, roll: sd.dodge_roll }, false);
+            for k in 0..240u64 {
+                let st = *a.get_car_state(c);
+                let w = st.wheels_with_contact().iter().filter(|w| w.is_some()).count();
+                let pose = w < 3 && !st.has_jumped && !st.has_flipped && !st.has_double_jumped && st.phys.pos.z < dash_macro::MAX_Z;
+                let press = pose && !prev_jump;
+                a.set_car_controls(c, if press { CarControls { jump: true, pitch: dir.pitch, roll: dir.roll, ..neutral } } else { neutral });
+                prev_jump = press;
+                a.step_tick();
+                if press {
+                    dir.roll = -dir.roll;
+                }
+                if std::env::var("HOP_TRACE").is_ok_and(|v| v == "2") && links == 0 {
+                    let s = a.get_car_state(c);
+                    let w = s.wheels_with_contact().iter().filter(|w| w.is_some()).count();
+                    eprintln!("rock k{k} press{} z{:.1} w{w} hj{} hf{} hdj{} links{}", u8::from(press), s.phys.pos.z, u8::from(s.has_jumped), u8::from(s.has_flipped), u8::from(s.has_double_jumped), t.v2e_chain_links(0));
+                }
+                if k % 8 == 7 {
+                    let v = view(&a);
+                    let smp = samples_from_trace(&crate::v2e::V2eStep::from_arena(&a), 0, v.tick_count);
+                    pay += t.step_v2e(&v, &[smp]).iter().map(|x| x.links).sum::<f64>();
+                }
+            }
+            links += t.v2e_chain_links(0);
+        }
+        (links, pay)
+    }
+
+    fn v2g() -> ChainDashParams {
+        ChainDashParams {
+            v2f_link_bonus: 1.0,
+            v2f_link_bonus_cap: 6.0,
+            v2f_link_min_gain: 50.0,
+            v2f_link_max_speed: 2200.0,
+            v2f_clawback_drop: 200.0,
+            ..ChainDashParams::default()
+        }
+    }
+
+    #[test]
+    fn jump_then_dodge_hops_link_pay() {
+        if std::env::var("INDOCOCO_V2E_CHAIN").ok().as_deref() != Some("1") {
+            eprintln!("skipped: set INDOCOCO_V2E_CHAIN=1");
+            return;
+        }
+        for release in 1usize..=7 {
+            let g = run(release, v2g());
+            let g2 = run(release, ChainDashParams { v2g2_bonus_max_z: 40.0, ..v2g() });
+            println!("HOP release {release}: V2g {g:?}\nHOP release {release}: V2g2 {g2:?}");
+            assert_eq!(g2.link_pay, 0.0, "V2g2 pays no hop link: {g2:?}");
+            if release <= 3 {
+                // jump press, 1-3 ticks up, dodge press: the car is still on >= 3 wheels at the press for the 1- and
+                // 2-tick cases (no dodge at all); any dodge that does start is airborne (0 floor wheels), so no link
+                assert_eq!((g.links, g.link_pay), (0, 0.0), "V2g pays no link on a jump-then-dodge hop: {g:?}");
+            }
+        }
+        let wide = ChainDashParams { v2e_chain_start_max: 3000.0, ..v2g() };
+        let r = rock(wide.clone());
+        let r2 = rock(ChainDashParams { v2g2_bonus_max_z: 40.0, ..wide });
+        println!("HOP rock control (Titan land seeds, 2-wheel no-jump re-dodges): V2g links {} pay {:.3} | V2g2 links {} pay {:.3}", r.0, r.1, r2.0, r2.1);
+        assert!(r.0 > 0 && r.1 > 0.0, "rock links must pay in V2g (control): {r:?}");
+        assert!(r2.0 > 0 && r2.1 > 0.0, "rock links must still pay in V2g2: {r2:?}");
+    }
+}
