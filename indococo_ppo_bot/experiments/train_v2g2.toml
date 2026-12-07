@@ -1,5 +1,12 @@
-# V2g2 (STAGED; EXPERIMENTS.md "V2g2") = train_v2g.toml unchanged (same setters, drills, lr / warm / hold placeholders,
-# ts8 dash macro); only the reward template changes (v2g2.toml) and v2g2_launch.sh continues from a V2g checkpoint.
+# V2g2 (EXPERIMENTS.md "V2g2"; Emmett's +0.5B rules 2026-12-07) = train_v2g.toml with, because V2g's A links stayed
+# flat (< 2x V2d) at +0.5B:
+#  - chain_seed 0.10 -> 0.15, the generic chain setters halved into it (airborne chain_dash 0.02 -> 0.01, ground
+#    0.03 -> 0.015, mixed 0.01 -> 0.005, mid_chain 0.04 -> 0.02); chain total stays 0.20
+#  - chain_seed draws only Titan land seeds whose sim press pose has |roll| 12-26 deg, |roll rate| 2-6, z 24-32
+#    (press_roll), rotated 8 deg toward flat before the spawn (roll_shift_deg): post warm-up press |roll| p50 17.6
+#    (p25 16.2, p75 18.5), z p50 27.8, |roll rate| p50 3.37 (Titan 17.5 / 28 / +-4; chain_stage0::hop_physics::
+#    press_pose_shift). Unfiltered V2g draws pressed at |roll| p50 9.2.
+# Reward v2g2.toml (stay-down bonus hold); v2g2_launch.sh continues from a V2g checkpoint.
 # (V2g header follows)
 # V2g (launched 2026-12-07; EXPERIMENTS.md "V2g") = train_v2f.toml with:
 #  - drills in training: attacker = "playback" (Chiefs' path through the hit, then the frozen opponent). The Rust
@@ -116,7 +123,7 @@ weight = 0.06
 distance = [1800.0, 3000.0]
 [[state_setters]]
 kind = "chain_dash"
-weight = 0.02
+weight = 0.01
 [[state_setters]]
 kind = "random"
 weight = 0.01
@@ -172,7 +179,7 @@ weight = 0.005
 [[state_setters]]
 kind = "chain_dash"
 variant = "ground"
-weight = 0.03
+weight = 0.015
 height = [17.0, 17.0]
 speed = [400.0, 1600.0]
 zero_boost = 0.0
@@ -181,7 +188,7 @@ boost = [0.0, 50.0]
 [[state_setters]]
 kind = "chain_dash"
 variant = "mixed"
-weight = 0.01
+weight = 0.005
 speed = [700.0, 800.0]
 zero_boost = 0.0
 boost = [0.0, 50.0]
@@ -189,16 +196,18 @@ boost = [0.0, 50.0]
 [[state_setters]]
 kind = "chain_dash"
 variant = "mid_chain"
-weight = 0.04
+weight = 0.02
 speed = [800.0, 1800.0]
 boost = [0.0, 50.0]
 # V2g chain_seed (Emmett's split, 0.10): cars 0 / 1 spawn in a Titan link pose (Chiefs' link `land` rows: rocked onto
 # two wheels after a dash, jump / flip unused), aimed at the ball from 1500-3500 uu, boost 0-50.
 [[state_setters]]
 kind = "chain_seed"
-weight = 0.10
+weight = 0.15
 ball_dist = [1500.0, 3500.0]
 boost = [0.0, 50.0]
+press_roll = [12.0, 26.0]
+roll_shift_deg = 8.0
 # V2g Galactus defence drills (frozen-opponent rollouts only). musty: Chiefs' -1.0 / -1.5 s seeds (V2e#5 excluded),
 # spots 30 / 40 / 30 actual / ready / failure (defaults). double_tap: true double taps half the draws, reads off our
 # backboard the other half; the backboard_read spot +-300 uu.
