@@ -80,6 +80,14 @@ if [[ ${V2G_DRILL_PATCH:-1} == 1 && ! -e $T/indococo-ppo/.v2g_drill_patched ]]; 
   echo "indococo-ppo-v2g-drill-hook.patch $(sha256sum "$P/indococo-ppo-v2g-drill-hook.patch" | cut -c1-12)" > "$T/indococo-ppo/.v2g_drill_patched"
   echo "applied indococo-ppo-v2g-drill-hook.patch"
 fi
+# Chain search (src/chain_search.rs): Arena::copy_state_from = Clone() into an existing arena of the same shape (FFI
+# rg_arena_copy_state), so per-decision rollouts reuse scratch arenas instead of re-creating the simulator. Applied on
+# top of the patched tree; CHAINSEARCH_PATCH=0 skips it.
+if [[ ${CHAINSEARCH_PATCH:-1} == 1 && ! -e $T/RocketGPU/.chainsearch_patched ]]; then
+  ( cd "$T/RocketGPU" && patch -p1 --no-backup-if-mismatch < "$P/rocketgpu-chainsearch.patch" ) || exit 1
+  echo "rocketgpu-chainsearch.patch $(sha256sum "$P/rocketgpu-chainsearch.patch" | cut -c1-12)" > "$T/RocketGPU/.chainsearch_patched"
+  echo "applied rocketgpu-chainsearch.patch"
+fi
 if [[ ! -e $T/rocketsim_cpu/Cargo.toml ]]; then
   cp -r "$B/vendor/rocketsim" "$T/rocketsim_cpu"
   python3 - "$T/rocketsim_cpu/Cargo.toml" <<'PY'

@@ -2260,6 +2260,19 @@ fn main() {
             arg(2).parse().expect("episodes"),
             args.get(3).map_or(1, |t| t.parse().expect("team size")),
         ),
+        "chain-search" => chain_search_eval(
+            Path::new(arg(1)),
+            arg(2),
+            arg(3).parse().expect("episodes"),
+            arg(4).parse().expect("steps per episode"),
+            match arg(5) {
+                "search" => true,
+                "policy" => false,
+                m => panic!("mode search | policy, got {m}"),
+            },
+            args.get(6).map_or(1, |t| t.parse().expect("workers")),
+            args.get(7).map_or(8, |t| t.parse().expect("pool threads")),
+        ),
         "galactus-drill" => galactus_drill_eval(Path::new(arg(1)), arg(2), arg(3).parse().expect("episodes"), arg(4).parse().expect("threads")),
         "galactus-h2h" => galactus_h2h(
             Path::new(arg(1)),
@@ -2620,6 +2633,313 @@ fn chain_crosscheck(ckpt: &Path, episodes: usize, team_size: usize) {
             "links_per_armed": lpl, "wavedash_links_per_armed": spl, "median_gap": med, "chained_links": ng},
         "proxy_links_with_truth_link": matched,
     }));
+}
+
+/// Offline chain-search eval (Emmett 2026-12-10, src/chain_search.rs): `chain-search <ckpt> <kickoff|chain_seed>
+/// <episodes> <steps per episode> <policy|search> [workers] [pool threads]`, 1v1, greedy + 3% random (as h2h), the
+/// deploy macro's V2 1-tick release. `search`: every car runs a `chain_search::Ctl` (armed landing -> search on a
+/// clone of the live arena, tick-level override until the link lands; a chain_seed spawn opens a window at tick 0);
+/// `policy`: V2g2 alone. Scored per tick with the Stage 0 truth. Prints one JSON line: links per armed landing, chain
+/// lengths, landing -> link and link start -> start ticks, link pop-off (z > 40 before landing / 48 ticks), link dodge
+/// directions, and per-decision search ms on the pool and on 1 thread (every CHAIN_SEARCH_T1_EVERY-th decision,
+/// default 10; the two plans must match).
+fn chain_search_eval(ckpt: &Path, setter: &str, episodes: usize, steps: usize, search: bool, workers: usize, pool_n: usize) {
+    init_from_default(true).expect("load collision meshes");
+    let kind = match setter {
+        "kickoff" => indococo_bot::setters::SetterKind::Kickoff,
+        "chain_seed" => indococo_bot::setters::SetterKind::ChainSeed(Default::default()),
+        _ => panic!("setter kickoff | chain_seed"),
+    };
+    let mix = vec![WeightedSetter { opp_weights: Default::default(), mode_weights: Default::default(), weight: 1.0, kind }];
+    let t1_every: usize = std::env::var("CHAIN_SEARCH_T1_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(10);
+    let per = episodes.div_ceil(workers);
+    let t0 = std::time::Instant::now();
+    let parts: Vec<ChainSearchAcc> = std::thread::scope(|s| {
+        let hs: Vec<_> = (0..workers)
+            .map(|w| {
+                let mix = &mix;
+                s.spawn(move || chain_search_worker(mix, ckpt, setter == "chain_seed", per, steps, search, pool_n, t1_every, 9100 + w as u64))
+            })
+            .collect();
+        hs.into_iter().map(|h| h.join().expect("worker")).collect()
+    });
+    let mut acc = ChainSearchAcc::default();
+    for p in parts {
+        acc.merge(p);
+    }
+    let (lpl, spl, _, _) = indococo_bot::chain_stage0::summary(&acc.runs);
+    let sum = |f: fn(&indococo_bot::chain_stage0::Run) -> usize| acc.runs.iter().map(f).sum::<usize>();
+    let mut lens: Vec<usize> = acc.runs.iter().flat_map(|r| r.chain_lens.iter().copied()).collect();
+    lens.sort_unstable();
+    let mut gaps: Vec<usize> = acc.runs.iter().flat_map(|r| r.gaps.iter().copied()).collect();
+    gaps.sort_unstable();
+    let window = rlgymppo::dash_macro::V2F_LINK_WINDOW_TICKS as usize;
+    let mut l2l: Vec<usize> = acc.runs.iter().flat_map(|r| r.land_to_dodge.iter().copied().filter(|&d| d <= window)).collect();
+    l2l.sort_unstable();
+    let qu = |v: &[usize], p: f64| v.get(((v.len() as f64 - 1.0).max(0.0) * p).round() as usize).copied().map_or(f64::NAN, |x| x as f64);
+    let qf = |v: &mut Vec<f64>, p: f64| {
+        v.sort_by(f64::total_cmp);
+        v.get(((v.len() as f64 - 1.0).max(0.0) * p).round() as usize).copied().unwrap_or(f64::NAN)
+    };
+    let n_links: usize = acc.link_dirs.iter().sum();
+    let dirs: serde_json::Map<String, serde_json::Value> = indococo_bot::h2h_counters::TICK_DIRS
+        .iter()
+        .enumerate()
+        .map(|(i, d)| ((*d).to_string(), serde_json::json!(acc.link_dirs[i] as f64 / n_links.max(1) as f64)))
+        .collect();
+    let mut chosen_dirs = [0usize; 5];
+    let mut chosen_l2p: Vec<usize> = Vec::new();
+    for &(l2p, dir, _, _) in &acc.chosen {
+        let (p, r) = indococo_bot::chain_search::DIRS[dir];
+        chosen_dirs[indococo_bot::h2h_counters::dodge_dir(-r, -p)] += 1;
+        chosen_l2p.push(l2p);
+    }
+    chosen_l2p.sort_unstable();
+    let mut rolls = [0usize; 3];
+    for &(_, _, r, delay) in &acc.chosen {
+        // a press with no wait (delay 0) has no roll input
+        if delay > 0 {
+            rolls[r] += 1;
+        }
+    }
+    let car_min = acc.car_ticks as f64 / 120.0 / 60.0;
+    let (mut tp, mut t1) = (acc.ms_pool.clone(), acc.ms_one.clone());
+    println!("{}", serde_json::json!({
+        "a": ckpt, "setter": setter, "mode": if search { "search" } else { "policy" }, "episodes": per * workers, "steps": steps,
+        "car_minutes": car_min, "seconds": t0.elapsed().as_secs_f64(),
+        "armed": sum(|r| r.armed_counted), "links": sum(|r| r.armed_with_link), "wavedash_links": sum(|r| r.armed_with_strict),
+        "links_per_armed": lpl, "wavedash_links_per_armed": spl, "links_per_car_min": sum(|r| r.armed_with_link) as f64 / car_min.max(1e-9),
+        "chains": lens.len(), "chain_mean": lens.iter().sum::<usize>() as f64 / lens.len().max(1) as f64,
+        "chain_median": qu(&lens, 0.5), "chain_max": lens.last().copied().unwrap_or(0),
+        "chain_hist_1_to_10plus": (1..=10).map(|k| lens.iter().filter(|&&l| if k == 10 { l >= 10 } else { l == k }).count()).collect::<Vec<_>>(),
+        "land_to_link_p10_p50_p90": [qu(&l2l, 0.1), qu(&l2l, 0.5), qu(&l2l, 0.9)], "land_to_link_n": l2l.len(),
+        "link_start_to_start_p10_p50_p90": [qu(&gaps, 0.1), qu(&gaps, 0.5), qu(&gaps, 0.9)], "chained_gaps_n": gaps.len(),
+        "link_popoff": acc.link_pops as f64 / acc.link_n.max(1) as f64, "link_popoff_n": acc.link_n,
+        "link_dirs": dirs,
+        "search": {"decisions": acc.ms_pool.len(), "link_decisions": acc.link_decisions, "presses": acc.chosen.len(),
+            "valid_cands_mean": acc.valid as f64 / acc.ms_pool.len().max(1) as f64, "rearmed_cands_mean": acc.rearmed as f64 / acc.ms_pool.len().max(1) as f64,
+            "pressed_land_to_press_p10_p50_p90": [qu(&chosen_l2p, 0.1), qu(&chosen_l2p, 0.5), qu(&chosen_l2p, 0.9)],
+            "pressed_dirs_fwd_fwddiag_side_back": &chosen_dirs[..4], "pressed_wait_roll_0_m1_p1_after_a_wait": rolls,
+            "pool_threads": pool_n, "ms_pool_p50": qf(&mut tp, 0.5), "ms_pool_p99": qf(&mut tp, 0.99), "ms_pool_max": tp.last().copied().unwrap_or(f64::NAN),
+            "ms_1thread_n": acc.ms_one.len(), "ms_1thread_p50": qf(&mut t1, 0.5), "ms_1thread_p99": qf(&mut t1, 0.99),
+            "plan_mismatch_1_vs_pool": acc.mismatch,
+            "search_links": acc.search_links, "search_link_popoff": acc.search_link_pops as f64 / acc.search_links.max(1) as f64,
+            "first_decisions": acc.first_dec, "first_decisions_with_valid_link": acc.first_dec_valid as f64 / acc.first_dec.max(1) as f64,
+            "decisions_with_valid_link": acc.dec_valid as f64 / acc.ms_pool.len().max(1) as f64, "ms_cold_scratch_build": acc.ms_cold},
+    }));
+}
+
+#[derive(Default)]
+struct ChainSearchAcc {
+    runs: Vec<indococo_bot::chain_stage0::Run>,
+    car_ticks: usize,
+    link_n: usize,
+    link_pops: usize,
+    link_dirs: [usize; 5],
+    /// Search presses: (ticks from the window's landing to the press, dir, wait roll, delay from its decision).
+    chosen: Vec<(usize, usize, usize, usize)>,
+    link_decisions: usize,
+    valid: usize,
+    rearmed: usize,
+    ms_pool: Vec<f64>,
+    ms_one: Vec<f64>,
+    /// Links started by a search press / of those, popped off (z > 40 before landing / 48 ticks).
+    search_links: usize,
+    search_link_pops: usize,
+    /// First decisions of a window (age 0) / with >= 1 valid link candidate; all decisions with >= 1 valid candidate.
+    first_dec: usize,
+    first_dec_valid: usize,
+    dec_valid: usize,
+    /// Decisions that built the scratch arenas (first on the pool / first on 1 thread per worker).
+    ms_cold: Vec<f64>,
+    mismatch: usize,
+}
+
+impl ChainSearchAcc {
+    fn merge(&mut self, o: Self) {
+        self.runs.extend(o.runs);
+        self.car_ticks += o.car_ticks;
+        self.link_n += o.link_n;
+        self.link_pops += o.link_pops;
+        for i in 0..5 {
+            self.link_dirs[i] += o.link_dirs[i];
+        }
+        self.chosen.extend(o.chosen);
+        self.link_decisions += o.link_decisions;
+        self.valid += o.valid;
+        self.rearmed += o.rearmed;
+        self.ms_pool.extend(o.ms_pool);
+        self.ms_one.extend(o.ms_one);
+        self.ms_cold.extend(o.ms_cold);
+        self.search_links += o.search_links;
+        self.search_link_pops += o.search_link_pops;
+        self.first_dec += o.first_dec;
+        self.first_dec_valid += o.first_dec_valid;
+        self.dec_valid += o.dec_valid;
+        self.mismatch += o.mismatch;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chain_search_worker(
+    mix: &[WeightedSetter], ckpt: &Path, seeded: bool, episodes: usize, steps: usize, search: bool, pool_n: usize, t1_every: usize, seed: u64,
+) -> ChainSearchAcc {
+    use indococo_bot::chain_search::{Ctl, Scratch, Want, plan};
+    use indococo_bot::chain_stage0::{Truth, WAVEDASH, score};
+    use rlgymppo::rlgym::rocketsim::CarControls;
+    let dev = Device::flex();
+    let na = load_actor(ckpt, &dev);
+    let mut nrng = SmallRng::seed_from_u64(seed);
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(pool_n).build().expect("pool");
+    let pool1 = rayon::ThreadPoolBuilder::new().num_threads(1).build().expect("pool1");
+    let (mut scratch, mut scratch1) = (Scratch::default(), Scratch::default());
+    let tick = indococo_bot::consts::TICK_SKIP as usize;
+    let mut acc = ChainSearchAcc::default();
+    let mut n_dec = 0usize;
+    let mut t1_built = false;
+    for _ep in 0..episodes {
+        let mut env = indococo_bot::env::create_env_sized(&RewardConfig::default(), mix, 1);
+        let (mut state, mut obs, _) = env.reset();
+        let n = state.cars.len();
+        let mut truth: Vec<Truth> = (0..n).map(|i| Truth::new(env.arena.get_car_state(i), false)).collect();
+        let mut trace: Vec<Vec<(bool, bool)>> = vec![Vec::new(); n];
+        let mut zs: Vec<Vec<f32>> = vec![Vec::new(); n];
+        let mut dirs: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut last_start: Vec<Option<usize>> = vec![None; n];
+        let mut ctl: Vec<Ctl> = vec![Ctl::default(); n];
+        let mut over = vec![false; n];
+        let mut win_open: Vec<Option<usize>> = vec![None; n];
+        let mut search_starts: Vec<Vec<usize>> = vec![Vec::new(); n];
+        if search && seeded {
+            // shortcut: decisions start at tick 1, so tick 0 runs the policy's first action; fine for a 1-tick lag.
+            for (i, c) in ctl.iter_mut().enumerate().take(2.min(n)) {
+                // the spawn is the armed landing (trace tick 0); the first actionable tick is 1
+                c.open(1);
+                win_open[i] = Some(1);
+            }
+        }
+        for _ in 0..steps {
+            let oa: Vec<&Vec<f32>> = obs.iter().collect();
+            let acts: Vec<usize> = argmax_actions(&na, &oa, &dev)
+                .into_iter()
+                .map(|x| if nrng.random_bool(RATES_RANDOM_ACTION) { nrng.random_range(0..N_ACTIONS) } else { x })
+                .collect();
+            env.pre_step(&state, &acts);
+            let pol: Vec<CarControls> = (0..n).map(|i| *env.arena.get_car_controls(i)).collect();
+            let rel = if rlgymppo::dash_macro::enabled() { rlgymppo::dash_macro::release(&mut env.arena) } else { Vec::new() };
+            for k in 0..tick {
+                let t = trace[0].len();
+                if search {
+                    for i in 0..n {
+                        let mut w = ctl[i].want(t);
+                        if let Want::Plan(md) = w {
+                            let c0 = std::time::Instant::now();
+                            let p = plan(&env.arena, i, pol[i], md, &pool, &mut scratch);
+                            // the first decision builds the scratch arenas (one-off clones): timed apart
+                            let ms = c0.elapsed().as_secs_f64() * 1e3;
+                            if n_dec == 0 { acc.ms_cold.push(ms) } else { acc.ms_pool.push(ms) }
+                            n_dec += 1;
+                            if n_dec % t1_every.max(1) == 0 {
+                                let c1 = std::time::Instant::now();
+                                let p1 = plan(&env.arena, i, pol[i], md, &pool1, &mut scratch1);
+                                let ms = c1.elapsed().as_secs_f64() * 1e3;
+                                if t1_built { acc.ms_one.push(ms) } else { acc.ms_cold.push(ms) }
+                                t1_built = true;
+                                acc.mismatch += usize::from(p1 != p);
+                            }
+                            (acc.valid, acc.rearmed) = (acc.valid + p.n_valid, acc.rearmed + p.n_rearmed);
+                            acc.link_decisions += usize::from(p.link.is_some());
+                            acc.dec_valid += usize::from(p.n_valid > 0);
+                            if md + 1 == indococo_bot::chain_search::LINK_WINDOW {
+                                acc.first_dec += 1;
+                                acc.first_dec_valid += usize::from(p.n_valid > 0);
+                            }
+                            ctl[i].decide(t, &p);
+                            w = ctl[i].want(t);
+                        }
+                        match w {
+                            Want::Ctl(c) => {
+                                env.arena.set_car_controls(i, c);
+                                over[i] = true;
+                            }
+                            _ => {
+                                if over[i] {
+                                    env.arena.set_car_controls(i, pol[i]);
+                                }
+                                over[i] = false;
+                            }
+                        }
+                    }
+                }
+                env.step_physics(1);
+                if k == 0 && !rel.is_empty() {
+                    // overridden cars get their search controls again before the next tick
+                    rlgymppo::dash_macro::restore(&mut env.arena, &rel);
+                }
+                for i in 0..n {
+                    let st = *env.arena.get_car_state(i);
+                    let (s, l) = truth[i].tick(&st);
+                    let tt = trace[i].len();
+                    if s {
+                        last_start[i] = Some(tt);
+                        let tq = st.flip_rel_torque;
+                        dirs[i].push(indococo_bot::h2h_counters::dodge_dir(tq.x, tq.y));
+                        if search && ctl[i].commit.is_some() && win_open[i].is_some() {
+                            let (c, _) = ctl[i].commit.expect("commit");
+                            acc.chosen.push((tt + 1 - win_open[i].expect("win"), c.dir, c.roll, c.delay));
+                            search_starts[i].push(tt);
+                        }
+                    } else {
+                        dirs[i].push(usize::MAX);
+                    }
+                    let armed = l && last_start[i].is_some_and(|s0| tt - s0 <= WAVEDASH);
+                    if l {
+                        last_start[i] = None;
+                    }
+                    trace[i].push((s, l));
+                    zs[i].push(st.phys.pos.z);
+                    if search {
+                        ctl[i].observe(tt + 1, s, l, armed);
+                        if l {
+                            win_open[i] = armed.then_some(tt + 1);
+                        } else if s {
+                            win_open[i] = None;
+                        }
+                    }
+                }
+                if seeded && trace[0].len() == 1 {
+                    for tr in trace.iter_mut().take(2.min(n)) {
+                        tr[0].1 = true;
+                    }
+                }
+            }
+            let res = env.post_step();
+            if res.is_terminal || res.truncated {
+                break;
+            }
+            (state, obs) = (res.state, res.obs);
+        }
+        for i in 0..n {
+            let r = score(&trace[i], seeded && i < 2);
+            acc.car_ticks += trace[i].len();
+            for &s0 in &r.link_ticks {
+                let end = (s0 + 48).min(trace[i].len());
+                let land = (s0 + 1..end).find(|&u| trace[i][u].1).unwrap_or(end);
+                let pop = zs[i][s0..land].iter().any(|&z| z > 40.0);
+                acc.link_n += 1;
+                acc.link_pops += usize::from(pop);
+                if search_starts[i].contains(&s0) {
+                    acc.search_links += 1;
+                    acc.search_link_pops += usize::from(pop);
+                }
+                if let Some(&d) = dirs[i].get(s0).filter(|&&d| d < 5) {
+                    acc.link_dirs[d] += 1;
+                }
+            }
+            acc.runs.push(r);
+        }
+    }
+    acc
 }
 
 fn galactus_drill_eval(ckpt: &Path, set: &str, episodes: usize, threads: usize) {

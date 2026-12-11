@@ -1,0 +1,114 @@
+diff -ru a/include/rocketgpu/rocketsim_compat.h b/include/rocketgpu/rocketsim_compat.h
+--- a/include/rocketgpu/rocketsim_compat.h
++++ b/include/rocketgpu/rocketsim_compat.h
+@@ -283,6 +283,9 @@
+     bool IsBallProbablyGoingIn(float max_time = 2.0f, float extra_margin = 0.0f, rocketgpu::Team* goal_team_out = nullptr) const;
+ 
+     Arena* Clone(bool copy_callbacks) const;
++    // indococo chain search: Clone(false) into this existing arena (same mode, cars and slots) without re-creating
++    // the BatchSim, which dominates Clone's cost. Throws on a shape mismatch.
++    void CopyStateFrom(const Arena& src);
+ 
+     std::vector<BoostPadState> GetBoostPadStates() const;
+ 
+diff -ru a/rust/shim/shim.cpp b/rust/shim/shim.cpp
+--- a/rust/shim/shim.cpp
++++ b/rust/shim/shim.cpp
+@@ -632,6 +632,16 @@
+     });
+ }
+ 
++int rg_arena_copy_state(RgArena* dst, const RgArena* src) {
++    KWI45_LOCK;
++    return Guard([&] {
++        const_cast<RgArena*>(src)->Sync();
++        dst->Sync();
++        dst->arena->CopyStateFrom(*src->arena);
++        dst->v2e_from_batch = false;
++    });
++}
++
+ void rg_arena_free(RgArena* arena) {
+     KWI45_LOCK;
+     delete arena; 
+diff -ru a/rust/shim/shim.h b/rust/shim/shim.h
+--- a/rust/shim/shim.h
++++ b/rust/shim/shim.h
+@@ -57,6 +57,8 @@
+ const char* rg_last_error();
+ int rg_arena_new(uint32_t mode, uint32_t no_ball_rot, const RgPad* custom_pads, int32_t custom_pad_count, RgArena** out);
+ int rg_arena_clone(const RgArena* arena, RgArena** out);
++// indococo chain search: copy src's full state into dst (same cars), see rc::Arena::CopyStateFrom.
++int rg_arena_copy_state(RgArena* dst, const RgArena* src);
+ void rg_arena_free(RgArena* arena);
+ int rg_add_car(RgArena* arena, uint32_t team, const RgCarConfig* config, uint32_t* id_out);
+ int rg_remove_car(RgArena* arena, uint32_t id);
+diff -ru a/rust/src/ffi.rs b/rust/src/ffi.rs
+--- a/rust/src/ffi.rs
++++ b/rust/src/ffi.rs
+@@ -172,6 +172,7 @@
+     pub fn rg_last_error() -> *const c_char;
+     pub fn rg_arena_new(mode: u32, no_ball_rot: u32, custom_pads: *const RgPad, custom_pad_count: i32, out: *mut *mut RgArena) -> c_int;
+     pub fn rg_arena_clone(arena: *const RgArena, out: *mut *mut RgArena) -> c_int;
++    pub fn rg_arena_copy_state(dst: *mut RgArena, src: *const RgArena) -> c_int;
+     pub fn rg_arena_free(arena: *mut RgArena);
+     pub fn rg_add_car(arena: *mut RgArena, team: u32, config: *const RgCarConfig, id_out: *mut u32) -> c_int;
+     pub fn rg_remove_car(arena: *mut RgArena, id: u32) -> c_int;
+diff -ru a/rust/src/lib.rs b/rust/src/lib.rs
+--- a/rust/src/lib.rs
++++ b/rust/src/lib.rs
+@@ -854,6 +854,25 @@
+ }
+ 
+ impl Arena {
++    /// indococo chain search: [`Clone::clone`] into this arena (same game mode, cars and slots) without re-creating
++    /// the simulator (`rg_arena_copy_state`); panics on a shape mismatch.
++    pub fn copy_state_from(&mut self, src: &Arena) {
++        assert!(
++            self.cars.len() == src.cars.len() && self.cars.iter().zip(&src.cars).all(|(a, b)| a.id == b.id),
++            "copy_state_from: different cars"
++        );
++        check(unsafe { ffi::rg_arena_copy_state(self.raw.as_ptr(), src.raw.as_ptr()) });
++        for (d, s) in self.cars.iter_mut().zip(&src.cars) {
++            (d.info, d.controls, d.state) = (s.info, s.controls, OnceCell::new());
++        }
++        self.config = src.config.clone();
++        self.ball = OnceCell::new();
++        self.pad_cooldowns = OnceCell::new();
++        self.events.clone_from(&src.events);
++    }
++}
++
++impl Arena {
+     pub fn new(game_mode: GameMode) -> Self {
+         Self::new_with_config(ArenaConfig::new(game_mode))
+     }
+diff -ru a/src/rocketsim_compat.cpp b/src/rocketsim_compat.cpp
+--- a/src/rocketsim_compat.cpp
++++ b/src/rocketsim_compat.cpp
+@@ -429,6 +429,25 @@
+     a->dirty_ = true;
+     return a;
+ }
++void Arena::CopyStateFrom(const Arena& src) {
++    if (&src == this) return;
++    if (src.mode_ != mode_ || src.car_count_ != car_count_ || src.slot_to_id_ != slot_to_id_ || src.teams_ != teams_) {
++        throw std::invalid_argument("Arena::CopyStateFrom: different arena shape");
++    }
++    src.PullStates();
++    sim_->set_mutator_config(src.sim_->config().mutator);
++    tick_count_ = src.tick_count_;
++    next_car_id_ = src.next_car_id_;
++    slot_used_ = src.slot_used_;
++    configs_ = src.configs_;
++    controls_ = src.controls_;
++    car_states_ = src.car_states_;
++    ball_states_ = src.ball_states_;
++    sim_->set_car_configs(configs_.data(), configs_.size());
++    sim_->copy_state_from(*src.sim_);
++    extra_hit_guess_ = src.extra_hit_guess_;
++    dirty_ = true;
++}
+ bool Arena::IsBallScored() const {
+     PullStates();
+     const BallState& b = ball_states_[0];

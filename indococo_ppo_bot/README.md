@@ -46,6 +46,7 @@ indococo_ppo_bot/
     expert.rs             FR5 scripted flip reset expert in the 90-action space (lookahead reset + dodge use)
     team.rs               TM1 team helpers: closest / last-back / double commit, TouchTracker (passes, double taps), step source
     team_setters.rs       TM1 setters: team_play, aerial_pass, backboard_double_tap, support-car placement
+    chain_search.rs       offline search-only chain-dash controller (state-copied rollouts over press delay x dodge direction x wait roll)
     galactus.rs           Galactus (GigaLearn) port: GalactusOBS + ball prediction, DefaultAction, frozen net; league opponent
     bc_cli.rs             FR5 `curr` / `normal-obs` subcommands (included by bin/train.rs)
     rewards/
@@ -189,6 +190,24 @@ The A-link watcher (`experiments/v2g_alinks_watch.sh`, tmux `v2g_alinks`) follow
   rocked pose (1-2 wheels, z < 40) with the press-tick pose (wheels, suspension, vz, roll, roll rate) and pop-off
   (max z > 40 in 12 ticks); links split seeded (chain from a chain_seed spawn) / natural, mid-chain / last; spawn pose
   after 0-3 ticks. `chain_stage0::delay_sweep` (`STAGE0_DELAY=1`) sweeps the oracle's press delay after landing.
+- *Chain search, offline* (`src/chain_search.rs`, Emmett 2026-12-10, write-up `replay-analysis/search_research/
+  chain_search_offline.md` on the box): a search-only chain-dash controller on exact copies of the live arena. Data path:
+  env tick loop (`indococo-train chain-search <ckpt> <kickoff|chain_seed> <episodes> <steps> <policy|search> [workers]
+  [pool]`) -> per car Stage 0 `Truth` (dodge start / landing / armed) -> `chain_search::Ctl` (an armed landing or a
+  chain_seed spawn opens a 36-tick window; decisions at age 0 / 8 / 16 / 24 until a press, <= 10 search links per
+  chain) -> `chain_search::plan`: the live arena is state-copied (`Arena::copy_state_from`, RocketGPU
+  `rg_arena_copy_state` from `v2/patches/rocketgpu-chainsearch.patch`; `Arena::clone` only builds the reusable
+  `Scratch` arenas once) into one arena per (wait roll 0/-1/+1, press delay 0..28 step 2) task on a rayon pool, each
+  task branches 8 dodge directions (360 link candidates) plus one don't-link rollout (the policy's current controls
+  held), 48 ticks open-loop, other cars hold their last input -> hard rejects (pop-off z > 40 before the dodge lands,
+  flip lost while waiting, press that does not dodge, no landing by the horizon, flip gone at the horizon) -> score =
+  ground speed gained along the decision-time ground heading + 100 if re-armed (dash landing, >= 2 wheels, flip
+  available, z <= 40); best wins, don't-link wins ties -> tick-level override controls (Stage 0 neutral throttle 0 +
+  handbrake, wait roll, dodge-only jump edge + direction held) until the link lands -> `chain_stage0::score` (links per
+  armed landing, `Run::chain_lens`, gaps, land -> link) + link pop-off, dodge directions and per-decision ms (pool and
+  1 thread, the same plan asserted). `policy` mode = the checkpoint alone on the same setups. Test:
+  `chain_search::tests::clone_continues_bit_exact` (clone and state copy stay bit-identical through a dodge; plan on 1
+  vs 4 threads equal); `clone_and_tick_cost` (ignored) prints clone / copy / tick us.
 - Training drills use `attacker = "playback"` (the port as attacker cut collection to 4-6k SPS); the mid-eval drill
   eval uses the port.
 

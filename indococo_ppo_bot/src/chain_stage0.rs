@@ -32,7 +32,7 @@ use rlgymppo::dash_macro;
 use rlgymppo::rlgym::rocketsim::{init, Arena, CarBodyConfig, CarControls, CarState, GameMode, Team, Vec3A};
 
 /// Dodge -> landing within 0.25 s = a wavedash (the V2c metric / Chiefs' proxy).
-const WAVEDASH: usize = 30;
+pub const WAVEDASH: usize = 30;
 const WINDOW: usize = rlgymppo::dash_macro::V2F_LINK_WINDOW_TICKS as usize;
 pub(crate) use crate::chain_seed::{TitanLand, titan_lands};
 
@@ -82,6 +82,9 @@ pub struct Run {
     pub gaps: Vec<usize>,
     pub max_links_in_chain: usize,
     pub max_strict_chain: usize,
+    /// Links per chain (every chain, in order; a chain = consecutive links, each from the previous link's own armed
+    /// landing). `chain_search` reports mean / median / max from it.
+    pub chain_lens: Vec<usize>,
     pub speed_end: f32,
     /// `ReplayProxyDash` (h2h eval counter) floor dashes / links, per 8-tick step.
     pub proxy_dashes: usize,
@@ -345,12 +348,20 @@ pub fn score(trace: &[(bool, bool)], seed_armed: bool) -> Run {
                 r.gaps.push(s0 - ps);
                 cur += 1;
             }
-            _ => cur = 1,
+            _ => {
+                if cur > 0 {
+                    r.chain_lens.push(cur);
+                }
+                cur = 1;
+            }
         }
         cur_strict = if strict { cur_strict + 1 } else { 0 };
         r.max_links_in_chain = r.max_links_in_chain.max(cur);
         r.max_strict_chain = r.max_strict_chain.max(cur_strict);
         prev = Some((s0, li, strict));
+    }
+    if cur > 0 {
+        r.chain_lens.push(cur);
     }
     r
 }
