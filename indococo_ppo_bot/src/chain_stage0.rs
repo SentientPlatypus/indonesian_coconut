@@ -93,6 +93,9 @@ pub struct Run {
     pub land_to_dodge: Vec<usize>,
     /// Link start ticks (for cross-checks against the proxy).
     pub link_ticks: Vec<usize>,
+    /// Chain position of every link (parallel to link_ticks): 0 = single (chain of 1), 1 = first of a longer chain,
+    /// 2 = mid (followed by another link), 3 = last of a longer chain.
+    pub link_pos: Vec<u8>,
     /// Wheels in contact after the warm-up tick(s) (2 = Titan's rocked link pose; 4 = the seed's z / roll is wrong).
     pub wheels_after_warmup: usize,
 }
@@ -342,7 +345,8 @@ pub fn score(trace: &[(bool, bool)], seed_armed: bool) -> Run {
     // chain = consecutive links, each from the previous link's own (armed) landing
     let (mut cur, mut cur_strict) = (0usize, 0usize);
     let mut prev: Option<(usize, usize, bool)> = None;
-    for &(s0, li, strict) in &links {
+    let mut chain_starts: Vec<usize> = Vec::new();
+    for (k, &(s0, li, strict)) in links.iter().enumerate() {
         match prev {
             Some((ps, pli, pstrict)) if pstrict && li == pli + 1 => {
                 r.gaps.push(s0 - ps);
@@ -353,6 +357,7 @@ pub fn score(trace: &[(bool, bool)], seed_armed: bool) -> Run {
                     r.chain_lens.push(cur);
                 }
                 cur = 1;
+                chain_starts.push(k);
             }
         }
         cur_strict = if strict { cur_strict + 1 } else { 0 };
@@ -362,6 +367,12 @@ pub fn score(trace: &[(bool, bool)], seed_armed: bool) -> Run {
     }
     if cur > 0 {
         r.chain_lens.push(cur);
+    }
+    for (c, &a) in chain_starts.iter().enumerate() {
+        let b = chain_starts.get(c + 1).copied().unwrap_or(links.len());
+        for k in a..b {
+            r.link_pos.push(if b - a == 1 { 0 } else if k == a { 1 } else if k == b - 1 { 3 } else { 2 });
+        }
     }
     r
 }
@@ -533,6 +544,7 @@ mod tests {
         assert_eq!(r.gaps, vec![25]);
         assert_eq!((r.max_links_in_chain, r.max_strict_chain), (2, 1));
         assert_eq!(r.link_ticks, vec![20, 45]);
+        assert_eq!(r.link_pos.len(), r.link_ticks.len());
         // without the seed arm the first landing is not a dash landing (no dodge seen)
         assert_eq!(score(&t, false).armed_counted, 2);
     }

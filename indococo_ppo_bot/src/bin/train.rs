@@ -2657,13 +2657,16 @@ fn chain_search_eval(ckpt: &Path, setter: &str, episodes: usize, steps: usize, s
     // CHAIN_SEARCH_ENTRY=1: the entry-dash search (dodge direction + timing when the policy starts a dash)
     let entry = search && std::env::var("CHAIN_SEARCH_ENTRY").is_ok_and(|v| v == "1");
     let t1_every: usize = std::env::var("CHAIN_SEARCH_T1_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(10);
+    // CHAIN_SEARCH_TEAM=n: cars per team (default 1). CHAIN_SEARCH_AB=1: only side A (alternating teams) searches, side B plays plain.
+    let team_size: usize = std::env::var("CHAIN_SEARCH_TEAM").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let ab = std::env::var("CHAIN_SEARCH_AB").is_ok_and(|v| v == "1");
     let per = episodes.div_ceil(workers);
     let t0 = std::time::Instant::now();
     let parts: Vec<ChainSearchAcc> = std::thread::scope(|s| {
         let hs: Vec<_> = (0..workers)
             .map(|w| {
                 let mix = &mix;
-                s.spawn(move || chain_search_worker(mix, ckpt, setter == "chain_seed", per, steps, search, air, entry, pool_n, t1_every, 9100 + w as u64))
+                s.spawn(move || chain_search_worker(mix, ckpt, setter == "chain_seed", per, steps, search, air, entry, team_size, ab, pool_n, t1_every, 9100 + w as u64))
             })
             .collect();
         hs.into_iter().map(|h| h.join().expect("worker")).collect()
@@ -2733,6 +2736,16 @@ fn chain_search_eval(ckpt: &Path, setter: &str, episodes: usize, steps: usize, s
         "link_start_to_start_p10_p50_p90": [qu(&gaps, 0.1), qu(&gaps, 0.5), qu(&gaps, 0.9)], "chained_gaps_n": gaps.len(),
         "link_popoff": acc.link_pops as f64 / acc.link_n.max(1) as f64, "link_popoff_n": acc.link_n,
         "link_dirs": dirs,
+        "ab": {"on": ab, "team_size": team_size, "games_a_win_b_win_draw": acc.games,
+            "gate": {"on": indococo_bot::chain_search::gate().on, "intents": acc.gate_intents, "armed_ball_near_opp_closing": acc.gate_why},
+            "sides": acc.side.iter().map(|sd| {
+                let mut ls: Vec<usize> = sd.runs.iter().flat_map(|r| r.chain_lens.iter().copied()).collect();
+                ls.sort_unstable();
+                serde_json::json!({"car_minutes": sd.car_ticks as f64 / 7200.0, "goals": sd.goals, "touch_steps": sd.touch_steps, "hard_steps": sd.hard_steps,
+                    "armed": sd.runs.iter().map(|r| r.armed_counted).sum::<usize>(), "links": sd.runs.iter().map(|r| r.armed_with_link).sum::<usize>(),
+                    "chains": ls.len(), "chain_len_sum": ls.iter().sum::<usize>(),
+                    "pos_n_single_first_mid_last": sd.pos_n, "pos_pop": sd.pos_pop, "search_pos_n": sd.spos_n, "search_pos_pop": sd.spos_pop})
+            }).collect::<Vec<_>>()},
         "landing": {"n": acc.land.len(), "vz_p10_p50_p90": [lq(|x| x.0, 0.1), lq(|x| x.0, 0.5), lq(|x| x.0, 0.9)],
             "abs_roll_rate_p10_p50_p90": [lq(|x| x.1, 0.1), lq(|x| x.1, 0.5), lq(|x| x.1, 0.9)], "abs_roll_deg_p10_p50_p90": [lq(|x| x.2, 0.1), lq(|x| x.2, 0.5), lq(|x| x.2, 0.9)]},
         "entry": {"on": entry, "decisions": acc.entry_dec, "moved": acc.entry_moved, "armed_cands_mean": acc.entry_armed_cands as f64 / acc.entry_dec.max(1) as f64,
@@ -2754,8 +2767,31 @@ fn chain_search_eval(ckpt: &Path, setter: &str, episodes: usize, steps: usize, s
     }));
 }
 
+/// Per-side A/B counters (side 0 = the searched side A, side 1 = plain B; a plain run puts every car on side 0).
+#[derive(Default)]
+struct SideAcc {
+    runs: Vec<indococo_bot::chain_stage0::Run>,
+    car_ticks: usize,
+    /// 8-tick steps with a ball touch by a car of this side / of those with the ball >= 2300 uu/s after the step.
+    touch_steps: usize,
+    hard_steps: usize,
+    goals: usize,
+    /// Links / pop-offs by chain position (0 single, 1 first of a longer chain, 2 mid, 3 last of a longer chain), all
+    /// links and search presses.
+    pos_n: [usize; 4],
+    pos_pop: [usize; 4],
+    spos_n: [usize; 4],
+    spos_pop: [usize; 4],
+}
+
 #[derive(Default)]
 struct ChainSearchAcc {
+    side: [SideAcc; 2],
+    /// A wins / B wins / draws (A/B only).
+    games: [usize; 3],
+    /// Entry-gate counters: dash intents seen / by gate verdict (0 armed, 1 ball near, 2 opponent closing).
+    gate_intents: usize,
+    gate_why: [usize; 3],
     runs: Vec<indococo_bot::chain_stage0::Run>,
     car_ticks: usize,
     link_n: usize,
@@ -2797,6 +2833,22 @@ struct ChainSearchAcc {
 
 impl ChainSearchAcc {
     fn merge(&mut self, o: Self) {
+        for sd in 0..2 {
+            let (a, b) = (&mut self.side[sd], &o.side[sd]);
+            a.runs.extend(b.runs.iter().cloned());
+            (a.car_ticks, a.touch_steps, a.hard_steps, a.goals) = (a.car_ticks + b.car_ticks, a.touch_steps + b.touch_steps, a.hard_steps + b.hard_steps, a.goals + b.goals);
+            for k in 0..4 {
+                a.pos_n[k] += b.pos_n[k];
+                a.pos_pop[k] += b.pos_pop[k];
+                a.spos_n[k] += b.spos_n[k];
+                a.spos_pop[k] += b.spos_pop[k];
+            }
+        }
+        for k in 0..3 {
+            self.games[k] += o.games[k];
+            self.gate_why[k] += o.gate_why[k];
+        }
+        self.gate_intents += o.gate_intents;
         self.runs.extend(o.runs);
         self.car_ticks += o.car_ticks;
         self.link_n += o.link_n;
@@ -2833,7 +2885,7 @@ impl ChainSearchAcc {
 
 #[allow(clippy::too_many_arguments)]
 fn chain_search_worker(
-    mix: &[WeightedSetter], ckpt: &Path, seeded: bool, episodes: usize, steps: usize, search: bool, air: bool, entry: bool, pool_n: usize, t1_every: usize, seed: u64,
+    mix: &[WeightedSetter], ckpt: &Path, seeded: bool, episodes: usize, steps: usize, search: bool, air: bool, entry: bool, team_size: usize, a_only: bool, pool_n: usize, t1_every: usize, seed: u64,
 ) -> ChainSearchAcc {
     use indococo_bot::chain_search::{AIR_EVERY, AirCand, Ctl, ENTRY_HORIZON, EntryCand, Scratch, Want, air_ctl, air_trigger, entry_ctl, plan, plan_air, plan_entry, pose_deg, pose_ok};
     use indococo_bot::chain_stage0::{Truth, WAVEDASH, score};
@@ -2849,9 +2901,15 @@ fn chain_search_worker(
     let mut n_dec = 0usize;
     let mut t1_built = false;
     for _ep in 0..episodes {
-        let mut env = indococo_bot::env::create_env_sized(&RewardConfig::default(), mix, 1);
+        let mut env = indococo_bot::env::create_env_sized(&RewardConfig::default(), mix, team_size);
         let (mut state, mut obs, _) = env.reset();
         let n = state.cars.len();
+        // A/B: the searched side alternates every episode (a_only); otherwise every car searches (side 0 = all)
+        let a_team = if a_only { (_ep % 2) as u8 } else { 0 };
+        let teams: Vec<u8> = state.cars.iter().map(|(ci, _)| ci.team as u8).collect();
+        let srch: Vec<bool> = (0..n).map(|i| search && (!a_only || teams[i] == a_team)).collect();
+        let side_of = |i: usize| if a_only { usize::from(teams[i] != a_team) } else { 0 };
+        let (mut touch_steps, mut hard_steps, mut goal_team) = ([0usize; 2], [0usize; 2], None::<u8>);
         let mut truth: Vec<Truth> = (0..n).map(|i| Truth::new(env.arena.get_car_state(i), false)).collect();
         let mut trace: Vec<Vec<(bool, bool)>> = vec![Vec::new(); n];
         let mut zs: Vec<Vec<f32>> = vec![Vec::new(); n];
@@ -2887,6 +2945,9 @@ fn chain_search_worker(
                 let t = trace[0].len();
                 if search {
                     for i in 0..n {
+                        if !srch[i] {
+                            continue;
+                        }
                         // a dash intent: the macro is releasing a held jump (held), or a fresh dodge press right after a floor jump
                         let (held, fresh) = {
                             let (cs, now) = (env.arena.get_car_state(i), &pol[i]);
@@ -2896,7 +2957,16 @@ fn chain_search_worker(
                                 now.jump && dodge && !cs.prev_controls().jump && cs.has_jumped && !cs.has_flipped && !cs.has_double_jumped && !cs.is_on_ground() && !cs.is_demoed && cs.phys.pos.z < rlgymppo::dash_macro::MAX_Z,
                             )
                         };
+                        let mut armed_gate = true;
                         if entry && k == 0 && (held || fresh) && entry_cmd[i].is_none_or(|(_, t0, _)| t >= t0 + ENTRY_HORIZON) {
+                            // Emmett's arming gate (CHAIN_SEARCH_GATE=1): far from the ball, no opponent closing on it
+                            let opps: Vec<_> = (0..n).filter(|&j| teams[j] != teams[i]).map(|j| { let p = env.arena.get_car_state(j).phys; (p.pos, p.vel) }).collect();
+                            let why = indococo_bot::chain_search::gate_block(&indococo_bot::chain_search::gate(), env.arena.get_car_state(i).phys.pos, env.arena.get_ball_state().phys.pos, &opps);
+                            acc.gate_intents += 1;
+                            acc.gate_why[usize::from(why)] += 1;
+                            armed_gate = why == 0;
+                        }
+                        if entry && armed_gate && k == 0 && (held || fresh) && entry_cmd[i].is_none_or(|(_, t0, _)| t >= t0 + ENTRY_HORIZON) {
                             let c0 = std::time::Instant::now();
                             let ep = plan_entry(&env.arena, i, pol[i], held, &pool, &mut scratch);
                             let ms = c0.elapsed().as_secs_f64() * 1e3;
@@ -3013,7 +3083,7 @@ fn chain_search_worker(
                     }
                     trace[i].push((s, l));
                     zs[i].push(st.phys.pos.z);
-                    if search {
+                    if search && srch[i] {
                         ctl[i].observe(tt + 1, s, l, armed);
                         if l {
                             win_open[i] = armed.then_some(tt + 1);
@@ -3029,28 +3099,59 @@ fn chain_search_worker(
                 }
             }
             let res = env.post_step();
+            {
+                let view = env.get_shared_info().view(&res.state);
+                let fast = res.state.ball.phys.vel.length() >= 2300.0;
+                for (i, c) in view.cars.iter().enumerate() {
+                    if c.ball_touches > 0 {
+                        touch_steps[side_of(i)] += 1;
+                        hard_steps[side_of(i)] += usize::from(fast);
+                    }
+                }
+                if res.is_terminal && res.state.is_ball_scored() {
+                    goal_team = Some(u8::from(res.state.ball.phys.pos.y < 0.0)); // y > 0 = blue (team 0) scored
+                }
+            }
             if res.is_terminal || res.truncated {
                 break;
             }
             (state, obs) = (res.state, res.obs);
         }
+        for sd in 0..2 {
+            acc.side[sd].touch_steps += touch_steps[sd];
+            acc.side[sd].hard_steps += hard_steps[sd];
+        }
+        if a_only {
+            match goal_team {
+                Some(g) if g == a_team => { acc.side[0].goals += 1; acc.games[0] += 1 }
+                Some(_) => { acc.side[1].goals += 1; acc.games[1] += 1 }
+                None => acc.games[2] += 1,
+            }
+        }
         for i in 0..n {
             let r = score(&trace[i], seeded && i < 2);
             acc.car_ticks += trace[i].len();
-            for &s0 in &r.link_ticks {
+            acc.side[side_of(i)].car_ticks += trace[i].len();
+            for (kk, &s0) in r.link_ticks.iter().enumerate() {
                 let end = (s0 + 48).min(trace[i].len());
                 let land = (s0 + 1..end).find(|&u| trace[i][u].1).unwrap_or(end);
                 let pop = zs[i][s0..land].iter().any(|&z| z > 40.0);
                 acc.link_n += 1;
                 acc.link_pops += usize::from(pop);
+                let (sd, pos) = (side_of(i), usize::from(r.link_pos.get(kk).copied().unwrap_or(0)));
+                acc.side[sd].pos_n[pos] += 1;
+                acc.side[sd].pos_pop[pos] += usize::from(pop);
                 if search_starts[i].contains(&s0) {
                     acc.search_links += 1;
                     acc.search_link_pops += usize::from(pop);
+                    acc.side[sd].spos_n[pos] += 1;
+                    acc.side[sd].spos_pop[pos] += usize::from(pop);
                 }
                 if let Some(&d) = dirs[i].get(s0).filter(|&&d| d < 5) {
                     acc.link_dirs[d] += 1;
                 }
             }
+            acc.side[side_of(i)].runs.push(r.clone());
             acc.runs.push(r);
         }
     }

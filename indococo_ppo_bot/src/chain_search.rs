@@ -58,6 +58,9 @@ pub const POP_Z: f32 = 40.0;
 pub struct Opts {
     pub drive: bool,
     pub zall: bool,
+    /// CHAIN_SEARCH_ENTRY_SAFE=1: an entry dodge may only be pressed on descent (z <= 60, vz <= 0) and a plan whose z
+    /// exceeds 40 after the dodge is rejected.
+    pub entry_safe: bool,
 }
 
 #[must_use]
@@ -65,7 +68,7 @@ pub fn opts() -> Opts {
     static O: std::sync::OnceLock<Opts> = std::sync::OnceLock::new();
     *O.get_or_init(|| {
         let on = |k: &str| std::env::var(k).is_ok_and(|v| v == "1");
-        Opts { drive: on("CHAIN_SEARCH_DRIVE"), zall: on("CHAIN_SEARCH_ZALL") }
+        Opts { drive: on("CHAIN_SEARCH_DRIVE"), zall: on("CHAIN_SEARCH_ZALL"), entry_safe: on("CHAIN_SEARCH_ENTRY_SAFE") }
     })
 }
 
@@ -482,10 +485,20 @@ pub fn entry_score(st: &CarState, vz_land: f32, torque_x: f32, armed: bool) -> f
 fn entry_rollout(a: &mut Arena, car: usize, c: Option<EntryCand>, base: &CarControls, held: bool) -> (f32, bool) {
     let mut truth = Truth::new(a.get_car_state(car), false);
     let (mut start, mut land, mut vz, mut tq): (Option<usize>, Option<usize>, f32, f32) = (None, None, 0.0, 0.0);
+    let safe = opts().entry_safe && c.is_some();
     for t in 0..ENTRY_HORIZON {
+        if safe && c.is_some_and(|c| t == ENTRY_DELAYS[c.delay]) {
+            let st = a.get_car_state(car);
+            if st.phys.pos.z > 60.0 || st.phys.vel.z > 0.0 {
+                return (-1000.0, false); // pressed off a rise / too high
+            }
+        }
         a.set_car_controls(car, c.map_or_else(|| entry_noop_ctl(t, base, held), |c| entry_ctl(c, t, base)));
         a.step_tick();
         let st = a.get_car_state(car);
+        if safe && start.is_some() && land.is_none() && st.phys.pos.z > POP_Z {
+            return (-1000.0, false); // pops above 40 after the dodge
+        }
         let (s, l) = truth.tick(st);
         if s && start.is_none() {
             (start, tq) = (Some(t), st.flip_rel_torque.x);
@@ -540,6 +553,42 @@ pub fn plan_entry(root: &Arena, car: usize, base: CarControls, held: bool, pool:
         }
     }
     best
+}
+
+/// Entry-search arming gate (Emmett 2026-12-10), CHAIN_SEARCH_GATE=1: the search arms only when the car is at least
+/// CHAIN_SEARCH_GATE_DIST (default 1500) uu from the ball and no opponent is within CHAIN_SEARCH_GATE_OPP (default
+/// 1000) uu of the ball while closing on it. Off = always armed (the 2026-12-10 baseline).
+#[derive(Clone, Copy, Debug)]
+pub struct Gate {
+    pub on: bool,
+    pub dist: f32,
+    pub opp: f32,
+}
+
+#[must_use]
+pub fn gate() -> Gate {
+    static G: std::sync::OnceLock<Gate> = std::sync::OnceLock::new();
+    *G.get_or_init(|| {
+        let f = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        Gate { on: std::env::var("CHAIN_SEARCH_GATE").is_ok_and(|v| v == "1"), dist: f("CHAIN_SEARCH_GATE_DIST", 1500.0), opp: f("CHAIN_SEARCH_GATE_OPP", 1000.0) }
+    })
+}
+
+/// Why the gate blocks an entry search: 0 = armed, 1 = ball closer than the gate distance, 2 = an opponent is near the
+/// ball and closing on it. opps = (position, velocity) of every opposing car.
+#[must_use]
+pub fn gate_block(g: &Gate, car_pos: Vec3A, ball_pos: Vec3A, opps: &[(Vec3A, Vec3A)]) -> u8 {
+    if !g.on {
+        return 0;
+    }
+    if (car_pos - ball_pos).length() < g.dist {
+        return 1;
+    }
+    let closing = |&(p, v): &(Vec3A, Vec3A)| {
+        let d = ball_pos - p;
+        d.length() < g.opp && v.dot(d) > 0.0
+    };
+    if opps.iter().any(closing) { 2 } else { 0 }
 }
 
 /// Per-car closed-loop controller. Tick indices are the env's per-car trace indices: tick `t` is the next one to be
