@@ -3412,6 +3412,8 @@ struct PlanOut {
     overridden: bool,
     n_cands: usize,
     ms: f64,
+    /// of ms: the actor / critic forward passes (the rest is the parallel rollout sim, obs building and bookkeeping)
+    infer_ms: f64,
 }
 
 impl Planner {
@@ -3430,7 +3432,10 @@ impl Planner {
         let c = self.cfg;
         let n = root_obs.len();
         let all: Vec<&Vec<f32>> = root_obs.iter().collect();
+        let mut infer = 0.0f64;
+        let ti = std::time::Instant::now();
         let logits = actor_logits(actor, &all, dev);
+        infer += ti.elapsed().as_secs_f64() * 1e3;
         let row = |i: usize| &logits[i * N_ACTIONS..(i + 1) * N_ACTIONS];
         let ppo: Vec<usize> = (0..n).map(|i| (0..N_ACTIONS).max_by(|&a, &b| row(i)[a].total_cmp(&row(i)[b])).expect("actions")).collect();
         let gum: Vec<f32> = (0..N_ACTIONS).map(|_| gumbel(rng)).collect();
@@ -3469,7 +3474,9 @@ impl Planner {
                 break;
             }
             let rows: Vec<&Vec<f32>> = alive.iter().flat_map(|&i| leaves[i].obs.iter()).collect();
+            let ti = std::time::Instant::now();
             let lg = actor_logits(actor, &rows, dev);
+            infer += ti.elapsed().as_secs_f64() * 1e3;
             // one Gumbel draw per (car, action) per step, shared by every candidate (common random numbers)
             let noise: Vec<f32> = (0..n * N_ACTIONS).map(|_| gumbel(rng)).collect();
             let acts: Vec<Vec<usize>> = (0..alive.len())
@@ -3508,7 +3515,10 @@ impl Planner {
             vec![0.0; open.len()]
         } else {
             let rows: Vec<&Vec<f32>> = open.iter().map(|&i| &leaves[i].obs[car]).collect();
-            critic_values(critic, &rows, dev)
+            let ti = std::time::Instant::now();
+            let v = critic_values(critic, &rows, dev);
+            infer += ti.elapsed().as_secs_f64() * 1e3;
+            v
         };
         let mut scores = vec![0.0f32; nc];
         for (j, &i) in open.iter().enumerate() {
@@ -3525,7 +3535,7 @@ impl Planner {
             }
         }
         let pick = indococo_bot::planner::choose(&scores, c.margin);
-        PlanOut { act: cands[pick], overridden: pick != 0, n_cands: nc, ms: t0.elapsed().as_secs_f64() * 1e3 }
+        PlanOut { act: cands[pick], overridden: pick != 0, n_cands: nc, ms: t0.elapsed().as_secs_f64() * 1e3, infer_ms: infer }
     }
 }
 
@@ -3535,6 +3545,7 @@ impl Planner {
 /// overridden by the planner every step. Rows: seed key, spot, offset, end kind, conceded, plan stats. Drill bank env as
 /// critic-gate (CRITIC_GATE_DIR, CRITIC_GATE_OFFSETS, CRITIC_GATE_ACTUAL); PLAN_* knobs in [PlanCfg]; PLAN_THREADS per worker.
 fn planner_bench(args: &[String]) {
+    use rlgymppo::CriticExtraProvider as _;
     init_from_default(true).expect("load collision meshes");
     let (actor_p, critic_p, set) = (PathBuf::from(&args[0]), PathBuf::from(&args[1]), args[2].clone());
     let episodes: usize = args[3].parse().expect("episodes");
@@ -3558,7 +3569,7 @@ fn planner_bench(args: &[String]) {
     }
     let mix = vec![WeightedSetter { opp_weights: Default::default(), mode_weights: Default::default(), weight: 1.0, kind: indococo_bot::setters::SetterKind::GalactusDrill(d) }];
     let file = std::sync::Mutex::new(std::io::BufWriter::new(std::fs::File::create(&out).expect("out csv")));
-    let ms_all = std::sync::Mutex::new(Vec::<f64>::new());
+    let ms_all = std::sync::Mutex::new(Vec::<(f64, f64, f64)>::new());
     let per = episodes.div_ceil(workers);
     let t0 = std::time::Instant::now();
     std::thread::scope(|s| {
@@ -3587,7 +3598,7 @@ fn planner_bench(args: &[String]) {
                             let p = planner.plan(&env, &obs, def, keep, &na, &critic, &dev, &mut nrng);
                             n_plans += 1;
                             ms_sum += p.ms;
-                            ms_all.lock().expect("ms").push(p.ms);
+                            ms_all.lock().expect("ms").push((p.ms, p.infer_ms, p.n_cands as f64));
                             if p.overridden {
                                 n_over += 1;
                                 over = Some(p.act);
@@ -3649,12 +3660,16 @@ fn planner_bench(args: &[String]) {
             });
         }
     });
-    let mut ms = ms_all.into_inner().expect("ms");
+    let rows = ms_all.into_inner().expect("ms");
+    let mut inf: Vec<f64> = rows.iter().map(|r| r.1).collect();
+    inf.sort_by(f64::total_cmp);
+    let cands_mean = rows.iter().map(|r| r.2).sum::<f64>() / rows.len().max(1) as f64;
+    let mut ms: Vec<f64> = rows.iter().map(|r| r.0).collect();
     ms.sort_by(f64::total_cmp);
     let q = |p: f64| ms.get(((ms.len() as f64 - 1.0).max(0.0) * p).round() as usize).copied().unwrap_or(f64::NAN);
     println!("{}", serde_json::json!({
         "set": set, "mode": args[5], "episodes": per * workers, "cfg": format!("{cfg:?}"), "threads": threads, "workers": workers,
-        "plans": ms.len(), "ms_p50": q(0.5), "ms_p90": q(0.9), "ms_p99": q(0.99), "ms_max": ms.last().copied().unwrap_or(f64::NAN),
+        "plans": ms.len(), "infer_ms_p50": inf.get(inf.len() / 2), "cands_mean": cands_mean, "ms_p50": q(0.5), "ms_p90": q(0.9), "ms_p99": q(0.99), "ms_max": ms.last().copied().unwrap_or(f64::NAN),
         "seconds": t0.elapsed().as_secs_f64(),
     }));
 }
