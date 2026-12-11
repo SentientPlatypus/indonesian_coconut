@@ -60,6 +60,7 @@ mod chain_truth;
 pub mod chain_stage0;
 #[cfg(feature = "train")]
 pub mod chain_search;
+pub mod planner;
 
 /// Collection-thread CUDA stream used when `async_collect` is on.
 /// Registered with `rlgymppo::set_collect_stream_hook`.

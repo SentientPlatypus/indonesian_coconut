@@ -2274,6 +2274,7 @@ fn main() {
             args.get(7).map_or(8, |t| t.parse().expect("pool threads")),
         ),
         "critic-gate" => critic_gate(&args[1..]),
+        "planner-bench" => planner_bench(&args[1..]),
         "galactus-drill" => galactus_drill_eval(Path::new(arg(1)), arg(2), arg(3).parse().expect("episodes"), arg(4).parse().expect("threads")),
         "galactus-h2h" => galactus_h2h(
             Path::new(arg(1)),
@@ -3314,6 +3315,348 @@ fn critic_gate(args: &[String]) {
         }
     });
     eprintln!("critic-gate {mode}: {} episodes in {:.1}s -> {}", per * workers, t0.elapsed().as_secs_f64(), out.display());
+}
+
+
+/// Cars' controls for one policy step, holding the dash-macro 1-tick release as the eval loops do: advance `n` ticks.
+fn run_ticks(env: &mut BotEnv, n: u8) {
+    if n == 0 {
+        return;
+    }
+    let rel = if rlgymppo::dash_macro::enabled() { rlgymppo::dash_macro::release(&mut env.arena) } else { Vec::new() };
+    if rel.is_empty() {
+        env.step_physics(n);
+    } else {
+        env.step_physics(1);
+        rlgymppo::dash_macro::restore(&mut env.arena, &rel);
+        env.step_physics(n - 1);
+    }
+}
+
+/// Raw actor logits (n * N_ACTIONS, row-major) for a batch of observations.
+fn actor_logits(actor: &Net, obs: &[&Vec<f32>], dev: &Device) -> Vec<f32> {
+    let flat: Vec<f32> = obs.iter().flat_map(|o| o.iter().copied()).collect();
+    let x = Tensor::<2>::from_data(TensorData::new(flat, [obs.len(), obs_size()]), dev);
+    actor.forward(x).into_data().try_to_vec::<f32>().expect("logits")
+}
+
+fn gumbel(rng: &mut SmallRng) -> f32 {
+    -(-rng.random_range(1e-9f32..1.0).ln()).ln()
+}
+
+/// Planner knobs (env PLAN_*): K top actions, M Gumbel-tail actions, override margin, decision delay in ticks, rollout
+/// steps (8 ticks each), sampling temperature, ball-term weight, goal-terminal value, leaf (critic | ball | mix), ball horizon s.
+#[derive(Clone, Copy, Debug)]
+struct PlanCfg {
+    k: usize,
+    m: usize,
+    margin: f32,
+    delay: u8,
+    horizon: usize,
+    temp: f32,
+    ball_w: f32,
+    goal_v: f32,
+    leaf: u8,
+    ball_h: f32,
+}
+
+impl PlanCfg {
+    fn from_env() -> Self {
+        let f = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        let leaf = match std::env::var("PLAN_LEAF").as_deref() {
+            Ok("critic") => 0,
+            Ok("ball") => 1,
+            _ => 2,
+        };
+        Self {
+            k: f("PLAN_K", 12.0) as usize,
+            m: f("PLAN_M", 4.0) as usize,
+            margin: f("PLAN_MARGIN", 0.1),
+            delay: f("PLAN_DELAY", 3.0) as u8,
+            horizon: f("PLAN_HORIZON", 15.0) as usize,
+            temp: f("PLAN_TEMP", 0.5),
+            ball_w: f("PLAN_BALL_W", 1.4),
+            goal_v: f("PLAN_GOAL_V", 2.0),
+            leaf,
+            ball_h: f("PLAN_BALL_H", 3.0),
+        }
+    }
+}
+
+/// What a rollout env holds after an 8-tick step: the observation rows (empty once the ball is scored), the scoring team, the ball.
+struct Leaf {
+    obs: Vec<Vec<f32>>,
+    scored_by: Option<u8>,
+    ball: ([f32; 3], [f32; 3]),
+}
+
+fn leaf_of(env: &mut BotEnv) -> Leaf {
+    use rlgymppo::rlgym::Obs as _;
+    let st = env.current_state();
+    let b = st.ball.phys;
+    let scored = st.is_ball_scored();
+    let obs = if scored { Vec::new() } else { env.observations.build_obs(&st, &mut env.shared_info) };
+    Leaf { obs, scored_by: scored.then(|| u8::from(b.pos.y < 0.0)), ball: ([b.pos.x, b.pos.y, b.pos.z], [b.vel.x, b.vel.y, b.vel.z]) }
+}
+
+struct Planner {
+    cfg: PlanCfg,
+    scratch: Vec<BotEnv>,
+    pool: rayon::ThreadPool,
+    mix: Vec<WeightedSetter>,
+    team_size: usize,
+}
+
+struct PlanOut {
+    act: usize,
+    overridden: bool,
+    n_cands: usize,
+    ms: f64,
+}
+
+impl Planner {
+    fn new(cfg: PlanCfg, threads: usize, team_size: usize) -> Self {
+        let mix = vec![WeightedSetter { opp_weights: Default::default(), mode_weights: Default::default(), weight: 1.0, kind: indococo_bot::setters::SetterKind::Kickoff }];
+        Self { cfg, scratch: Vec::new(), pool: rayon::ThreadPoolBuilder::new().num_threads(threads).build().expect("planner pool"), mix, team_size }
+    }
+
+    /// Plan one 8-tick decision for `car` from the root arena: candidates (PPO top-k, keep-current, Gumbel tail) are rolled out
+    /// `horizon` policy steps (both sides sample at `temp`; the first step runs PPO for `delay` ticks, then the candidate, as a plan
+    /// that lands late), scored at the leaf (critic / ball term / mix) or by the goal terminal, and the override margin picks.
+    #[allow(clippy::too_many_arguments)]
+    fn plan(&mut self, root: &BotEnv, root_obs: &[Vec<f32>], car: usize, keep: usize, actor: &Net, critic: &Net, dev: &Device, rng: &mut SmallRng) -> PlanOut {
+        use rayon::prelude::*;
+        let t0 = std::time::Instant::now();
+        let c = self.cfg;
+        let n = root_obs.len();
+        let all: Vec<&Vec<f32>> = root_obs.iter().collect();
+        let logits = actor_logits(actor, &all, dev);
+        let row = |i: usize| &logits[i * N_ACTIONS..(i + 1) * N_ACTIONS];
+        let ppo: Vec<usize> = (0..n).map(|i| (0..N_ACTIONS).max_by(|&a, &b| row(i)[a].total_cmp(&row(i)[b])).expect("actions")).collect();
+        let gum: Vec<f32> = (0..N_ACTIONS).map(|_| gumbel(rng)).collect();
+        let cands = indococo_bot::planner::candidates(row(car), keep, c.k, c.m, &gum);
+        let nc = cands.len();
+        while self.scratch.len() < nc {
+            let mut e = create_env_sized(&RewardConfig::default(), &self.mix, self.team_size);
+            e.reset();
+            self.scratch.push(e);
+        }
+        for e in self.scratch.iter_mut().take(nc) {
+            e.arena.copy_state_from(&root.arena);
+        }
+        // step 0: PPO for the first delay ticks, then the candidate (candidate 0 is PPO itself: one unsplit step)
+        self.pool.install(|| {
+            self.scratch[..nc].par_iter_mut().zip(cands.par_iter()).for_each(|(e, &a)| {
+                let st = e.current_state();
+                let mut acts = ppo.clone();
+                if a == ppo[car] || c.delay == 0 {
+                    acts[car] = a;
+                    e.pre_step(&st, &acts);
+                    run_ticks(e, 8);
+                } else {
+                    e.pre_step(&st, &acts);
+                    run_ticks(e, c.delay);
+                    acts[car] = a;
+                    e.apply_actions(&st, &acts);
+                    run_ticks(e, 8 - c.delay);
+                }
+            });
+        });
+        let mut leaves: Vec<Leaf> = self.pool.install(|| self.scratch[..nc].par_iter_mut().map(leaf_of).collect());
+        for _ in 1..c.horizon {
+            let alive: Vec<usize> = (0..nc).filter(|&i| leaves[i].scored_by.is_none()).collect();
+            if alive.is_empty() {
+                break;
+            }
+            let rows: Vec<&Vec<f32>> = alive.iter().flat_map(|&i| leaves[i].obs.iter()).collect();
+            let lg = actor_logits(actor, &rows, dev);
+            // one Gumbel draw per (car, action) per step, shared by every candidate (common random numbers)
+            let noise: Vec<f32> = (0..n * N_ACTIONS).map(|_| gumbel(rng)).collect();
+            let acts: Vec<Vec<usize>> = (0..alive.len())
+                .map(|a| {
+                    (0..n)
+                        .map(|i| {
+                            let base = (a * n + i) * N_ACTIONS;
+                            (0..N_ACTIONS)
+                                .max_by(|&x, &y| (lg[base + x] / c.temp + noise[i * N_ACTIONS + x]).total_cmp(&(lg[base + y] / c.temp + noise[i * N_ACTIONS + y])))
+                                .expect("actions")
+                        })
+                        .collect()
+                })
+                .collect();
+            let mut live: Vec<(usize, &mut BotEnv)> = self.scratch[..nc].iter_mut().enumerate().filter(|(i, _)| alive.contains(i)).collect();
+            let new: Vec<(usize, Leaf)> = self.pool.install(|| {
+                live.par_iter_mut()
+                    .enumerate()
+                    .map(|(a, (i, e))| {
+                        let st = e.current_state();
+                        e.pre_step(&st, &acts[a]);
+                        run_ticks(e, 8);
+                        (*i, leaf_of(e))
+                    })
+                    .collect()
+            });
+            for (i, l) in new {
+                leaves[i] = l;
+            }
+        }
+        // leaf scores
+        let team = (car % 2) as u8;
+        let sign = if team == 0 { 1.0 } else { -1.0 };
+        let open: Vec<usize> = (0..nc).filter(|&i| leaves[i].scored_by.is_none()).collect();
+        let vals = if c.leaf == 1 || open.is_empty() {
+            vec![0.0; open.len()]
+        } else {
+            let rows: Vec<&Vec<f32>> = open.iter().map(|&i| &leaves[i].obs[car]).collect();
+            critic_values(critic, &rows, dev)
+        };
+        let mut scores = vec![0.0f32; nc];
+        for (j, &i) in open.iter().enumerate() {
+            let b = indococo_bot::planner::ball_term(leaves[i].ball.0, leaves[i].ball.1, sign, c.ball_h);
+            scores[i] = match c.leaf {
+                0 => vals[j],
+                1 => c.ball_w * b,
+                _ => vals[j] + c.ball_w * b,
+            };
+        }
+        for i in 0..nc {
+            if let Some(t) = leaves[i].scored_by {
+                scores[i] = if t == team { c.goal_v } else { -c.goal_v };
+            }
+        }
+        let pick = indococo_bot::planner::choose(&scores, c.margin);
+        PlanOut { act: cands[pick], overridden: pick != 0, n_cands: nc, ms: t0.elapsed().as_secs_f64() * 1e3 }
+    }
+}
+
+/// Offline planner A/B on a drill seed bank (Chiefs' real shot / goal states or the musty / double-tap seeds):
+/// `planner-bench <actor ckpt> <critic ckpt dir> <set> <episodes> <workers> <plain|plan> <out.csv>`. The attacker plays back the recorded
+/// path (GDRILL_ATTACKER=playback), the defender is the V2g2 policy (greedy, 3% random actions as h2h) either plain or
+/// overridden by the planner every step. Rows: seed key, spot, offset, end kind, conceded, plan stats. Drill bank env as
+/// critic-gate (CRITIC_GATE_DIR, CRITIC_GATE_OFFSETS, CRITIC_GATE_ACTUAL); PLAN_* knobs in [PlanCfg]; PLAN_THREADS per worker.
+fn planner_bench(args: &[String]) {
+    init_from_default(true).expect("load collision meshes");
+    let (actor_p, critic_p, set) = (PathBuf::from(&args[0]), PathBuf::from(&args[1]), args[2].clone());
+    let episodes: usize = args[3].parse().expect("episodes");
+    let workers: usize = args[4].parse().expect("workers");
+    let plan_on = match args[5].as_str() {
+        "plan" => true,
+        "plain" => false,
+        m => panic!("mode plain | plan, got {m}"),
+    };
+    let out = PathBuf::from(&args[6]);
+    let threads: usize = std::env::var("PLAN_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let max_steps: usize = std::env::var("PLAN_STEPS").ok().and_then(|v| v.parse().ok()).unwrap_or(150);
+    let cfg = PlanCfg::from_env();
+    let mut d = indococo_bot::galactus_drill::GalactusDrill { set: set.clone(), attacker: indococo_bot::galactus_drill::Attacker::Playback, dir: std::env::var("CRITIC_GATE_DIR").ok(), ..Default::default() };
+    if let Ok(o) = std::env::var("CRITIC_GATE_OFFSETS") {
+        d.offsets = o.split(',').map(|x| x.parse().expect("offset")).collect();
+    }
+    if std::env::var("CRITIC_GATE_ACTUAL").is_ok_and(|v| v == "1") {
+        d.spots = indococo_bot::galactus_drill::Spots { actual: 1.0, goal_line: 0.0, back_post: 0.0, shadow_back: 0.0, front_post: 0.0, backboard_read: 0.0, upfield: 0.0, late_side: 0.0 };
+        (d.pos_noise, d.vel_noise, d.mirror) = (0.0, 0.0, 0.0);
+    }
+    let mix = vec![WeightedSetter { opp_weights: Default::default(), mode_weights: Default::default(), weight: 1.0, kind: indococo_bot::setters::SetterKind::GalactusDrill(d) }];
+    let file = std::sync::Mutex::new(std::io::BufWriter::new(std::fs::File::create(&out).expect("out csv")));
+    let ms_all = std::sync::Mutex::new(Vec::<f64>::new());
+    let per = episodes.div_ceil(workers);
+    let t0 = std::time::Instant::now();
+    std::thread::scope(|s| {
+        for w in 0..workers {
+            let (mix, file, ms_all, actor_p, critic_p) = (&mix, &file, &ms_all, &actor_p, &critic_p);
+            s.spawn(move || {
+                use std::io::Write as _;
+                let dev = Device::flex();
+                let na = load_actor(actor_p, &dev);
+                let critic = load_net_any(&critic_p.join("critic.bpk"), NetKind::Critic, &dev).expect("critic");
+                let mut nrng = SmallRng::seed_from_u64(52_000 + w as u64);
+                let mut planner = Planner::new(cfg, threads, 1);
+                for _ep in 0..per {
+                    let mut env = create_env_sized(&RewardConfig::default(), mix, 1);
+                    let (mut state, mut obs, _) = env.reset();
+                    let (key, spot, off, def) = match env.get_shared_info().drill() {
+                        Some(d) => (d.bank.seeds[d.seed].key.clone(), format!("{}", d.spot), d.bank.seeds[d.seed].offset_s, 1 - d.attacker),
+                        None => panic!("planner-bench needs a drill setter"),
+                    };
+                    let (mut keep, mut n_plans, mut n_over, mut ms_sum) = (0usize, 0usize, 0usize, 0.0f64);
+                    for _ in 0..max_steps {
+                        let oa: Vec<&Vec<f32>> = obs.iter().collect();
+                        let mut acts = argmax_actions(&na, &oa, &dev);
+                        let mut over: Option<usize> = None;
+                        if plan_on {
+                            let p = planner.plan(&env, &obs, def, keep, &na, &critic, &dev, &mut nrng);
+                            n_plans += 1;
+                            ms_sum += p.ms;
+                            ms_all.lock().expect("ms").push(p.ms);
+                            if p.overridden {
+                                n_over += 1;
+                                over = Some(p.act);
+                            }
+                            let _ = p.n_cands;
+                        }
+                        let ppo_def = acts[def];
+                        let mut noisy = |a: usize| if nrng.random_bool(RATES_RANDOM_ACTION) { nrng.random_range(0..N_ACTIONS) } else { a };
+                        // plain / no override: one action for the whole step; override: PPO until the plan lands, then the plan
+                        let (first, exec) = match over {
+                            Some(a) => (ppo_def, noisy(a)),
+                            None => {
+                                let x = noisy(ppo_def);
+                                (x, x)
+                            }
+                        };
+                        acts[def] = first;
+                        let delay = if over.is_some() { cfg.delay } else { 0 };
+                        env.pre_step(&state, &acts);
+                        let st = state.clone();
+                        env.shared_info.pre_physics(&mut env.arena, &st);
+                        if delay > 0 {
+                            run_ticks(&mut env, delay);
+                            // the plan lands after the delay: the defender takes the override, the playback attacker keeps its controls
+                            let mut a2 = acts.clone();
+                            a2[def] = exec;
+                            use rlgymppo::rlgym::Action as _;
+                            let parsed = env.action.parse_actions(&a2, &st, &mut env.shared_info);
+                            if let Some(&(ci, ctl)) = parsed.iter().find(|(ci, _)| *ci == def) {
+                                env.arena.set_car_controls(ci, ctl);
+                            }
+                            run_ticks(&mut env, indococo_bot::consts::TICK_SKIP - delay);
+                        } else {
+                            run_ticks(&mut env, indococo_bot::consts::TICK_SKIP);
+                        }
+                        keep = exec;
+                        let res = env.post_step();
+                        if res.is_terminal || res.truncated {
+                            break;
+                        }
+                        (state, obs) = (res.state, res.obs);
+                    }
+                    let (kind, conceded, touched) = match env.get_shared_info().drill() {
+                        Some(d) => {
+                            use indococo_bot::galactus_drill::End;
+                            match d.end {
+                                Some(End::Goal { conceded }) => ("goal", conceded, d.touched_first),
+                                Some(End::Save) => ("save", false, d.touched_first),
+                                Some(End::Clear) => ("clear", false, d.touched_first),
+                                _ => ("timeout", false, d.touched_first),
+                            }
+                        }
+                        None => ("none", false, false),
+                    };
+                    let mut f = file.lock().expect("out lock");
+                    writeln!(f, "{key},{spot},{off},{def},{kind},{},{},{n_plans},{n_over},{ms_sum:.1}", u8::from(conceded), u8::from(touched)).expect("write");
+                    f.flush().expect("flush");
+                }
+            });
+        }
+    });
+    let mut ms = ms_all.into_inner().expect("ms");
+    ms.sort_by(f64::total_cmp);
+    let q = |p: f64| ms.get(((ms.len() as f64 - 1.0).max(0.0) * p).round() as usize).copied().unwrap_or(f64::NAN);
+    println!("{}", serde_json::json!({
+        "set": set, "mode": args[5], "episodes": per * workers, "cfg": format!("{cfg:?}"), "threads": threads, "workers": workers,
+        "plans": ms.len(), "ms_p50": q(0.5), "ms_p90": q(0.9), "ms_p99": q(0.99), "ms_max": ms.last().copied().unwrap_or(f64::NAN),
+        "seconds": t0.elapsed().as_secs_f64(),
+    }));
 }
 
 fn galactus_drill_eval(ckpt: &Path, set: &str, episodes: usize, threads: usize) {
