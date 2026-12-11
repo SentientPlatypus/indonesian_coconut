@@ -53,7 +53,7 @@ use super::velocity_ball_to_goal::VelocityBallToGoal;
 use super::wall_pop_setup::WallPopSetup;
 use super::team_rewards::{
     AirDoubleTouch, ConcedeDist, ConcedeRole, ConcedeRoleParams, DoubleCommit, DoubleTap, DoubleTapParams, GateKind, KickoffMask, Pass, PassParams,
-    TeamGate, TeammateFar, TeammateProximity, LastManGoalside, SpacingParams, SupportBand, SupportRole, TeammateSpacing,
+    TeamGate, TeammateFar, TeammateProximity, LastManGoalside, SpacingParams, SupportBand, SupportRole, Tandem, TeammateSpacing,
 };
 use super::zero_sum::ZeroSum;
 use crate::team::{CommitOrder, DoubleCommitParams, RoleParams, RoleTracker, TouchParams};
@@ -156,6 +156,8 @@ pub struct RewardWeights {
     pub support_role: f64,
     /// TM7: too-far penalty for non-first cars (`[team.spacing]` far_*).
     pub teammate_far: f64,
+    /// V2h: both-own-cars-within-600-uu penalty (`[team.spacing]` tandem_*; individual).
+    pub tandem: f64,
     /// TM7: role-scaled, team-normalized concede penalty (`[team.concede_role]`).
     pub concede_role: f64,
     /// TM8: exactly-one-cover goal-side term for non-first cars (`[team.cover]`).
@@ -663,7 +665,7 @@ impl RewardConfig {
             ),
             ("ang_vel", w.ang_vel, Box::new(AngVel::default())),
         ];
-        let experiment: [(&'static str, f64, Box<dyn StepReward>); 30] = [
+        let experiment: [(&'static str, f64, Box<dyn StepReward>); 31] = [
             (
                 "flip_reset_gated",
                 w.flip_reset_gated,
@@ -744,6 +746,7 @@ impl RewardConfig {
             ("support_band", w.support_band, Box::new(SupportBand::new(roles.clone()))),
             ("support_role", w.support_role, Box::new(SupportRole::new(support_p.clone(), role_p.clone()))),
             ("teammate_far", w.teammate_far, Box::new(TeammateFar::new(tm.spacing.clone(), role_p.clone()))),
+            ("tandem", w.tandem, Box::new(Tandem::new(spacing.clone()))),
             ("concede_role", w.concede_role, Box::new(ConcedeRole::new(tm.concede_role.clone(), role_p.clone()))),
             ("shadow_cover", w.shadow_cover, Box::new(ShadowCover::new(tm.cover.clone(), role_p.clone()))),
             ("kickoff_same_pad", w.kickoff_same_pad, Box::new(KickoffSamePad::new_with(tm.kickoff_pad_radius, role_p.clone(), (tm.kickoff_pad_grace_s * crate::consts::STEPS_PER_SECOND).round().max(0.0) as u32, tm.kickoff_one_corner))),
@@ -1489,6 +1492,28 @@ mod extends_tests {
         assert_eq!((c.chain_dash.v2f_link_bonus, c.chain_dash.v2e_link_window_s), (1.0, 0.3));
         assert_eq!(serde_json::to_value(&c.weights).unwrap(), serde_json::to_value(&g.weights).unwrap());
         assert!(c.build().terms.iter().any(|t| t.name == "chain_dash"));
+    }
+
+    /// V2h = v2g2.toml + half the entry-dash pay, the guarded two-wheel landing bonus and the tandem penalty (individual).
+    #[test]
+    fn v2h_is_v2g2_plus_entry_half_landing_bonus_tandem() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("experiments");
+        let c = RewardConfig::from_file(&dir.join("v2h.toml")).unwrap();
+        let g = RewardConfig::from_file(&dir.join("v2g2.toml")).unwrap();
+        assert_eq!(
+            c.chain_dash,
+            super::ChainDashParams { v2e_wavedash_scale: g.chain_dash.v2e_wavedash_scale / 2.0, v2h_landing_bonus: 0.3, v2h_landing_cap: 1.5, ..g.chain_dash.clone() }
+        );
+        assert_eq!((c.chain_dash.v2e_wavedash_scale, c.chain_dash.v2g2_bonus_max_z, c.chain_dash.v2f_link_bonus), (0.1875, 40.0, 1.0));
+        assert!(c.chain_dash.v2g2_tick_flip_rise_only);
+        assert_eq!((c.weights.tandem, g.weights.tandem), (1.0, 0.0));
+        assert!(c.team.individual.iter().any(|k| k == "tandem") && c.team.individual[..g.team.individual.len()] == g.team.individual[..]);
+        let mut w = serde_json::to_value(&c.weights).unwrap();
+        w["tandem"] = serde_json::json!(0.0);
+        assert_eq!(w, serde_json::to_value(&g.weights).unwrap(), "only tandem differs in the weights");
+        let built = c.build();
+        assert!(built.terms.iter().any(|t| t.name == "tandem") && built.terms.iter().any(|t| t.name == "chain_dash"));
+        assert!(!g.build().terms.iter().any(|t| t.name == "tandem"));
     }
 
     /// V2c: role terms back (none fading), Titan-style demos, small chain bonus; builds.

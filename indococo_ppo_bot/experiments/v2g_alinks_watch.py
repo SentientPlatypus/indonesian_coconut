@@ -10,13 +10,15 @@ A link: dodge in floor pose within 0.60 s of a floor landing, no jump since that
 Gates on the pooled A-link rate (A links / car-minute over the three modes) vs V2d:
   +0.5B: >= 2x V2d;  +1B: >= 3x V2d and mean A-chain length >= 1.5.
 The old tick-link counter (tick_links_per_car_min) is kept beside it.
+Each mid also logs the policy's A-link press pose (dodge_split A_links_nojump): |roll| p50/p90, |roll rate|
+p50, share of consecutive same-chain A links whose roll-rate sign flips, z and vz at the press, pop-off to landing.
 """
 import json, os, subprocess, sys, time
 
 X = os.environ.get("INDOCOCO_WATCH_X", "/home/ubuntu/ippo_runs/exp_V2g2")
 MID_TAG = os.environ.get("INDOCOCO_WATCH_TAG", "V2g2_mid")
 V = "/opt/dlami/nvme/v2/v2g_ana"
-BE = "/opt/dlami/nvme/v2/v2g_analysis_bin/indococo-train-ana5"
+BE = os.environ.get("INDOCOCO_WATCH_BIN", "/opt/dlami/nvme/v2/v2g_analysis_bin/indococo-train-ana7")
 TM13 = X + "/opponents/TM13"
 MID, OUT = X + "/logs/mid.jsonl", X + "/logs/alinks.jsonl"
 WD = os.path.join(V, "watch_" + os.path.basename(X.rstrip("/")))
@@ -43,6 +45,43 @@ def rows(path):
     return out
 
 
+
+def press_pose(d):
+    """A-link press-pose summary from dodge_split_a.A_links_nojump (side a = the checkpoint)."""
+    a = (d.get("dodge_split_a") or {}).get("A_links_nojump") or {}
+    def q(block, key):
+        v = (a.get(block) or {}).get(key)
+        return v
+    n = a.get("n") or 0
+    return {
+        "n": n,
+        "abs_roll_p50": q("press_abs_roll_deg", "p50"), "abs_roll_p90": q("press_abs_roll_deg", "p90"),
+        "abs_roll_rate_p50": q("press_abs_roll_rate", "p50"),
+        "roll_rate_sign_flip_share": a.get("roll_rate_sign_flip_share"),
+        "roll_rate_sign_flip_n": a.get("roll_rate_sign_flip_n"),
+        "z_p50": q("press_z", "p50"), "vz_p50": q("press_vz", "p50"),
+        "pop_to_landing_rate": a.get("pop_to_landing_rate"),
+    }
+
+
+def pooled_press(modes):
+    """n-weighted means of the per-mode press-pose quantiles / rates (not a true pooled quantile)."""
+    items = [m.get("press_pose") or {} for m in modes.values()]
+    n = sum(p.get("n") or 0 for p in items)
+    def wavg(key):
+        s = w = 0.0
+        for p in items:
+            v, k = p.get(key), p.get("n") or 0
+            if v is not None and k:
+                s += float(v) * k; w += k
+        return (s / w) if w else None
+    return {"n": n, "abs_roll_p50": wavg("abs_roll_p50"), "abs_roll_p90": wavg("abs_roll_p90"),
+            "abs_roll_rate_p50": wavg("abs_roll_rate_p50"),
+            "roll_rate_sign_flip_share": wavg("roll_rate_sign_flip_share"),
+            "roll_rate_sign_flip_n": sum(p.get("roll_rate_sign_flip_n") or 0 for p in items),
+            "z_p50": wavg("z_p50"), "vz_p50": wavg("vz_p50"), "pop_to_landing_rate": wavg("pop_to_landing_rate")}
+
+
 def mode_summary(d):
     """One h2h output (side a = the checkpoint) -> the A-link numbers."""
     a = d.get("alinks_a", 0)
@@ -57,6 +96,7 @@ def mode_summary(d):
         "hop_links": hop.get("links"), "hop_links_jumped": hop.get("links_jumped"),
         "hop_links_jumped_paid": hop.get("links_jumped_paid"), "hop_pay_jumped": hop.get("pay_jumped"),
         "hop_pay_nojump": hop.get("pay_nojump"),
+        "press_pose": press_pose(d),
     }
 
 
@@ -66,8 +106,10 @@ def pooled(modes):
     s = sum(m["alink_chain_starts"] or 0 for m in modes.values())
     # mean chain length (S + L) / S pooled: L = A links counted in chains = sum(hist_k * (k-1))
     l = sum(sum(c * k for k, c in enumerate(m["alink_chain_hist_1_to_8plus"] or [])) for m in modes.values())
-    return {"alinks": a, "car_min": cm, "alinks_per_car_min": a / cm if cm else 0.0,
-            "alink_chain_starts": s, "alink_mean_chain_len": (s + l) / s if s else 0.0}
+    out = {"alinks": a, "car_min": cm, "alinks_per_car_min": a / cm if cm else 0.0,
+           "alink_chain_starts": s, "alink_mean_chain_len": (s + l) / s if s else 0.0}
+    out["press_pose"] = pooled_press(modes)
+    return out
 
 
 def h2h(ck, tag):

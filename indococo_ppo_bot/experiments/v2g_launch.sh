@@ -217,14 +217,39 @@ print(("fail " + "; ".join(fails) + " | " + msg) if fails else "ok " + msg)
 PY
 }
 halve_chain() { # two failed guard checks: halve chain_dash + chain_seed setter weights in the run's cfg copy
-  "$PYT" - "$CFG/experiments/$TRAIN_TMPL" <<'PY'
+  "$PYT" - "$CFG/experiments/$TRAIN_TMPL" "${HALVE_KINDS:-chain_dash|chain_seed}" <<'PY'
 import re, sys
 p = sys.argv[1]; t = open(p).read()
 blocks = t.split("[[state_setters]]")
 for i, blk in enumerate(blocks):
-    if re.search(r'^kind = "(chain_dash|chain_seed)"', blk, re.M):
+    if re.search(r'^kind = "(%s)"' % sys.argv[2], blk, re.M):
         blocks[i] = re.sub(r'^weight = ([0-9.]+)', lambda m: f"weight = {float(m.group(1)) / 2:.4f}", blk, count=1, flags=re.M)
 open(p, "w").write("[[state_setters]]".join(blocks))
+PY
+}
+tandem_tune() { # V2h: keep Team/Within 600 share (mean of @2v2 and @3v3 over the chunk's last $1 metric rows) in 5-8% by scaling the
+  # reward template's [weights] tandem x1.5 above 8% / x0.67 below 5% (clamp 0.25..8); applies from the next chunk (re-rendered). TANDEM_TUNE=1.
+  [[ ${TANDEM_TUNE:-0} == 1 ]] || return 0
+  "$PYT" - "$X/logs/metrics.jsonl" "$CFG/experiments/$REWARD_TMPL" "$X/logs/tandem_tune.jsonl" "$1" <<'PY'
+import json, re, sys, time
+mp, tp, lp, n = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+rows = []
+for l in open(mp).read().splitlines()[-n:]:
+    try: rows.append(json.loads(l))
+    except ValueError: pass
+v = [x[k] for x in rows for k in ("Team/Within 600 share @2v2", "Team/Within 600 share @3v3") if k in x]
+if not v:
+    sys.exit(0)
+share = sum(v) / len(v)
+t = open(tp).read()
+m = re.search(r'^tandem = ([0-9.]+)', t, re.M)
+if not m:
+    sys.exit(0)
+w = float(m.group(1)); w2 = min(8.0, w * 1.5) if share > 0.08 else max(0.25, w * 0.67) if share < 0.05 else w
+if w2 != w:
+    open(tp, "w").write(t[:m.start(1)] + f"{w2:.3f}" + t[m.end(1):])
+open(lp, "a").write(json.dumps({"time": time.strftime("%F %T"), "rows": len(rows), "within600_share": share, "tandem_from": w, "tandem_to": w2}) + "\n")
+print(f"tandem tune: within-600 share {share:.4f}, weight {w} -> {w2}")
 PY
 }
 while :; do
@@ -279,6 +304,7 @@ PY
   [[ -n $ds ]] && row="${row%\}},${ds#\{}"
   echo "$row" >> $X/logs/mid.jsonl
   log "V2 chunk done at $now"
+  tt=$(tandem_tune $left) && [[ -n $tt ]] && log "V2h: $tt"
   if (( (now - O) / GUARD_EVERY > $(cat $X/logs/guard_last 2>/dev/null || echo 0) )); then
     echo $(( (now - O) / GUARD_EVERY )) > $X/logs/guard_last
     cg=$(chain_gate "$(rowf)" $((now - O))); log "V2g chain gates: $cg"

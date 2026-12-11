@@ -1,0 +1,276 @@
+# V2h (Emmett's V2h CONSOLIDATED SPEC, 2026-12-11) = train_v2g2.toml with:
+#  - chain_seed 0.15 -> 0.164: V2g2 measured 14.2% of episodes before its guard halved it (the whole-run mean was 9.3%); with the
+#    other setters (sum 0.86 self-play, 1.00 with the opponent-only drills) 0.164 gives 15.0%. v2h_launch.sh no longer halves
+#    chain_seed on a failed guard (HALVE_KINDS=chain_dash).
+#  - Galactus defence drills: half of each set's weight now has the live Rust Galactus port as attacker (attacker = "galactus":
+#    playback to handoff_s, then the port), the other half stays the playback through the hit (V2g2). Same total weight (0.07 per
+#    opponent kind); +carry_goal_side 1.0 per step (goal-side defender within 2000 uu while the attacker carries the ball on its roof).
+# Reward v2h.toml; launcher v2h_launch.sh.
+# V2g2 (EXPERIMENTS.md "V2g2"; Emmett's +0.5B rules 2026-12-07) = train_v2g.toml with, because V2g's A links stayed
+# flat (< 2x V2d) at +0.5B:
+#  - chain_seed 0.10 -> 0.15, the generic chain setters halved into it (airborne chain_dash 0.02 -> 0.01, ground
+#    0.03 -> 0.015, mixed 0.01 -> 0.005, mid_chain 0.04 -> 0.02); chain total stays 0.20
+#  - chain_seed draws only Titan land seeds whose sim press pose has |roll| 12-26 deg, |roll rate| 2-6, z 24-32
+#    (press_roll), rotated 8 deg toward flat before the spawn (roll_shift_deg): post warm-up press |roll| p50 17.6
+#    (p25 16.2, p75 18.5), z p50 27.8, |roll rate| p50 3.37 (Titan 17.5 / 28 / +-4; chain_stage0::hop_physics::
+#    press_pose_shift). Unfiltered V2g draws pressed at |roll| p50 9.2.
+# Reward v2g2.toml (stay-down bonus hold); v2g2_launch.sh continues from a V2g checkpoint.
+# (V2g header follows)
+# V2g (launched 2026-12-07; EXPERIMENTS.md "V2g") = train_v2f.toml with:
+#  - drills in training: attacker = "playback" (Chiefs' path through the hit, then the frozen opponent). The Rust
+#    Galactus port as attacker cut collection to 4-6k SPS on the rgpu batch backend (CPU ball prediction + forward per
+#    step per drill env; smoke 2026-12-07); playback runs 27-38k. The mid-eval drill eval still uses the port.
+#  - start V2d v2d_74841M (actor) + the exp_V2d policy_versions/74750000000 critic, 270 wide: INDOCOCO_V2E_OBS=0 and
+#    INDOCOCO_V2E_LINK_TRIGGER=0 (v2g_launch.sh), matching deploy for 270-wide models; dodge-only links come from the
+#    deploy dash macro (`dash_macro = true`: a fresh jump + direction at a step that starts with < 3 wheels down flips
+#    on tick 0; EXPERIMENTS.md "V2g Stage 0").
+#  - Galactus drills: 6 s timeout (galactus_drill default). Chain progress gates in v2g_launch.sh (proxy chains/car-min
+#    >= 2x V2d at +0.5B, >= 3x and mean chain length >= 1.5 at +1B).
+#  - chain setters 0.20 total, Emmett's split: mid_chain 0.10 -> 0.04, ground 0.05 -> 0.03, mixed 0.03 -> 0.01, airborne
+#    chain_dash 0.02, new chain_seed 0.10 (Titan link-pose seeds). Sum unchanged
+#    (1.01, normalized).
+#  - Galactus defence drills (galactus_drill, sets musty and double_tap): weight 0 in self-play, 0.07 each in
+#    frozen-opponent rollouts (opp_weights past / TM13 / TM3_final), i.e. ~3% of all episodes each at opponents.chance 0.5
+#    (0.07 / (1.01 + 0.14) = 6.1% of opponent rollouts). The attacker is the Galactus playback for handoff_s then the Rust
+#    Galactus port (INDOCOCO_GALACTUS_DIR); a Galactus league opponent is not possible on the rgpu batch backend.
+# (V2f header follows)
+# V2f (EXPERIMENTS.md "V2f") = train_v2e_ad.toml with the chain setters at 0.20 total (mid_chain 0.02 -> 0.10), the
+# +0.08 taken only from low_air_turn (0.02 -> 0) and low_boost_live (0.05 -> 0); kickoff / aerial / air-dribble setters
+# unchanged. Those two only free 0.07, so the listed weights sum to 1.01 (setters.rs normalizes: chain 0.198, mid_chain
+# 0.099). Reward experiments/v2f.toml.
+# V2e + air dribble (Gene t482u "yeah lets do that", t484u "stop e, add that air dribble stuff, and resume e"; Emmett 4:30 PM
+# recommendation 2026-12-04; EXPERIMENTS.md "V2e + air dribble"). = train_v2e.toml with the start-state mix changed:
+#  (a) aerial_defense 0.03 -> 0.05, pre-goal replay 0.08 -> 0.10 (V2c levels); the 0.04 comes from low_air_turn 0.06 -> 0.02.
+#  (b) new air_dribble_roof 0.04 (ball on / just above the roof, grounded or rising, boost 40-100); the 0.04 comes from
+#      angled_slow_start 0.06 -> 0.02 (0.04). low_air_turn ends at 0.02 (kept, not zeroed).
+# Base weights still sum to 1.0. Reward experiments/v2e_ad.toml. Trainer settings, opponents, locks unchanged.
+# V2e (STAGED, not launched) = train_v2d.toml unchanged. The obs width 270 -> 348 comes from INDOCOCO_V2E_OBS=1 (set by
+# experiments/v2e_launch.sh); the start checkpoint is widened by `indococo-train widen-v2e`.
+# V2d = train_v2c.toml with the V2d start-state mix (DESIGN.md "V2d proposal", EXPERIMENTS.md "V2d"): new low_air_turn 0.12
+# and low_boost_live 0.05; angled_slow_start 0.16 -> 0.09, recovery 0.06 -> 0.04, demo_chase 0.05 -> 0.04, demo_threat 0.04 ->
+# 0.06, chain_dash 0.04 -> 0.05, random 0.03 -> 0.01, team_play 0.07 -> 0.05, pre-goal replay 0.10 -> 0.08, defend_carry
+# 0.07 -> 0.06, aerial_defense 0.05 -> 0.03, breakaway / goalie_shot 0.03 -> 0.025; mode_mix 0.15/0.35/0.50 -> 0.20/0.35/0.45.
+# Reward experiments/v2d.toml (REWARD_TMPL). Locks unchanged (ts8, obs270 + wheels, dash macro, MLP, no centralized critic,
+# 1 epoch, no bf16).
+# V2c = train_v2b.toml with the V2c start-state mix (DESIGN §3.2 phase 1, EXPERIMENTS.md "V2c"): new
+# angled_slow_start 0.16, recovery 0.06, demo_chase 0.05; chain_dash 0.08 -> 0.04; human_replay (KWI-36) not used.
+# Reward experiments/v2c.toml (REWARD_TMPL). Trainer settings, opponents and locks (ts8, obs270 + wheels, dash macro,
+# MLP, no centralized critic, 1 epoch, no bf16) unchanged from V2b.
+# V2 (EXPERIMENTS.md "V2"): TM13's trainer settings on the RocketGPU KWI-47 CUDA batch backend
+# (experiments/v2_launch.sh sets RLGYMPPO_SIM_BACKEND=rocketgpu_cuda + the KWI-47 flags). Start = TM13 (the
+# phase-1 BC/DAgger actor lost the gate; see EXPERIMENTS.md "V2"). Rewards: experiments/v2.toml (short set). Changes vs TM13's train_tm.toml:
+#  - no [[opponents.external]] (Galactus / Nexto): the rgpu batch backend asserts no external opponents and no
+#    action delay (shortcut: league opponents come back when the backend supports them); no [pfsp] (its shares
+#    and clamps were built around the external bots); opponents = past selves + fixed TM13 + TM3_final.
+#  - async_collect = true, keep_checkpoints = @KEEP@ (nvme/root disk), save_every = 100M (= CHUNK).
+#  - 1 epoch, no bf16, same LR / entropy / gamma / mode_mix / setter mix.
+
+reward_config = "@RUN@/v2_rewards.toml"
+checkpoints = "@RUN@/checkpoints"
+backend = "torch"
+threads = 24
+pools = 2
+games = 384
+timesteps_per_iteration = 300_000
+mini_batch_size = 100_000
+epochs = 1
+policy_lr = 5e-5
+critic_lr = 5e-5
+entropy = 0.008
+gamma = 0.995
+lambda = 0.95
+policy_bf16 = false
+critic_bf16 = false
+save_every = 100_000_000
+keep_checkpoints = @KEEP@
+iterations = @ITERATIONS@
+critic_warmup_steps = @WARM@
+dash_macro = true
+obs_wheels = true
+self_play_old_versions = true
+skill_tracker = false
+# L1 + L2 (defaults in the library are i64 / false). L3 critic_layers unset.
+mask_upload = "auto"
+pinned_upload = true
+async_collect = true
+
+nf_intra_threads = 2
+[lr_schedule]
+kind = "cosine"
+hold_steps = @HOLD@
+decay_steps = 1_000_000_000
+min_scale = 0.4
+
+[team]
+mode_mix = { "1" = 0.20, "2" = 0.35, "3" = 0.45 }
+obs_shuffle = true
+
+# Opponent team = ONE sampled version per rollout (teammates are always the current policy): 50% vs a frozen
+# team = past V2 selves, TM13 (the phase-1 anchor) and TM3_final.
+[opponents]
+chance = 0.50
+past_versions_weight = 1.0
+
+# V2c setter mix (sum 1.0). Cars 2.. of 2-car setters go to support spots.
+[[state_setters]]
+kind = "kickoff"
+weight = 0.14
+mode_weights = { "3" = 0.20 }
+[[state_setters]]
+kind = "angled_slow_start"
+weight = 0.02
+[[state_setters]]
+kind = "recovery"
+weight = 0.03
+[[state_setters]]
+kind = "demo_chase"
+weight = 0.04
+[[state_setters]]
+kind = "demo_threat"
+weight = 0.06
+distance = [1800.0, 3000.0]
+[[state_setters]]
+kind = "chain_dash"
+weight = 0.01
+[[state_setters]]
+kind = "random"
+weight = 0.01
+ball_speed = true
+cars_on_ground = true
+[[state_setters]]
+kind = "team_play"
+weight = 0.05
+[[state_setters]]
+kind = "replay"
+weight = 0.06
+mode_weights = { "2" = 0.0, "3" = 0.0 }
+path = "/home/ubuntu/ippo_runs/fr7_snap/train.f32"
+# Lever 4 (pre-goal team replay), as V2b.
+[[state_setters]]
+kind = "replay"
+weight = 0.10
+paths = { "2" = "/home/ubuntu/ippo_runs/exp_TM13/pregoal_2v2.f32", "3" = "/home/ubuntu/ippo_runs/exp_TM13/pregoal_3v3.f32" }
+[[state_setters]]
+kind = "defend_carry"
+weight = 0.04
+[[state_setters]]
+kind = "aerial_defense"
+weight = 0.05
+[[state_setters]]
+kind = "breakaway"
+weight = 0.025
+[[state_setters]]
+kind = "goalie_shot"
+weight = 0.025
+# mechanics kept small (0.07) to avoid forgetting
+[[state_setters]]
+kind = "reset_shot"
+weight = 0.02
+[[state_setters]]
+kind = "backboard_double_tap"
+weight = 0.015
+[[state_setters]]
+kind = "musty_setup"
+weight = 0.01
+[[state_setters]]
+kind = "air_reset"
+weight = 0.01
+[[state_setters]]
+kind = "aerial_pass"
+weight = 0.01
+[[state_setters]]
+kind = "air_near_ball"
+weight = 0.005
+
+# V2e chain setters (~0.15 total with the airborne chain_dash 0.02, low_boost_live 0.05 race and demo_chase 0.04):
+# grounded 400-1600 uu/s, 0-50 boost, both drawn centred (triangular) around 1000 uu/s / 35 boost.
+[[state_setters]]
+kind = "chain_dash"
+variant = "ground"
+weight = 0.015
+height = [17.0, 17.0]
+speed = [400.0, 1600.0]
+zero_boost = 0.0
+boost = [0.0, 50.0]
+# half grounded, half the V2 falling start; speed centred 700-800 uu/s
+[[state_setters]]
+kind = "chain_dash"
+variant = "mixed"
+weight = 0.005
+speed = [700.0, 800.0]
+zero_boost = 0.0
+boost = [0.0, 50.0]
+# mid-chain: low (15-45 uu), rolled onto 2 wheels, flip re-armed (has_jumped = false)
+[[state_setters]]
+kind = "chain_dash"
+variant = "mid_chain"
+weight = 0.02
+speed = [800.0, 1800.0]
+boost = [0.0, 50.0]
+# V2g chain_seed (Emmett's split, 0.10): cars 0 / 1 spawn in a Titan link pose (Chiefs' link `land` rows: rocked onto
+# two wheels after a dash, jump / flip unused), aimed at the ball from 1500-3500 uu, boost 0-50.
+[[state_setters]]
+kind = "chain_seed"
+weight = 0.164
+ball_dist = [1500.0, 3500.0]
+boost = [0.0, 50.0]
+press_roll = [12.0, 26.0]
+roll_shift_deg = 8.0
+# V2g Galactus defence drills (frozen-opponent rollouts only). musty: Chiefs' -1.0 / -1.5 s seeds (V2e#5 excluded),
+# spots 30 / 40 / 30 actual / ready / failure (defaults). double_tap: true double taps half the draws, reads off our
+# backboard the other half; the backboard_read spot +-300 uu.
+[[state_setters]]
+kind = "galactus_drill"
+set = "musty"
+attacker = "playback"
+weight = 0.0
+carry_goal_side = 1.0
+opp_weights = { past = 0.035, TM13 = 0.035, TM3_final = 0.035 }
+[[state_setters]]
+kind = "galactus_drill"
+set = "double_tap"
+attacker = "playback"
+weight = 0.0
+carry_goal_side = 1.0
+opp_weights = { past = 0.035, TM13 = 0.035, TM3_final = 0.035 }
+spots = { actual = 0.25, goal_line = 0.12, back_post = 0.10, shadow_back = 0.08, front_post = 0.0, backboard_read = 0.15, upfield = 0.20, late_side = 0.10 }
+rebound_jitter = 300.0
+[[state_setters]]
+kind = "galactus_drill"
+set = "musty"
+attacker = "galactus"
+weight = 0.0
+carry_goal_side = 1.0
+opp_weights = { past = 0.035, TM13 = 0.035, TM3_final = 0.035 }
+[[state_setters]]
+kind = "galactus_drill"
+set = "double_tap"
+attacker = "galactus"
+weight = 0.0
+carry_goal_side = 1.0
+opp_weights = { past = 0.035, TM13 = 0.035, TM3_final = 0.035 }
+spots = { actual = 0.25, goal_line = 0.12, back_post = 0.10, shadow_back = 0.08, front_post = 0.0, backboard_read = 0.15, upfield = 0.20, late_side = 0.10 }
+rebound_jitter = 300.0
+# V2e roles: 2v1 attack (weight 0.05), pairs with the double-commit penalty
+[[state_setters]]
+kind = "two_v_one"
+weight = 0.05
+
+# V2e + air dribble (Gene t482u / t484u): roof air-dribble start, 0.04, taken from angled_slow_start (0.06 -> 0.02).
+[[state_setters]]
+kind = "air_dribble_roof"
+weight = 0.04
+
+# No TM12 critic extras (start is the TM10 270-wide team/pred checkpoint).
+[critic]
+extra_inputs = []
+
+[[opponents.fixed]]
+name = "TM3_final"
+checkpoint = "@RUN@/opponents/TM3_final"
+weight = 0.20
+
+[[opponents.fixed]]
+name = "TM13"
+checkpoint = "@RUN@/opponents/TM13"
+weight = 0.30

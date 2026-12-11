@@ -112,6 +112,33 @@ binary embeds the meshes.
 
 ## V2 architecture (branch `indococo-ppo-V2`)
 
+**V2h (launched 2026-12-11 from V2d 74841.2M; Emmett's "V2h CONSOLIDATED SPEC", Gene's go 12:04 AM ET).**
+Run dir `/home/ubuntu/ippo_runs/exp_V2h`, tmux `v2h`, launcher `experiments/v2h_launch.sh` (a wrapper over `v2g_launch.sh` like
+`v2g2_launch.sh`: `START_CK` = the V2d checkpoint, which is also the KL anchor, `ORIGIN = 74841200000` so the end / lr hold / KL decay /
+team spirit / gate ages are V2g2's, V2d flip baseline and the V2d opponent from exp_V2g, critic-only warm-up `WARM_REL` 20M).
+Templates `train_v2h.toml` + `v2h.toml` (extends `v2g2.toml`: phantom-fixed link counter `v2g2_tick_flip_rise_only`, 2nd+ link bonus
+1.0 held at z <= 40). Changes and where they live:
+- *Chains* (`src/rewards/chain_dash.rs`): entry-dash pay halved (`v2e_wavedash_scale` 0.375 -> 0.1875); guarded two-wheel landing
+  bonus (`v2h_landing_bonus` 0.3, cap `v2h_landing_cap` 1.5 per chain): `step_v2e` records whether a link's dodge started with exactly
+  two floor wheels (`TickSample::floor_wheels` at the dodge tick or the tick before) and pays it at the link's settle under the same
+  guards as the 2nd+ link bonus (>= +50 uu/s, start below max speed, z held <= 40, inside the 0.3 s link window); no standalone pose pay,
+  never clawed back. `V2ePay.landing` is a separate component. Test `v2h_landing_bonus_needs_two_wheels_and_a_real_link`.
+- *chain_seed at 15%*: V2g2 measured 14.2% of episodes with its weight 0.15, then the guard halved it (whole-run mean 9.3%). Now weight 0.164
+  (=> 15.0% with the other setters) and `HALVE_KINDS=chain_dash` (a failed guard halves only the chain_dash setter).
+- *Drills*: each of musty / double_tap is split into a playback entry and an `attacker = "galactus"` entry, 0.035 per opponent kind each
+  (same total 0.07); new `carry_goal_side = 1.0` (`galactus_drill.rs` `on_roof` + `goal_side_in_range`: per step, a defender goal-side of
+  the ball and within 2000 uu while the attacker carries the ball on its roof; metrics `Drill/<set> carry rate`, `carry goal-side share`).
+- *Tandem* (`team_rewards.rs` `Tandem`, weight `tandem`, individual): -1 per step for each living car with a living teammate within
+  600 uu outside kickoffs, no charge when both are within 1200 uu of the ball (`[team.spacing] tandem_near / tandem_ball`). Weight 1.0 to start;
+  `tandem_tune` in `v2g_launch.sh` (`TANDEM_TUNE=1`) rescales the weight per 100M chunk from the chunk's mean `Team/Within 600 share` (`@2v2`/`@3v3`)
+  to hold 5-8% (x1.5 above 8%, x0.67 below 5%, clamp 0.25..8; `logs/tandem_tune.jsonl`).
+- *Logging* (metrics.jsonl): `V2h/chain pay share entry|link|landing` (summed chain_dash pay x weight / the step's |reward|; `ChainDash::extra_metrics`
+  -> `CombinedReward`), `V2h/chain pay share @chain_seed|@other` (the chain_dash pay share by setter), `V2h/re-press within 0.60s share`
+  (dodge starts within 0.60 s of the last floor landing / all dodge starts), `V2h/press roll rate` (dodging cars whose queued controls carry
+  roll, `CarView::roll_choice`), `Team/Within 600 share` and `Team/Tandem penalised share` (`env.rs count_team`).
+The A-link watcher: `experiments/v2h_alinks_watch.sh` (tmux `v2h_alinks`, `INDOCOCO_WATCH_X=exp_V2h`, tag `V2h_mid`) with `INDOCOCO_WATCH_BIN` = the V2h
+CPU eval build (the old analysis binaries reject the new reward keys).
+
 **V2g2 (launched 2026-12-07 07:17 AM ET from V2g +0.5B; EXPERIMENTS.md "V2g +0.5B gate and V2g2 launch").**
 Run dir `/home/ubuntu/ippo_runs/exp_V2g2`. `experiments/v2g2_launch.sh` sets `ORIGIN` (V2g's start, so end / lr hold /
 KL decay start / team spirit / gate ages stay on V2g's clock), `ANCHOR_CK` (V2g's anchor = V2d actor), `BASE_SRC`
@@ -222,6 +249,17 @@ The A-link watcher (`experiments/v2g_alinks_watch.sh`, tmux `v2g_alinks`) follow
   `pose_score` = Titan link pose (|roll| 17.5, pitch -8, two wheels, flip available) 8 ticks after the landing; the
   armed landing then opens the normal chain-search window; the JSON `air` block reports the pose-ok rate at every armed
   landing + 8 ticks, with or without it).
+- *Entry-search gate and A/B* (`CHAIN_SEARCH_GATE=1`, write-up `replay-analysis/search_research/entry_search_ab.md`): the entry search takes a dash
+  only when `chain_search::gate_block` passes: the ball is at least `CHAIN_SEARCH_GATE_DIST` (1500 uu) away and no opponent within
+  `CHAIN_SEARCH_GATE_OPP` (1000 uu) is closing on the ball (Emmett's gate; the Titan-derived 900 uu gate is the same code with opp = 0, its
+  closing-speed term is only a saved patch). Blocked intents are counted by reason (`ab.gate`). `indococo-train chain-search ... <a_only>`
+  runs the A/B inside one game: team A (the episode's parity side) searches, team B plays the plain policy; per side touches, hard shots
+  (ball >= 2300 uu/s after a touch), goals, links, chains and link pop-off by chain position (single / first / mid / last) go in the JSON
+  `ab` block, summarized by `search_research/ab_summ.py`.
+- *Planner scaffold, offline* (`src/planner.rs`, `indococo-train planner-bench`): PPO top-K + keep-current + Gumbel-tail candidates, 120-tick
+  rollouts with PPO driving both sides at temperature 0.5 (common random numbers), leaf = critic + `ball_w` x `ball_term` (ball-physics
+  goal-within-3 s, `tools/ball_mix.py` is the Python twin) or the goal terminal, override only above a 0.1 margin. Tests
+  `ball_term_matches_python`, `candidates_and_margin`.
 - *Critic gate, offline* (`indococo-train critic-gate <actor> <critic A> <critic B> <mode> <episodes> <workers> <out.csv>`,
   `tools/critic_gate.py`, write-up `replay-analysis/search_research/critic_gate.md`): is a critic good enough to score a
   state 1 s ahead? Data path: env loop (actor greedy + 3% random, deploy macro) in self-play (`selfplay-kickoff`,

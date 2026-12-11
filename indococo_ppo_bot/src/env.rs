@@ -269,6 +269,16 @@ impl SharedInfo {
             });
             put(&mut self.metrics, "Team/Last man back ratio", b(back));
         }
+        // V2h: tandem statistic (Chiefs' within-600-uu share): per living car outside kickoffs, a living teammate within
+        // 600 uu; "penalised" = that and not both within 1200 uu of the ball (the `tandem` reward's rule).
+        if !crate::team::kickoff_pending(view) {
+            let sp = crate::rewards::team_rewards::SpacingParams::default();
+            let living: Vec<bool> = view.cars.iter().map(|c| !c.is_demoed()).collect();
+            let n = living.iter().filter(|x| **x).count().max(1) as f64;
+            let flags = crate::rewards::team_rewards::tandem_flags(view, sp.tandem_near, sp.tandem_ball);
+            put(&mut self.metrics, "Team/Within 600 share", flags.iter().filter(|f| f.0).count() as f64 / n);
+            put(&mut self.metrics, "Team/Tandem penalised share", flags.iter().filter(|f| f.1).count() as f64 / n);
+        }
         if let Some(prev) = &self.prev_view {
             for (i, c) in view.cars.iter().enumerate() {
                 if let Some(v) = c.bump_victim {

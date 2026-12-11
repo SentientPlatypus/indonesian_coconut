@@ -380,6 +380,10 @@ pub struct SpacingParams {
     /// TM8: `last_man_goalside` / `support_role` stay on while the kickoff
     /// is pending (non-taker positioning); false = off (TM6/TM7).
     pub kickoff_positioning: bool,
+    /// V2h `tandem`: a living car is charged -1 while a living teammate is within this distance (uu) ...
+    pub tandem_near: f64,
+    /// ... unless both are within this distance of the ball (a double commit has its own term). 0 = no exemption.
+    pub tandem_ball: f64,
 }
 
 impl Default for SpacingParams {
@@ -405,6 +409,8 @@ impl Default for SpacingParams {
             far_start: 4500.0,
             far_span: 1500.0,
             kickoff_positioning: false,
+            tandem_near: 600.0,
+            tandem_ball: 1200.0,
         }
     }
 }
@@ -474,6 +480,60 @@ impl StepReward for TeammateSpacing {
                 if d.is_finite() { -k * ((self.p.clear - d) / span).clamp(0.0, 1.0) } else { 0.0 }
             })
             .collect()
+    }
+}
+
+/// V2h `tandem` (Emmett 2026-12-11): light 2s penalty, -1 per step to each living car that has a living teammate within
+/// `tandem_near` (600 uu), outside kickoffs, unless both are within `tandem_ball` of the ball. Unlike
+/// `teammate_spacing` nobody is exempt (the pair drives together), and it is a hard threshold at the measured
+/// "within 600 uu" statistic. Individual; no effect in 1v1. Tune the weight so `Team/Within 600 share` sits at 5-8%.
+pub struct Tandem {
+    p: SpacingParams,
+}
+
+impl Tandem {
+    #[must_use]
+    pub fn new(p: SpacingParams) -> Self {
+        Self { p }
+    }
+}
+
+/// Per car: has a living teammate within `near`; `penalised` = that and not the both-near-ball exemption.
+#[must_use]
+pub fn tandem_flags(state: &StateView, near: f64, ball: f64) -> Vec<(bool, bool)> {
+    let bp = state.ball.pos;
+    state
+        .cars
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            if c.is_demoed() {
+                return (false, false);
+            }
+            let mut within = false;
+            let mut pen = false;
+            for (j, o) in state.cars.iter().enumerate() {
+                if j == i || o.team != c.team || o.is_demoed() || o.pos.distance(c.pos) > near {
+                    continue;
+                }
+                within = true;
+                let both_ball = ball > 0.0 && c.pos.distance(bp) <= ball && o.pos.distance(bp) <= ball;
+                pen |= !both_ball;
+            }
+            (within, pen)
+        })
+        .collect()
+}
+
+impl StepReward for Tandem {
+    fn reset(&mut self, _initial: &StateView) {}
+
+    fn get_rewards(&mut self, state: &StateView) -> Vec<f64> {
+        if crate::team::kickoff_pending(state) {
+            return vec![0.0; state.cars.len()];
+        }
+        let k = ramp_scale(&self.p.ramp);
+        tandem_flags(state, self.p.tandem_near, self.p.tandem_ball).iter().map(|(_, pen)| if *pen { -k } else { 0.0 }).collect()
     }
 }
 
@@ -935,6 +995,30 @@ impl StepReward for TeamGate {
 
 #[cfg(test)]
 mod tests {
+    /// V2h tandem: both cars of a pair within 600 uu pay -1 away from the ball; both near the ball (<= 1200) pay 0; a pair
+    /// 800 apart, a demoed mate and the opponent's cars pay 0.
+    #[test]
+    fn tandem_charges_a_close_pair_away_from_the_ball() {
+        let p = SpacingParams::default();
+        let mut t = Tandem::new(p);
+        let mut a = car(0, -3000.0);
+        let mut b = car(0, -2700.0);
+        b.pos.x = 100.0;
+        let far_ball = st(2000.0, vec![a.clone(), b.clone()]);
+        assert_eq!(t.get_rewards(&far_ball), vec![-1.0, -1.0], "close pair, ball far");
+        let near_ball = st(-2800.0, vec![a.clone(), b.clone()]);
+        assert_eq!(t.get_rewards(&near_ball), vec![0.0, 0.0], "both near the ball: exempt");
+        b.pos.y = -2200.0; // 800 apart
+        assert_eq!(t.get_rewards(&st(2000.0, vec![a.clone(), b.clone()])), vec![0.0, 0.0], "800 apart");
+        b.pos.y = -2700.0;
+        b.demo_respawn_timer = 3.0; // demoed
+        let flags = tandem_flags(&st(2000.0, vec![a.clone(), b.clone()]), 600.0, 1200.0);
+        assert_eq!(flags[0], (false, false), "demoed mate does not count: {flags:?}");
+        a.team = 1; // an opponent 300 uu away is not a tandem
+        let o = tandem_flags(&st(2000.0, vec![a, car(0, -2700.0)]), 600.0, 1200.0);
+        assert_eq!(o, vec![(false, false), (false, false)]);
+    }
+
     use super::*;
     use crate::rewards::speed_toward_ball::SpeedTowardBall;
     use crate::state::{BallView, CarView};

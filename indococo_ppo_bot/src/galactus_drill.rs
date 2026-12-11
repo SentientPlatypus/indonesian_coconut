@@ -111,6 +111,11 @@ pub struct GalactusDrill {
     pub timeout_s: f32,
     pub touch_bonus: f64,
     pub goal_side_bonus: f64,
+    /// V2h (Emmett 2026-12-11): raw bonus per step to each defender car that is goal-side of the ball (between it and its
+    /// own net, along y) and within @@carry_goal_side_dist@@ of it while the attacker carries the ball on its roof
+    /// (@@on_roof@@). 0 = off (V2g / V2g2).
+    pub carry_goal_side: f64,
+    pub carry_goal_side_dist: f32,
 }
 
 impl Default for GalactusDrill {
@@ -130,6 +135,8 @@ impl Default for GalactusDrill {
             timeout_s: 6.0,
             touch_bonus: 120.0,
             goal_side_bonus: 30.0,
+            carry_goal_side: 0.0,
+            carry_goal_side_dist: 2000.0,
         }
     }
 }
@@ -459,6 +466,9 @@ pub struct DrillEp {
     pub touched_first: bool,
     pub goal_side_done: bool,
     pub goal_side: bool,
+    /// V2h: steps the attacker carried the ball on its roof, and those a defender was goal-side within range (any car).
+    pub carry_steps: u32,
+    pub carry_gs_steps: u32,
     pub jump_before_hit: bool,
     /// Double-tap rebound window (Chiefs 2026-12-07): from the ball's backboard hit (|y| >= 4950, z >= 640, after
     /// t_wall - 0.3 s) to Galactus's next touch (or 2 s): did a defender leave the ground (z > 100) / touch the ball.
@@ -602,6 +612,23 @@ impl DrillEp {
                 }
             }
         }
+        // V2h: the attacker carries the ball on its roof -> pay the goal-side defenders (small, per step)
+        if let Some((_, att)) = gs.cars.get(self.attacker) {
+            if on_roof(gs.ball.phys.pos, att.phys.pos, att.is_on_ground()) {
+                self.carry_steps += 1;
+                let mut any = false;
+                for (i, (ci, c)) in gs.cars.iter().enumerate() {
+                    if i != self.attacker
+                        && ci.team as u8 == self.def_team
+                        && goal_side_in_range(gs.ball.phys.pos, c.phys.pos, sign, cfg.carry_goal_side_dist)
+                    {
+                        any = true;
+                        self.bonus[i] += cfg.carry_goal_side;
+                    }
+                }
+                self.carry_gs_steps += u32::from(any);
+            }
+        }
         self.end = end_of(
             gs.is_ball_scored(),
             def_touch.is_some(),
@@ -641,6 +668,7 @@ impl DrillEp {
             (format!("Drill/{set} jump or aerial contact before hit rate"), b(self.jump_before_hit)),
             (format!("Drill/{set} attacker hit rate"), b(self.attack_hit.is_some())),
             (format!("Drill/{set} port share"), b(self.port)),
+            (format!("Drill/{set} carry rate"), b(self.carry_steps > 0)),
             (format!("Drill/{set} concede rate @{}", self.spot), b(end == End::Goal { conceded: true })),
         ];
         if set == "double_tap" {
@@ -650,6 +678,9 @@ impl DrillEp {
                 m.push((format!("Drill/{set} def airborne in rebound window rate{tag}"), b(self.def_air_rb)));
                 m.push((format!("Drill/{set} def touch in rebound window rate{tag}"), b(self.def_touch_rb)));
             }
+        }
+        if self.carry_steps > 0 {
+            m.push((format!("Drill/{set} carry goal-side share"), f64::from(self.carry_gs_steps) / f64::from(self.carry_steps)));
         }
         // Emmett (2026-12-07): how often the goal-side / touch bonuses fire, by spawn spot, seed offset and both.
         for tag in [self.spot.to_string(), format!("off{off:.1}"), format!("{}_off{off:.1}", self.spot)] {
@@ -661,6 +692,22 @@ impl DrillEp {
         }
         m
     }
+}
+
+/// The ball rides the attacker's roof: within 220 uu horizontally, 80-260 uu above the car's origin, car on the ground
+/// (ball radius 93, roof ~ 55 uu above the origin).
+/// shortcut: a position box (no contact normal): a ball rolling over the hood or trunk counts; fine for a small shaping term.
+#[must_use]
+pub fn on_roof(ball: Vec3A, car: Vec3A, car_on_ground: bool) -> bool {
+    let d = ball - car;
+    car_on_ground && (d.x * d.x + d.y * d.y) <= 220.0 * 220.0 && (80.0..=260.0).contains(&d.z)
+}
+
+/// A defender is goal-side of the ball (between it and the net it defends, along y; `sign` = +1 when that net is at +y)
+/// and within `range` of it.
+#[must_use]
+pub fn goal_side_in_range(ball: Vec3A, def: Vec3A, sign: f32, range: f32) -> bool {
+    (def.y - ball.y) * sign > 0.0 && (def - ball).length() <= range
 }
 
 /// The Galactus port's greedy controls for car `car` (`None` without the port: feature `torch` off or no weights in
@@ -827,6 +874,8 @@ impl<SI: SharedInfoRng + SetterLog> StateSetter<SI> for GalactusDrill {
             touched_first: false,
             goal_side_done: false,
             goal_side: false,
+            carry_steps: 0,
+            carry_gs_steps: 0,
             bb_at: None,
             rb_closed: false,
             second_touch: false,
@@ -844,6 +893,20 @@ impl<SI: SharedInfoRng + SetterLog> StateSetter<SI> for GalactusDrill {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roof_carry_and_goal_side_predicates() {
+        let car = Vec3A::new(0.0, 0.0, 17.0);
+        assert!(on_roof(Vec3A::new(50.0, 0.0, 150.0), car, true), "ball on the roof");
+        assert!(!on_roof(Vec3A::new(50.0, 0.0, 150.0), car, false), "attacker airborne");
+        assert!(!on_roof(Vec3A::new(400.0, 0.0, 150.0), car, true), "ball 400 uu to the side");
+        assert!(!on_roof(Vec3A::new(0.0, 0.0, 600.0), car, true), "ball far above");
+        let ball = Vec3A::new(0.0, 1000.0, 150.0);
+        // defender's net at -y (sign -1): goal-side = smaller y than the ball
+        assert!(goal_side_in_range(ball, Vec3A::new(0.0, -500.0, 17.0), -1.0, 2000.0));
+        assert!(!goal_side_in_range(ball, Vec3A::new(0.0, 1800.0, 17.0), -1.0, 2000.0), "upfield of the ball");
+        assert!(!goal_side_in_range(ball, Vec3A::new(0.0, -2500.0, 17.0), -1.0, 2000.0), "out of range");
+    }
 
     #[test]
     fn offsets_filter_draws_only_those_seeds() {

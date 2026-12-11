@@ -87,6 +87,13 @@ pub struct ChainDashParams {
     /// running after a dodge's landing and wraps ~0.65 s after the press, so a car back on 3-4 wheels gets a phantom
     /// dodge, a phantom link if inside the window (V2g 75262M 3v3: 485 of 530 tracker links, 87% of link pay).
     pub v2g2_tick_flip_rise_only: bool,
+    /// V2h (Emmett 2026-12-11): flat bonus (reward units, before the weight) per settled link whose dodge started
+    /// rocked onto exactly two floor wheels (Titan's pose; checked at the dodge tick and the tick before). It rides on
+    /// the real-link guards of the 2nd+ link bonus (start below max speed, gain >= min gain, z held <= v2g2_bonus_max_z),
+    /// so a pose that does not lead to a real link within the link window (0.3 s) pays nothing; no standalone pose pay.
+    /// 0 = off. Total per chain capped at `v2h_landing_cap`; not clawed back (shortcut: the guards are the check).
+    pub v2h_landing_bonus: f64,
+    pub v2h_landing_cap: f64,
 }
 
 /// V2e regulator state (process-wide: all envs share one multiplier). EMA of the chain_dash share of |reward|, and the
@@ -155,6 +162,8 @@ impl Default for ChainDashParams {
             v2f_clawback_drop: 200.0,
             v2g2_bonus_max_z: 0.0,
             v2g2_tick_flip_rise_only: false,
+            v2h_landing_bonus: 0.0,
+            v2h_landing_cap: 1.5,
         }
     }
 }
@@ -198,6 +207,8 @@ struct CarDash {
     v2e: V2eChain,
     /// V2g2: max decision-end z since the pending link's dodge.
     link_max_z: f64,
+    /// V2h: floor wheels on the previous tick (the pose the press was made in).
+    prev_floor_wheels: u8,
 }
 
 /// V2e: one chain = an entry dodge (speed before it < `v2e_chain_start_max`, checked once) and the links after it.
@@ -224,6 +235,9 @@ struct V2eChain {
     link_idx: u32,
     /// V2f: flat link bonus paid in this chain (clawed back on a slow chain end).
     bonus_paid: f64,
+    /// V2h: the pending link's dodge started on exactly two floor wheels; the chain's landing bonus paid so far.
+    link_two: bool,
+    landing_paid: f64,
 }
 
 /// V2f: the chain's flat bonus to claw back when it ends at `end_speed` (0 if it ended within `v2f_clawback_drop`).
@@ -442,12 +456,28 @@ pub struct ChainDash {
     tracker: ChainDashTracker,
     /// V2e per-tick trace of the step being rewarded.
     v2e: Option<crate::v2e::V2eStep>,
+    /// V2h logging of the last step (see [`StepReward::extra_metrics`]).
+    log: ChainLog,
+}
+
+/// V2h per-step chain pay split and press stats (all cars of the step).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct ChainLog {
+    /// Sum over cars of |scaled pay| by source (before the term weight).
+    entry: f64,
+    link: f64,
+    landing: f64,
+    dodge_n: u32,
+    repress: u32,
+    /// Dodge-step cars, and those whose queued controls carried roll.
+    press_cars: u32,
+    roll_cars: u32,
 }
 
 impl ChainDash {
     #[must_use]
     pub fn new(params: ChainDashParams) -> Self {
-        Self { tracker: ChainDashTracker::new(params), v2e: None }
+        Self { tracker: ChainDashTracker::new(params), v2e: None, log: ChainLog::default() }
     }
 
     /// V2e supersonic headroom: clamp((supersonic - landing speed) / supersonic, 0, 1). The landing speed is the
@@ -486,6 +516,8 @@ pub struct TickSample {
     pub demoed: bool,
     /// >= 1 wheel on a world surface with an upward normal (floor pose, e.g. rocked onto 2 wheels).
     pub floor_pose: bool,
+    /// V2h: wheels on a floor-type surface (0-4; 0 when the trace is unavailable).
+    pub floor_wheels: u8,
 }
 
 /// One car's V2e chain result for a decision.
@@ -497,6 +529,11 @@ pub struct V2ePay {
     pub links: f64,
     /// A dodge started in this decision.
     pub dodged: bool,
+    /// V2h: bonus for settled links that started from the two-wheel pose (see `v2h_landing_bonus`).
+    pub landing: f64,
+    /// V2h logging: dodge starts in this decision, and those within 0.60 s of the last floor landing (re-presses).
+    pub dodge_n: u32,
+    pub repress: u32,
 }
 
 fn popcount(m: u8) -> usize {
@@ -522,6 +559,7 @@ pub fn samples_from_trace(v2e: &crate::v2e::V2eStep, c: usize, end_tick: u64) ->
             boost: f64::from(s.boost),
             demoed: s.demoed != 0,
             floor_pose: popcount(s.wheel_floor) >= 1,
+            floor_wheels: popcount(s.wheel_floor) as u8,
         })
         .collect()
 }
@@ -556,6 +594,7 @@ impl ChainDashTracker {
                     boost: c.boost,
                     demoed: c.is_demoed(),
                     floor_pose: c.on_world_surface(),
+                    floor_wheels: 0,
                 }];
                 Self::car_ticks(d, c, state, &one, &p, max_age, window)
             } else {
@@ -642,6 +681,7 @@ impl ChainDashTracker {
         let max_age = (p.max_dodge_to_land_s * tps) as u64;
         let link_window = (p.v2e_link_window_s * tps) as u64;
         let link_full = (p.v2e_link_full_s * tps) as u64;
+        let repress_window = (0.6 * tps) as u64;
         let mut out = Vec::with_capacity(state.cars.len());
         for (i, (c, d)) in state.cars.iter().zip(self.cars.iter_mut()).enumerate() {
             let mut pay = V2ePay::default();
@@ -660,6 +700,7 @@ impl ChainDashTracker {
                     boost: c.boost,
                     demoed: c.is_demoed(),
                     floor_pose: c.on_world_surface(),
+                    floor_wheels: 0,
                 }];
                 &one
             } else {
@@ -680,16 +721,19 @@ impl ChainDashTracker {
                     && (s.has_flipped || (!p.v2g2_tick_flip_rise_only && s.flip_time + 1e-6 < d.prev_flip_time));
                 pay.dodged |= dodged;
                 let landed = !d.prev_floor && s.on_floor;
+                let two_wheel = s.floor_wheels == 2 || d.prev_floor_wheels == 2;
                 let dir = if s.forward_speed > 0.0 || toward_ball { 1.0 } else { p.v2e_away_scale };
                 // an earlier link is settled when its floor landing comes, or when the next dodge starts
                 let settle_before = d.pending_link && (landed || dodged);
-                let (pend_start, pend_idx) = (d.v2e.link_start, d.v2e.link_idx);
+                let (pend_start, pend_idx, pend_two) = (d.v2e.link_start, d.v2e.link_idx, d.v2e.link_two);
                 if landed {
                     d.v2e.last_floor_land = Some(tick);
                 }
                 if dodged {
                     let v = &d.v2e;
                     let gap = v.last_floor_land.map(|l| tick.saturating_sub(l));
+                    pay.dodge_n += 1;
+                    pay.repress += u32::from(matches!(gap, Some(g) if g <= repress_window));
                     let is_link = v.active
                         && s.floor_pose
                         && matches!(gap, Some(g) if g <= link_window);
@@ -707,6 +751,7 @@ impl ChainDashTracker {
                         v.dir = dir;
                         v.link_start = d.prev_hspeed;
                         v.link_idx = v.links;
+                        v.link_two = two_wheel;
                         d.pending_link = true;
                         d.dodge_is_link = true;
                         d.link_max_z = c.pos.z;
@@ -750,6 +795,19 @@ impl ChainDashTracker {
                         v.bonus_paid += b;
                         pay.links += b;
                     }
+                    // V2h: two-wheel-pose link that settled with the real-link guards
+                    if p.v2h_landing_bonus > 0.0
+                        && pend_two
+                        && pend_idx >= 1
+                        && pend_idx <= v.links
+                        && pend_start < p.v2f_link_max_speed
+                        && s.hspeed - pend_start >= p.v2f_link_min_gain
+                        && (p.v2g2_bonus_max_z <= 0.0 || ((landed || s.floor_pose) && d.link_max_z <= p.v2g2_bonus_max_z))
+                    {
+                        let b = p.v2h_landing_bonus.min((p.v2h_landing_cap - v.landing_paid).max(0.0));
+                        v.landing_paid += b;
+                        pay.landing += b;
+                    }
                     if landed {
                         d.pending_link = false;
                     }
@@ -776,6 +834,7 @@ impl ChainDashTracker {
                 }
                 d.prev_hspeed = s.hspeed;
                 d.prev_floor = s.on_floor;
+                d.prev_floor_wheels = s.floor_wheels;
                 d.prev_has_flipped = s.has_flipped;
                 d.prev_flip_time = s.flip_time;
             }
@@ -795,6 +854,18 @@ impl StepReward for ChainDash {
         self.v2e = v2e.cloned();
     }
 
+    fn extra_metrics(&self) -> Vec<(&'static str, f64, bool)> {
+        let l = &self.log;
+        // pay: (key, summed |scaled pay| of the step, always); the rates only count on steps with a dodge
+        vec![
+            ("pay entry", l.entry, true),
+            ("pay link", l.link, true),
+            ("pay landing", l.landing, true),
+            ("re-press within 0.60s share", f64::from(l.repress) / f64::from(l.dodge_n.max(1)), l.dodge_n > 0),
+            ("press roll rate", f64::from(l.roll_cars) / f64::from(l.press_cars.max(1)), l.press_cars > 0),
+        ]
+    }
+
     fn get_rewards(&mut self, state: &StateView) -> Vec<f64> {
         if crate::v2e::v2e_chain() {
             let samples: Vec<Vec<TickSample>> = match &self.v2e {
@@ -806,6 +877,19 @@ impl StepReward for ChainDash {
             let p = self.tracker.params.clone();
             let scale = p.v2e_pay_scale * v2e_reg_mult();
             let pays = self.tracker.step_v2e(state, &samples);
+            self.log = ChainLog::default();
+            for (x, c) in pays.iter().zip(&state.cars) {
+                let l = &mut self.log;
+                l.entry += (x.wavedash * scale).abs();
+                l.link += (x.links * scale).abs();
+                l.landing += (x.landing * scale).abs();
+                l.dodge_n += x.dodge_n;
+                l.repress += x.repress;
+                if x.dodged {
+                    l.press_cars += 1;
+                    l.roll_cars += u32::from(c.roll_choice);
+                }
+            }
             return pays
                 .iter()
                 .zip(&state.cars)
@@ -816,7 +900,7 @@ impl StepReward for ChainDash {
                     // V2f2: only an armed press that also failed raw (no jump / dodge / link edge reached the physics).
                     let armed = !p.v2f_no_dodge_armed_only || self.v2e.as_ref().is_some_and(|v| v.armed_press_failed(i));
                     let cost = if c.jump_dir_choice && !dodged && armed { p.v2e_no_dodge_cost } else { 0.0 };
-                    (x.wavedash + x.links) * scale - cost
+                    (x.wavedash + x.links + x.landing) * scale - cost
                 })
                 .collect();
         }
@@ -1002,6 +1086,7 @@ mod tests {
             boost: 0.0,
             demoed: false,
             floor_pose: floor,
+            floor_wheels: if floor { 4 } else { 0 },
         }
     }
 
@@ -1245,5 +1330,50 @@ mod tests {
             sp += 60.0;
         }
         assert!((total - (net(sp - 600.0) + 6.0)).abs() < 1e-6, "capped total {total}");
+    }
+
+    /// V2h landing bonus: a settled link whose dodge started on exactly two floor wheels pays +0.3 (once per link, capped),
+    /// only with the real-link guards (gain >= 50 uu/s, z held <= 40); a 4-wheel start, a popped link and a link too
+    /// slow to gain pay nothing extra; off (0) pays nothing.
+    #[test]
+    fn v2h_landing_bonus_needs_two_wheels_and_a_real_link() {
+        let ground = |k: u64, sp: f64| TickSample { on_ground: true, ..ts(k, false, false, 1.0, sp, true) };
+        let dodge = |k: u64, sp: f64, w: u8| TickSample { on_ground: true, floor_pose: true, floor_wheels: w, ..ts(k, true, true, 0.0, sp, true) };
+        let air = |k: u64, sp: f64| TickSample { has_flipped: true, flip_time: 0.02, ..ts(k, true, true, 0.02, sp, false) };
+        let play = |bonus: f64, wheels: u8, peak: f64, land: f64| -> (f64, f64) {
+            let p = ChainDashParams { v2h_landing_bonus: bonus, v2g2_bonus_max_z: 40.0, ..ChainDashParams::default() };
+            let mut t = ChainDashTracker::new(p);
+            t.reset(&st(0, car(17.0, 1000.0, true, false, 1.0)));
+            let mut run = |ticks: Vec<TickSample>, z: f64| -> (f64, f64) {
+                let last = ticks.last().unwrap().tick;
+                let v = t.step_v2e(&st(last, car(z, 0.0, true, false, 1.0)), &[ticks]);
+                (v.iter().map(|x| x.landing).sum(), v.iter().map(|x| x.links).sum())
+            };
+            run(vec![ground(1, 1000.0), dodge(2, 1000.0, 4), air(3, 1000.0), ground(4, 1100.0)], 17.0);
+            let a = run(vec![ground(5, 1100.0), dodge(6, 1100.0, wheels), air(7, 1100.0)], peak);
+            let b = run(vec![ground(8, land)], 17.0);
+            (a.0 + b.0, a.1 + b.1)
+        };
+        let (on, links) = play(0.3, 2, 28.0, 1200.0);
+        assert!((on - 0.3).abs() < 1e-12 && links > 0.0, "two-wheel real link: {on} {links}");
+        assert_eq!(play(0.3, 4, 28.0, 1200.0).0, 0.0, "4-wheel start");
+        assert_eq!(play(0.3, 2, 75.0, 1200.0).0, 0.0, "popped above z 40");
+        assert_eq!(play(0.3, 2, 28.0, 1120.0).0, 0.0, "gain 20 uu/s < 50: not a real link");
+        assert_eq!(play(0.0, 2, 28.0, 1200.0).0, 0.0, "off");
+        // cap 1.5: 5 two-wheel links pay 1.5, the 6th nothing
+        let p = ChainDashParams { v2h_landing_bonus: 0.3, v2g2_bonus_max_z: 40.0, ..ChainDashParams::default() };
+        let mut t = ChainDashTracker::new(p);
+        t.reset(&st(0, car(17.0, 600.0, true, false, 1.0)));
+        let mut total = 0.0;
+        let mut sp = 600.0;
+        let mut k = 1u64;
+        for n in 0..7u64 {
+            let w = if n == 0 { 4 } else { 2 };
+            let d = vec![ground(k, sp), dodge(k + 1, sp, w), air(k + 2, sp), ground(k + 3, sp + 60.0)];
+            total += t.step_v2e(&st(k + 3, car(17.0, 0.0, true, false, 1.0)), &[d]).iter().map(|x| x.landing).sum::<f64>();
+            sp += 60.0;
+            k += 4;
+        }
+        assert!((total - 1.5).abs() < 1e-9, "capped landing total {total}");
     }
 }

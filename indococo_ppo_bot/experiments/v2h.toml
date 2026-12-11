@@ -1,0 +1,23 @@
+# V2h (Emmett's V2h CONSOLIDATED SPEC, 2026-12-11 12:05 AM ET; Gene's go 12:04 AM) = v2g2.toml (phantom-fixed link counter,
+# 2nd+ link bonus 1.0 held at z <= 40) with:
+#  - entry-dash pay halved: v2e_wavedash_scale 0.375 -> 0.1875 (chain_dash weight stays 80)
+#  - guarded landing bonus: +0.3 per settled link whose dodge started rocked onto exactly two floor wheels, only with the real-link
+#    guards of the 2nd+ link bonus (>= +50 uu/s, z held <= 40, within the 0.3 s link window); capped 1.5 per chain; no standalone
+#    pose pay (v2h_landing_bonus / v2h_landing_cap)
+#  - tandem: both own cars within 600 uu outside kickoffs pay -1 x weight (individual; exempt when both are within 1200 uu of the
+#    ball). Weight 1.0 to start; v2h_launch.sh retunes it per 100M chunk so Team/Within 600 share sits at 5-8% (TANDEM_TUNE=1)
+# Launcher experiments/v2h_launch.sh (train_v2h.toml: chain_seed hits 15%, 50% of the musty / double-tap drills against the live
+# Galactus port, small goal-side term while Galactus carries the ball on its roof).
+extends = "v2g2.toml"
+
+[chain_dash]
+v2e_wavedash_scale = 0.1875
+v2h_landing_bonus = 0.3
+v2h_landing_cap = 1.5
+
+[weights]
+tandem = 1.0
+
+[team]
+individual = ["speed_to_ball", "last_man_goalside", "chain_dash", "boost_waste", "air_dribble_carry", "playmaking_demo", "playmaking_bump", "demo", "double_commit", "teammate_spacing", "support_role", "tandem"]
+role_metrics = ["speed_to_ball", "last_man_goalside", "double_commit", "teammate_spacing", "support_role"]

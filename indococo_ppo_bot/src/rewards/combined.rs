@@ -336,11 +336,34 @@ impl<SI: SharedInfoReport + TickResets> Reward<SI> for CombinedReward {
             }
             rlgymppo_utils::kwi48_dump::rec(4, self.kwi48_key, &p);
         }
+        let setter = shared_info.setter_kind().to_string();
+        let abs_total_pre: f64 = self.last.iter().map(|w| w.iter().map(|x| x.abs()).sum::<f64>()).sum();
         let report = shared_info.report();
+        // V2h logging: the term's own extras (chain_dash pay split by source, re-press / press-roll rates). A "pay *"
+        // value is a summed pay x the term weight as a share of the step's |reward|; the total also by setter
+        // (chain_seed vs the rest); the other values are rates averaged over the steps that count.
+        for t in &self.terms {
+            let mut pay_total = 0.0;
+            for (key, v, counts) in t.reward.extra_metrics() {
+                if let Some(src) = key.strip_prefix("pay ") {
+                    if abs_total_pre > 0.0 {
+                        let share = v * t.weight * t.reward.ramp_scale() / abs_total_pre;
+                        pay_total += share;
+                        report[format!("V2h/chain pay share {src}").as_str()] += AvgTracker::from(share as f32);
+                    }
+                } else if counts {
+                    report[format!("V2h/{key}").as_str()] += AvgTracker::from(v as f32);
+                }
+            }
+            if abs_total_pre > 0.0 && t.name == "chain_dash" {
+                let seed = if setter == "chain_seed" { "chain_seed" } else { "other" };
+                report[format!("V2h/chain pay share @{seed}").as_str()] += AvgTracker::from(pay_total as f32);
+            }
+        }
         // V2 logging (t410u): effective weight (weight x term_ramp now), raw |value| (weighted / effective weight;
         // shortcut: after team-spirit mixing, and not reported while the weight is 0) and the term's share of the
         // step's summed |weighted| reward.
-        let abs_total: f64 = self.last.iter().map(|w| w.iter().map(|x| x.abs()).sum::<f64>()).sum();
+        let abs_total = abs_total_pre;
         for (t, w) in self.terms.iter().zip(&self.last) {
             let eff = t.weight * t.reward.ramp_scale();
             let abs_sum: f64 = w.iter().map(|x| x.abs()).sum();
