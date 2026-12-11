@@ -14,9 +14,17 @@ Policy weights worth testing, one `<name>.bpk` per checkpoint. New candidates ge
 
 Headless evals use seed 424242, the air-time clamp on (as deployed), a fresh engine per game and mirrored seeds. Pool = 400 games per opponent, win %.
 
-**Current references:** 1v1 BEST is ST25 (`st25_20728M.bpk` below). **team_best** is the TM13 official-finals checkpoint (`tm13_62386M.bpk`, `exp_TM13/checkpoints/1795863914`, 62386.1M, user-approved 2026-11-28 12:28 PM ET, America/New_York). TM11, TM12, the TM13 last checkpoint (`tm13_62957M.bpk`), the TM14 final (`tm14_65386M.bpk`), the V2b final (`v2b_67386M.bpk`), the V2c mid-checkpoint (`v2c_70712M.bpk`), and the V2d mid-checkpoint (`v2d_74841M.bpk`), the V2e mid-checkpoint (`v2e_79470M.bpk`), and the V2f2 mid-checkpoint (`v2f2_77065M.bpk`) were exported and not promoted. The RLBot pack on this branch (`rlbot_indococo_ppo/`) ships the V2b final as `weights/v2b` and loads the newest `.bpk` in `weights/` with dash macro and wheel obs on in every mode. Every `*.bpk` in this folder should have a heading in this file.
+**Current references:** 1v1 BEST is ST25 (`st25_20728M.bpk` below). **team_best** is the TM13 official-finals checkpoint (`tm13_62386M.bpk`, `exp_TM13/checkpoints/1795863914`, 62386.1M, user-approved 2026-11-28 12:28 PM ET, America/New_York). TM11, TM12, the TM13 last checkpoint (`tm13_62957M.bpk`), the TM14 final (`tm14_65386M.bpk`), the V2b final (`v2b_67386M.bpk`), the V2c mid-checkpoint (`v2c_70712M.bpk`), and the V2d mid-checkpoint (`v2d_74841M.bpk`), the V2e mid-checkpoint (`v2e_79470M.bpk`), the V2f2 mid-checkpoint (`v2f2_77065M.bpk`), and the V2g2 final (`v2g2_79841M.bpk`) were exported and not promoted. The RLBot pack on this branch (`rlbot_indococo_ppo/`) ships the V2b final as `weights/v2b` and loads the newest `.bpk` in `weights/` with dash macro and wheel obs on in every mode. Every `*.bpk` in this folder should have a heading in this file.
 
 
+
+### v2g2_79841M.bpk
+
+| | |
+|---|---|
+| Lineage | V2g2 final (V2g continued from a V2g checkpoint, V2g from V2d 74,841.2M; 270-wide V2d inputs, V2e obs and link trigger off, ts8 dash macro, wheel-contact obs; first run that pays only for real two-wheel links, stay-down hold, Titan press-pose chain seeds, Galactus defence drills), `exp_V2g2/checkpoints/1796756603` (79841.3M steps), run ended 2026-12-08 2:07 PM ET. **Not promoted**: team_best stays TM13 62386.1M. Testing notes: [`v2g2_79841M.md`](v2g2_79841M.md). Play it in-game by copying it into [`rlbot_indococo_ppo/weights/`](../rlbot_indococo_ppo/) with the deploy-r5 pack binaries; it loads as a 270-wide actor like `v2d_74841M.bpk`, no flags. |
+| H2H | Final mid at 79,841.3M (104 g): vs TM13 1v1 **62.5%** (65-39), 2v2 **61.5%** (64-40), 3v3 **47.1%** (49-55). vs V2d 1v1 **46.2%** (48-56), 2v2 **40.4%** (42-62), 3v3 **36.5%** (38-66). vs Galactus (sim, 104 g 1v1): **28.8%** (30-74). A-links 0.170 per car-min (V2d 0.116), mean chain length 1.02. |
+| md5 / sha256 | `176a06da3d1cf278bff2bbe4068f8626` / `e63ee803f07033d3e633519deff9def61731f8e3946fdb1dd29b48c035df8e8e` |
 
 ### v2f2_77065M.bpk
 
