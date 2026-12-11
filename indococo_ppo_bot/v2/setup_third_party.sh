@@ -96,6 +96,14 @@ if [[ ${TICK_HOOK_PATCH:-1} == 1 && ! -e $T/indococo-ppo/.rlbot_tick_hook_patche
   echo "indococo-ppo-rlbot-tick-hook.patch $(sha256sum "$P/indococo-ppo-rlbot-tick-hook.patch" | cut -c1-12)" > "$T/indococo-ppo/.rlbot_tick_hook_patched"
   echo "applied indococo-ppo-rlbot-tick-hook.patch"
 fi
+# V2i search distillation (src/distill.rs): rlgymppo::distill::Source hook; the learner adds a capped
+# CE(pi(teacher obs), teacher action) per PPO mini-batch when a source is installed (no source = unchanged).
+# V2I_DISTILL_PATCH=0 skips it.
+if [[ ${V2I_DISTILL_PATCH:-1} == 1 && ! -e $T/indococo-ppo/.v2i_distill_patched ]]; then
+  ( cd "$T/indococo-ppo" && patch -p1 --no-backup-if-mismatch < "$P/indococo-ppo-v2i-distill.patch" ) || exit 1
+  echo "indococo-ppo-v2i-distill.patch $(sha256sum "$P/indococo-ppo-v2i-distill.patch" | cut -c1-12)" > "$T/indococo-ppo/.v2i_distill_patched"
+  echo "applied indococo-ppo-v2i-distill.patch"
+fi
 if [[ ! -e $T/rocketsim_cpu/Cargo.toml ]]; then
   cp -r "$B/vendor/rocketsim" "$T/rocketsim_cpu"
   python3 - "$T/rocketsim_cpu/Cargo.toml" <<'PY'

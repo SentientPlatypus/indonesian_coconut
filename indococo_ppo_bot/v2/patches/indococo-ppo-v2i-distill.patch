@@ -1,0 +1,124 @@
+--- a/rlgymppo/src/lib.rs
++++ b/rlgymppo/src/lib.rs
+@@ -2348,3 +2348,34 @@
+         assert_eq!(overlap_seconds(1.0, 1.0, 3.0), 0.0);
+     }
+ }
++
++/// V2i search distillation (indococo_ppo_bot src/distill.rs): when a source is installed the learner adds
++/// `w * CE(pi(teacher obs), teacher action)` to every PPO mini-batch's policy loss, with `w` from the source (capped
++/// against that mini-batch's policy loss). No source = no extra forward, no sync, no metric.
++/// shortcut: a process-global trait object instead of a PpoLearnerConfig field (as the KL anchor's env vars), so no
++/// config / serde / checkpoint change; upgrade to a config field if a second user appears.
++pub mod distill {
++    use std::sync::OnceLock;
++
++    pub trait Source: Send + Sync {
++        /// Teacher rows for one mini-batch: flat obs (rows x obs width), action indices, rows. None = no aux term.
++        fn sample(&self) -> Option<(Vec<f32>, Vec<i64>, usize)>;
++        /// Weight for this mini-batch from its CE, |signed PPO policy loss| and mean |clipped surrogate|.
++        fn weight(&self, ce: f32, signed_abs: f32, magnitude: f32) -> f32;
++        /// The mini-batch's CE, weight used, top-1 agreement and the two references (for the metrics).
++        fn record(&self, ce: f32, w: f32, agree: f32, signed_abs: f32, magnitude: f32);
++        /// (key, value) pairs added to the iteration report.
++        fn report(&self) -> Vec<(String, f64)>;
++    }
++
++    static SRC: OnceLock<&'static dyn Source> = OnceLock::new();
++
++    pub fn install(s: &'static dyn Source) {
++        let _ = SRC.set(s);
++    }
++
++    #[must_use]
++    pub fn source() -> Option<&'static dyn Source> {
++        SRC.get().copied()
++    }
++}
+--- a/rlgymppo/src/agent/mod.rs
++++ b/rlgymppo/src/agent/mod.rs
+@@ -1096,6 +1096,11 @@
+ 
+         metrics["Loss/entropy"] = mean_entropy.into();
+         metrics["Loss/KL divergence"] = mean_divergence.into();
++        if let Some(src) = crate::distill::source() {
++            for (k, v) in src.report() {
++                metrics[k.as_str()] = v.into();
++            }
++        }
+         if self.kl_anchor.is_some() {
+             metrics["PPO/kl_anchor"] = (anchor_data.try_to_vec::<f32>().unwrap()[0] / batch_iters).into();
+         }
+@@ -1225,6 +1230,7 @@
+             entropy,
+             kl: kl_mean,
+             clip_fraction,
++            surrogate_mag,
+         } = clipped_policy_loss(
+             log_prob.clone(), // refcounted handle; the KL anchor below reads it too
+             action_batch,
+@@ -1242,6 +1248,33 @@
+             metric_anchor = kl.clone().detach();
+             ppo_loss = ppo_loss + kl * self.kl_anchor_coef;
+         }
++        // V2i search distillation: w * CE(pi(teacher obs), teacher action); w from the source, capped against this
++        // mini-batch's policy loss (one 4-scalar readback per mini-batch).
++        if let Some(src) = crate::distill::source() {
++            if let Some((obs, acts, rows)) = src.sample() {
++                let width = obs.len() / rows.max(1);
++                let x = Tensor::<2>::from_data(TensorData::new(obs, [rows, width]), &self.device);
++                let a = Tensor::<2, Int>::from_data(TensorData::new(acts, [rows, 1]), &self.device);
++                let lp = net.actor.log_probs_with(net.apply_shared_head(x), None, self.config.precision.policy);
++                let ce = -lp.clone().gather(1, a.clone()).mean();
++                let agree = lp.detach().argmax(1).equal(a).float().mean();
++                let vals: Vec<f32> = Transaction::default()
++                    .register(ce.clone().detach())
++                    .register(actor_loss.clone().detach())
++                    .register(surrogate_mag)
++                    .register(agree)
++                    .execute()
++                    .into_iter()
++                    .map(|d| d.convert::<f32>().try_to_vec::<f32>().expect("distill scalar")[0])
++                    .collect();
++                let (ce_v, pl_abs, mag, agree_v) = (vals[0], vals[1].abs(), vals[2], vals[3]);
++                let w = src.weight(ce_v, pl_abs, mag);
++                if w > 0.0 {
++                    ppo_loss = ppo_loss + ce * w;
++                }
++                src.record(ce_v, w, agree_v, pl_abs, mag);
++            }
++        }
+         let critic_loss = MseLoss.forward(value_batch, target_vals_batch, Reduction::Mean);
+ 
+         let metric_entropy = entropy.detach();
+--- a/rlgymppo/src/agent/ppo_loss.rs
++++ b/rlgymppo/src/agent/ppo_loss.rs
+@@ -13,6 +13,8 @@
+     pub kl: Tensor<1>,
+     /// Fraction of samples whose ratio was clipped.
+     pub clip_fraction: Tensor<1>,
++    /// V2i: mean |min(r * A, clip(r) * A)| (detached), the distillation cap's reference scale.
++    pub surrogate_mag: Tensor<1>,
+ }
+ 
+ /// Computes the clipped PPO policy loss.
+@@ -52,15 +54,16 @@
+         .greater_elem(0.0)
+         .float()
+         .mean();
+-    let actor_loss = -(ratios * advantages.clone())
+-        .min_pair(clipped_ratios * advantages)
+-        .mean();
++    let surrogate = (ratios * advantages.clone()).min_pair(clipped_ratios * advantages);
++    let surrogate_mag = surrogate.clone().detach().abs().mean();
++    let actor_loss = -surrogate.mean();
+ 
+     PolicyLoss {
+         actor_loss,
+         entropy,
+         kl,
+         clip_fraction,
++        surrogate_mag,
+     }
+ }
+ 

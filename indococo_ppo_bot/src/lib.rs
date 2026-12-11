@@ -64,6 +64,9 @@ pub mod chain_search;
 #[cfg(feature = "rlbot")]
 pub mod deploy_search;
 pub mod planner;
+// V2i: search distillation (teacher capture, ring, action mapping, aux-loss cap); README "V2i distillation pipeline".
+#[cfg(feature = "train")]
+pub mod distill;
 
 /// Collection-thread CUDA stream used when `async_collect` is on.
 /// Registered with `rlgymppo::set_collect_stream_hook`.

@@ -114,6 +114,58 @@ binary embeds the meshes.
 
 ## V2 architecture (branch `indococo-ppo-V2`)
 
+**V2i distillation pipeline (built 2026-12-11; Emmett's V2i distillation spec + his d2500 / stride-16 update, Gene's go).**
+`experiments/train_v2i.toml` = `train_v2h.toml` unchanged (rewards `v2h.toml`, chain_seed 0.164, 50/50 live Galactus port drills,
+`carry_goal_side` 1.0, tandem, phantom-fixed link counter, 90 actions, ts8, dash macro) plus `[distill]`; launcher
+`experiments/v2i_launch.sh` (warm start from V2h's latest checkpoint: actor + critic + stats, optimizers fresh, `WARM_REL=0`; V2h's clock
+`ORIGIN` 74841.2M, KL anchor = the V2d actor, second opponent V2d); A-link watcher `experiments/v2i_alinks_watch.sh`. Mid-evals stay
+plain PPO (the CPU eval binary never installs a teacher). Data path per training step:
+
+```
+rollout (collect thread, RocketGPU CUDA batch, unchanged)
+  per game: Env::pre_step (policy controls) -> SharedInfo::pre_physics
+     -> distill::capture(arena, state)             [src/distill.rs; off unless [distill] enabled]
+          stream A (chain) : dash intent (fresh dodge press after a floor jump, or the V2 macro releasing a held jump)
+                             -> Kind::Entry; armed landing (dodge in the air last step, now >= 3 wheels, z < 40, flip ready)
+                             or a chain_seed episode's first step -> Kind::Link. Regular episodes pass the d2500 gate
+                             (car >= 2500 uu from the ball, no opponent within 1000 closing on it, no closing-speed term);
+                             chain_seed is ungated. Sampled with p_chain.
+          stream B (plan)  : kickoff (ball at rest at centre), Galactus drill episodes, shots / saves (ball within 1500 of
+                             the car and |y| > 2120 or |vy| > 1500). Sampled with p_planner.
+          -> pooled Arena (copy_state_from into a free arena of that team size; a new clone only while the pool is below
+             `queue`) -> try_send on a bounded channel. Empty pool / try_lock miss / full channel = drop (counted): the
+             collect thread never waits.
+CPU teachers (threads named distill-chain-* / distill-plan-*, no GPU)
+  stream A: obs = teacher env (same team size) copy_state_from + CPU obs builder (reset first); Entry ->
+            chain_search::plan_entry (pose search, 13 delays x 8 dirs), label only if a candidate lands armed; Link ->
+            chain_search::plan (15 delays x 8 dirs x 3 rolls, max delay 24), label only if a link is valid. Winner ->
+            controls of this step (a press at delay < 4 = the press, a later press = this step's wait / drive controls, no
+            winner = the policy's own controls) -> distill::nearest_action -> one of the 90 actions.
+  stream B: Planner (train.rs, the planner-bench code) with the newest checkpoint's actor + critic, K 4, M 2, PLAN_STRIDE 16,
+            mix leaf (critic + ball physics), margin 0.1, decision delay 0; keep = nearest_action(policy controls); a label
+            only when the planner overrides PPO's argmax.
+  -> Ring (fixed capacity ring_cap, two FIFO halves, one per stream, oldest evicted)
+learner (fork patch v2/patches/indococo-ppo-v2i-distill.patch, rlgymppo::distill::Source = distill::Hub)
+  per PPO mini-batch, once the ring holds min_fill rows: batch rows (half per stream when both hold rows) ->
+  CE = -mean log pi(teacher action | obs); w = min(0.05, 0.10 * ref / CE) with ref = mean |clipped surrogate| of the
+  mini-batch (cap_ref "magnitude"; "signed" = |PPO policy loss|) -> loss += w * CE (one 4-scalar readback / mini-batch)
+  -> metrics.jsonl: Distill/loss, weight_eff, top1_agree, buf_len, chain_frac, planner_frac, labels_per_s, aux_share
+     (= w * CE / ref, <= 0.10), ppo_pl_abs, ppo_pl_mag, aux_batches, {chain,planner}_{offered,dropped,searched,labels}
+```
+
+| piece | where | config |
+|---|---|---|
+| capture, pools, channels, Ring, nearest_action, capped_weight, Hub (Source impl, Distill/* report) | `src/distill.rs` | `[distill]` (`DistillCfg`) |
+| capture call | `src/env.rs` `SharedInfo::pre_physics` (+ `CaptureState`, `fresh` set by `record_setter`) | |
+| teacher threads, teacher env / obs | `src/bin/train.rs` `distill_teachers`, `teacher_env`, `teacher_obs` (started in `train_cfg` before the learner) | `chain_threads`, `chain_pool`, `planner_threads`, `planner_pool`, `plan_*` |
+| aux CE in the PPO mini-batch, `PolicyLoss::surrogate_mag`, report hook | fork: `rlgymppo/src/lib.rs` (`distill` module), `agent/mod.rs`, `agent/ppo_loss.rs` | `weight`, `cap_frac`, `cap_ref`, `batch`, `min_fill`, `ring_cap` |
+| tests | `distill::tests` (cap, ring eviction / balance, action mapping incl. the sim check that the mapped action dodges like the raw search control as entry and as link), `train.rs` `v2i_train_template_parses` | |
+
+Known limits (shortcuts in the code): the planner teacher's weights are the checkpoint the trainer process started from
+(the launcher restarts it every 100M chunk, ~40 min); teacher obs come from a fresh obs builder (the env's rolling ball-prediction
+cache and slot permutation are not copied); the snapshot arena is the env's CPU arena after the RocketGPU write-back;
+armed landings are detected at step (8-tick) resolution; the ring is in memory and refills after each chunk restart.
+
 **V2h (launched 2026-12-11 from V2d 74841.2M; Emmett's "V2h CONSOLIDATED SPEC", Gene's go 12:04 AM ET).**
 Run dir `/home/ubuntu/ippo_runs/exp_V2h`, tmux `v2h`, launcher `experiments/v2h_launch.sh` (a wrapper over `v2g_launch.sh` like
 `v2g2_launch.sh`: `START_CK` = the V2d checkpoint, which is also the KL anchor, `ORIGIN = 74841200000` so the end / lr hold / KL decay /

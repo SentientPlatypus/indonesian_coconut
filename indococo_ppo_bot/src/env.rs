@@ -54,6 +54,9 @@ pub struct SharedInfo {
     v2e_events: crate::rewards::chain_dash::ChainDashTracker,
     /// V2g: the running `galactus_drill` episode (playback / port, pay, end; `crate::galactus_drill`).
     drill: Option<crate::galactus_drill::DrillEp>,
+    /// V2i: teacher-snapshot capture state (src/distill.rs; idle unless [distill] is on).
+    #[cfg(feature = "train")]
+    distill: crate::distill::CaptureState,
 }
 
 impl Default for SharedInfo {
@@ -79,6 +82,8 @@ impl From<u64> for SharedInfo {
             v2e: crate::v2e::V2eStep::default(),
             v2e_events: crate::rewards::chain_dash::ChainDashTracker::default(),
             drill: None,
+            #[cfg(feature = "train")]
+            distill: crate::distill::CaptureState::default(),
         }
     }
 }
@@ -331,6 +336,10 @@ impl SetterLog for SharedInfo {
         self.report_drill();
         self.drill = None;
         self.setter = chosen;
+        #[cfg(feature = "train")]
+        {
+            self.distill.fresh = true;
+        }
         for &label in labels {
             self.metrics[format!("Setters/{label} share").as_str()] +=
                 AvgTracker::from(label == chosen);
@@ -446,6 +455,8 @@ impl rlgymppo::CriticExtraProvider for SharedInfo {
         std::array::from_fn(|j| s[j / 6][j % 6])
     }
     fn pre_physics(&mut self, arena: &mut Arena, state: &GameState) -> bool {
+        // V2i: offer teacher snapshots (no-op unless [distill] is on; never blocks the collect loop)
+        crate::distill::capture(arena, state, self.setter, self.drill.is_some(), &mut self.distill, &mut self.rng);
         self.drill.as_mut().is_some_and(|d| d.pre_physics(arena, state))
     }
 }

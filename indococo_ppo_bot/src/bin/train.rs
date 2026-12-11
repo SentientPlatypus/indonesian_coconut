@@ -145,6 +145,9 @@ struct TrainConfig {
     /// TM12 critic-only extra inputs (default empty = off).
     #[serde(default)]
     critic: CriticTrainConfig,
+    /// V2i search distillation (src/distill.rs; absent or enabled = false = off).
+    #[serde(default)]
+    distill: Option<indococo_bot::distill::DistillCfg>,
 }
 
 /// `[critic]` of the train config (TM12). Default empty = off.
@@ -709,6 +712,9 @@ fn train_cfg(mut cfg: TrainConfig) {
         } else {
             println!("TEAM team_size {}, obs_team {}, shuffle {}", indococo_bot::obs::team_size(), indococo_bot::obs::obs_team(), indococo_bot::obs::obs_shuffle());
         }
+    }
+    if let Some(d) = cfg.distill.clone().filter(|d| d.enabled) {
+        distill_teachers(d, &cfg.checkpoints);
     }
     for phase in plan_phases(&cfg, checkpoint_steps(&cfg.checkpoints)) {
         println!(
@@ -3320,6 +3326,106 @@ fn critic_gate(args: &[String]) {
 }
 
 
+/// A kickoff env of `per_team` cars per team for a teacher (its arena takes snapshot states, its obs builder labels them).
+fn teacher_env(per_team: usize) -> BotEnv {
+    let mix = vec![WeightedSetter { opp_weights: Default::default(), mode_weights: Default::default(), weight: 1.0, kind: indococo_bot::setters::SetterKind::Kickoff }];
+    let mut e = create_env_sized(&RewardConfig::default(), &mix, per_team);
+    e.reset();
+    e
+}
+
+/// Copies `root` into the teacher env and builds every car's obs on the CPU (obs builder reset first: fresh ball-prediction
+/// cache and slot shuffle).
+// shortcut: obs from a fresh builder (the training env's rolling prediction cache / episode slot permutation are not
+// copied; the shuffled slots are trained to be order-free); upgrade by shipping the env's obs row with the snapshot.
+fn teacher_obs(env: &mut BotEnv, root: &rlgymppo::rlgym::rocketsim::Arena) -> Vec<Vec<f32>> {
+    use rlgymppo::rlgym::Obs as _;
+    env.arena.copy_state_from(root);
+    let st = env.current_state();
+    env.observations.reset(&st, &mut env.shared_info);
+    env.observations.build_obs(&st, &mut env.shared_info)
+}
+
+/// V2i (src/distill.rs, README "V2i distillation pipeline"): installs the hub as the learner's distillation source and
+/// starts the CPU teachers. Stream A threads label dash intents (chain_search::plan_entry) and armed landings / chain_seed
+/// spawns (chain_search::plan); stream B threads run the batched 1 s planner with the newest checkpoint's actor + critic
+/// and keep only overrides. Teachers never touch the GPU; they only block on their own snapshot channel.
+// shortcut: the planner's actor / critic are the checkpoint the trainer started from; the launcher restarts the trainer
+// every 100M-step chunk, so they refresh per chunk (~40 min). Upgrade to an in-memory weight push if top1_agree drifts.
+fn distill_teachers(d: indococo_bot::distill::DistillCfg, ckpts: &Path) {
+    use indococo_bot::distill::{Kind, STREAM_CHAIN, STREAM_PLANNER, nearest_action};
+    use std::sync::{Arc, Mutex};
+    assert!(!rlgymppo_utils::kwi48_dump::fullgpu(), "[distill] needs CPU obs (not the KWI-48 full-GPU backend)");
+    let hub = indococo_bot::distill::install(d.clone());
+    rlgymppo::distill::install(hub);
+    let ck = newest_checkpoint(ckpts).expect("[distill] needs a checkpoint for the planner teacher");
+    println!("DISTILL on: {d:?}; planner teacher weights {}", ck.display());
+    let rx_a = Arc::new(Mutex::new(hub.take_rx(STREAM_CHAIN).expect("chain rx")));
+    for t in 0..d.chain_threads {
+        let (rx, pool_n) = (rx_a.clone(), d.chain_pool.max(1));
+        std::thread::Builder::new().name(format!("distill-chain-{t}")).spawn(move || {
+            use indococo_bot::chain_search::{ENTRY_DELAYS, LAST_DECISION, Scratch, cand_ctl, entry_ctl, plan, plan_entry};
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(pool_n).build().expect("chain teacher pool");
+            let mut scratch: [Scratch; 4] = Default::default();
+            let mut envs: [Option<BotEnv>; 4] = Default::default();
+            loop {
+                let Ok(snap) = rx.lock().expect("chain rx").recv() else { return };
+                let per = (snap.arena.num_cars() / 2).clamp(1, 3);
+                let env = envs[per].get_or_insert_with(|| teacher_env(per));
+                let obs = teacher_obs(env, &snap.arena);
+                let (car, base) = (snap.car, snap.base);
+                hub.searched[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // a press inside the step's first half is labelled as the press (the action holds 8 ticks); a later
+                // press as the wait / drive controls of this step (the next decision re-plans)
+                let label = match snap.kind {
+                    Kind::Entry { held } => {
+                        let p = plan_entry(&snap.arena, car, base, held, &pool, &mut scratch[per]);
+                        (p.n_armed > 0).then(|| p.cand.map_or(base, |c| entry_ctl(c, if ENTRY_DELAYS[c.delay] < 4 { ENTRY_DELAYS[c.delay] } else { 0 }, &base)))
+                    }
+                    Kind::Link => {
+                        let p = plan(&snap.arena, car, base, LAST_DECISION, &pool, &mut scratch[per]);
+                        (p.n_valid > 0).then(|| p.link.map_or(base, |c| cand_ctl(c, if c.delay < 4 { c.delay } else { 0 }, &base)))
+                    }
+                    Kind::Plan => None,
+                };
+                if let (Some(c), Some(o)) = (label, obs.get(car)) {
+                    hub.push_label(STREAM_CHAIN, o.clone(), nearest_action(&c));
+                }
+                hub.recycle(snap);
+            }
+        }).expect("spawn chain teacher");
+    }
+    let rx_b = Arc::new(Mutex::new(hub.take_rx(STREAM_PLANNER).expect("planner rx")));
+    for t in 0..d.planner_threads {
+        let (rx, ck, d) = (rx_b.clone(), ck.clone(), d.clone());
+        std::thread::Builder::new().name(format!("distill-plan-{t}")).spawn(move || {
+            let dev = Device::flex();
+            let actor = load_actor(&ck, &dev);
+            let critic = load_net_any(&ck.join("critic.bpk"), NetKind::Critic, &dev).expect("planner teacher critic");
+            // no decision delay: the label is the action at the decision itself (the live 3-tick delay is a deploy concern)
+            let cfg = PlanCfg { k: d.plan_k, m: d.plan_m, margin: d.plan_margin, stride: d.plan_stride.max(1), delay: 0, ..PlanCfg::from_env() };
+            let mut planners: [Option<Planner>; 4] = Default::default();
+            let mut envs: [Option<BotEnv>; 4] = Default::default();
+            let mut rng = SmallRng::seed_from_u64(77_000 + t as u64);
+            loop {
+                let Ok(snap) = rx.lock().expect("planner rx").recv() else { return };
+                let per = (snap.arena.num_cars() / 2).clamp(1, 3);
+                let env = envs[per].get_or_insert_with(|| teacher_env(per));
+                let obs = teacher_obs(env, &snap.arena);
+                let planner = planners[per].get_or_insert_with(|| Planner::new(cfg, d.planner_pool.max(1), per));
+                hub.searched[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if obs.len() == snap.arena.num_cars() {
+                    let p = planner.plan(env, &obs, snap.car, nearest_action(&snap.base), &actor, &critic, &dev, &mut rng);
+                    if p.overridden {
+                        hub.push_label(STREAM_PLANNER, obs[snap.car].clone(), p.act);
+                    }
+                }
+                hub.recycle(snap);
+            }
+        }).expect("spawn planner teacher");
+    }
+}
+
 /// Cars' controls for one policy step, holding the dash-macro 1-tick release as the eval loops do: advance `n` ticks.
 fn run_ticks(env: &mut BotEnv, n: u8) {
     if n == 0 {
@@ -4905,6 +5011,23 @@ mod tests {
         assert!((w("low_air_turn") - 0.12).abs() < 1e-6 && (w("low_boost_live") - 0.05).abs() < 1e-6);
         assert!(w("low_air_turn") >= 2.0 * w("recovery") - 1e-6, "low_air_turn is at least 2x recovery");
         let _mix = indococo_bot::setters::build_mix::<indococo_bot::env::SharedInfo>(&c.state_setters);
+    }
+
+    /// V2i train template: V2h's setters / locks unchanged plus [distill] on with Emmett's spec (base 0.05, cap 10%,
+    /// d2500 stream-A gate, planner stride 16 K4 M2).
+    #[test]
+    fn v2i_train_template_parses() {
+        let parse = |s: &str| -> TrainConfig { toml::from_str(&fill_train_placeholders(s)).expect("train template") };
+        let (h, i) = (parse(include_str!("../../experiments/train_v2h.toml")), parse(include_str!("../../experiments/train_v2i.toml")));
+        assert!(h.distill.is_none());
+        let d = i.distill.clone().expect("[distill]");
+        assert!(d.enabled && d.weight == 0.05 && d.cap_frac == 0.10 && d.cap_ref == "magnitude");
+        assert_eq!((d.gate_dist, d.gate_opp, d.plan_stride, d.plan_k, d.plan_m), (2500.0, 1000.0, 16, 4, 2));
+        assert!(d.min_fill >= d.batch && d.ring_cap >= 2 * d.min_fill);
+        let sig = |c: &TrainConfig| c.state_setters.iter().map(|s| format!("{}:{}", s.kind.label(), s.weight)).collect::<Vec<_>>();
+        assert_eq!(sig(&h), sig(&i), "V2h start-state mix unchanged");
+        assert!(i.dash_macro && i.obs_wheels && i.epochs == 1 && !i.policy_bf16);
+        assert_eq!((h.policy_lr, h.entropy, h.gamma, h.mini_batch_size), (i.policy_lr, i.entropy, i.gamma, i.mini_batch_size));
     }
 
     /// TM11 train template: per-mode shares match the §2 table; replay is
