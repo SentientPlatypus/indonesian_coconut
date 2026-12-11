@@ -1,0 +1,119 @@
+--- a/rlgymppo-rlbot/src/agent.rs
++++ b/rlgymppo-rlbot/src/agent.rs
+@@ -7,7 +7,7 @@
+     ControllableInfo, FieldInfo, GamePacket, MatchConfiguration, MatchPhase, PlayerInput,
+ };
+ use rlbot_rocketsim::rlbot::util::PacketQueue;
+-use rlbot_rocketsim::rocketsim::{CarControls, CarState};
++use rlbot_rocketsim::rocketsim::{Arena, CarControls, CarState};
+ use rlbot_rocketsim::{GameStateEnricher, MatchContext};
+ use rlgymppo_model::{NormSelection, Policy, PolicyConfig};
+ use rlgymppo_utils::actions::DefaultAction;
+@@ -50,6 +50,22 @@
+             )
+         })
+     }
++
++    /// Optional per-frame control override for each agent (default: none).
++    fn tick_hook() -> Option<Box<dyn TickHook>> {
++        None
++    }
++}
++
++/// Per-physics-frame control override, created once per agent by [`PpoBotConfig::tick_hook`] (default: none).
++pub trait TickHook: Send {
++    /// Called once per physics frame (after the frame dedup, the dash macro and the link trigger) while the match is in
++    /// kickoff / active play and the shadow sim is up to date. `arena` = the enricher's shadow sim (state after the last
++    /// tick), `car` = this agent's car index in it, `decided` = the policy decided on this frame, `released` = that decision
++    /// got the dash macro's 1-tick jump release, `policy` = the policy's controls for the current step (before the release).
++    /// Overwrite `send` to change what goes out this frame.
++    #[allow(clippy::too_many_arguments)]
++    fn tick(&mut self, frame: u32, arena: &Arena, car: usize, decided: bool, released: bool, policy: CarControls, send: &mut CarControls);
+ }
+ 
+ /// Default policy architecture from the bundled example:
+@@ -116,6 +132,9 @@
+     last_obs: Vec<f32>,
+     /// Offline parity gate only: scripted held controls, one per decision, used instead of the policy while non-empty.
+     script: std::collections::VecDeque<CarControls>,
++    /// [`PpoBotConfig::tick_hook`] and this agent's cached car index in the shadow arena.
++    hook: Option<Box<dyn TickHook>>,
++    hook_car: Option<usize>,
+     _config: std::marker::PhantomData<CFG>,
+ }
+ 
+@@ -170,6 +189,8 @@
+             last_action: usize::MAX,
+             last_obs: Vec::new(),
+             script: std::collections::VecDeque::new(),
++            hook: CFG::tick_hook(),
++            hook_car: None,
+             _config: std::marker::PhantomData,
+         }
+     }
+@@ -193,6 +214,7 @@
+         self.last_frame = Some(frame);
+         self.frame_packets = 1;
+         let mut decided = false;
++        let mut released = false;
+         // Restore the dodge after the 1-tick jump release (must run before a new infer on this frame).
+         if self.dash_restore_frame.is_some_and(|f| frame >= f) {
+             if let Some(controls) = self.dash_restore.take() {
+@@ -225,6 +247,7 @@
+                         self.dash_restore = Some(self.held_controls);
+                         self.held_controls.jump = false;
+                         self.dash_restore_frame = Some(frame.saturating_add(1));
++                        released = true;
+                     }
+                 }
+             }
+@@ -246,6 +269,18 @@
+                 }
+             }
+         }
++        // Per-frame control override (e.g. the indococo deploy entry + chain search), on the same shadow-sim state.
++        if enriched
++            && matches!(packet.match_info.match_phase, MatchPhase::Kickoff | MatchPhase::Active)
++            && self.hook.is_some()
++        {
++            if let Some(car) = self.hook_car_index() {
++                let policy = self.link_choice;
++                if let Some(h) = self.hook.as_mut() {
++                    h.tick(frame, self.enricher.arena(), car, decided, released, policy, &mut send);
++                }
++            }
++        }
+         // V2e wheel obs: the obs builder reads this side channel (arena car order) at the decision.
+         if crate::v2e_rlbot::enabled() {
+             crate::v2e_rlbot::store_wheels(&self.enricher);
+@@ -300,6 +335,21 @@
+         self.enricher.arena()
+     }
+ 
++    /// This agent's car index in the shadow arena (the enricher keeps it private): the car whose state is the one
++    /// [`GameStateEnricher::car_state`] returns for our packet slot. Cached; re-checked every frame.
++    fn hook_car_index(&mut self) -> Option<usize> {
++        let mine: *const CarState = self.enricher.car_state(self.player_index)?;
++        let arena = self.enricher.arena();
++        if let Some(c) = self.hook_car {
++            if c < arena.get_arena_state().cars.len() && std::ptr::eq(arena.get_car_state(c), mine) {
++                return Some(c);
++            }
++        }
++        let n = arena.get_arena_state().cars.len();
++        self.hook_car = (0..n).find(|&c| std::ptr::eq(arena.get_car_state(c), mine));
++        self.hook_car
++    }
++
+     /// Offline parity gate: queue scripted held controls (one per decision) that replace the policy's choice.
+     pub fn set_script(&mut self, script: impl IntoIterator<Item = CarControls>) {
+         self.script = script.into_iter().collect();
+--- a/rlgymppo-rlbot/src/lib.rs
++++ b/rlgymppo-rlbot/src/lib.rs
+@@ -7,5 +7,5 @@
+ pub mod ctrl_log;
+ 
+ pub use agent::{
+-    ConfigurablePpoBot, DefaultConfig, PpoBot, PpoBotConfig, RlbotAction, default_checkpoint_path,
++    ConfigurablePpoBot, DefaultConfig, PpoBot, PpoBotConfig, RlbotAction, TickHook, default_checkpoint_path,
+ };

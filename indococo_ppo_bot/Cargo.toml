@@ -84,7 +84,7 @@ fusion = ["train", "rlgymppo/fusion"]
 torch = ["train", "rlgymppo/torch", "burn/tch", "dep:tch", "dep:torch-sys"]
 ripple = ["train", "dep:ort", "dep:ndarray"]
 ripple-replay = []  # Enables RNG override for deterministic replay (not for training)
-rlbot = ["dep:burn-store", "dep:rlgymppo-model", "dep:rlgymppo-rlbot", "dep:rlbot-rocketsim", "dep:rustc-hash", "dep:burn", "burn/flex"]
+rlbot = ["dep:burn-store", "dep:rlgymppo-model", "dep:rlgymppo-rlbot", "dep:rlbot-rocketsim", "dep:rustc-hash", "dep:burn", "burn/flex", "dep:rayon"]
 
 [build-dependencies]
 cc = "1"

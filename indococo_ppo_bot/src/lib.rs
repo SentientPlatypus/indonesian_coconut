@@ -58,8 +58,11 @@ mod chain_feasibility;
 mod chain_truth;
 #[cfg(feature = "train")]
 pub mod chain_stage0;
-#[cfg(feature = "train")]
+// chain_search also builds for the RLBot pack (stock RocketSim): the deploy entry + chain search (deploy_search).
+#[cfg(any(feature = "train", feature = "rlbot"))]
 pub mod chain_search;
+#[cfg(feature = "rlbot")]
+pub mod deploy_search;
 pub mod planner;
 
 /// Collection-thread CUDA stream used when `async_collect` is on.

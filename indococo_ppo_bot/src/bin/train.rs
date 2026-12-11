@@ -2738,7 +2738,7 @@ fn chain_search_eval(ckpt: &Path, setter: &str, episodes: usize, steps: usize, s
         "link_popoff": acc.link_pops as f64 / acc.link_n.max(1) as f64, "link_popoff_n": acc.link_n,
         "link_dirs": dirs,
         "ab": {"on": ab, "team_size": team_size, "games_a_win_b_win_draw": acc.games,
-            "gate": {"on": indococo_bot::chain_search::gate().on, "intents": acc.gate_intents, "armed_ball_near_opp_closing": acc.gate_why},
+            "gate": {"on": indococo_bot::chain_search::gate().on, "intents": acc.gate_intents, "armed_ball_near_opp_closing_fast": acc.gate_why},
             "sides": acc.side.iter().map(|sd| {
                 let mut ls: Vec<usize> = sd.runs.iter().flat_map(|r| r.chain_lens.iter().copied()).collect();
                 ls.sort_unstable();
@@ -2792,7 +2792,7 @@ struct ChainSearchAcc {
     games: [usize; 3],
     /// Entry-gate counters: dash intents seen / by gate verdict (0 armed, 1 ball near, 2 opponent closing).
     gate_intents: usize,
-    gate_why: [usize; 3],
+    gate_why: [usize; 4],
     runs: Vec<indococo_bot::chain_stage0::Run>,
     car_ticks: usize,
     link_n: usize,
@@ -2847,6 +2847,8 @@ impl ChainSearchAcc {
         }
         for k in 0..3 {
             self.games[k] += o.games[k];
+        }
+        for k in 0..4 {
             self.gate_why[k] += o.gate_why[k];
         }
         self.gate_intents += o.gate_intents;
@@ -2962,7 +2964,7 @@ fn chain_search_worker(
                         if entry && k == 0 && (held || fresh) && entry_cmd[i].is_none_or(|(_, t0, _)| t >= t0 + ENTRY_HORIZON) {
                             // Emmett's arming gate (CHAIN_SEARCH_GATE=1): far from the ball, no opponent closing on it
                             let opps: Vec<_> = (0..n).filter(|&j| teams[j] != teams[i]).map(|j| { let p = env.arena.get_car_state(j).phys; (p.pos, p.vel) }).collect();
-                            let why = indococo_bot::chain_search::gate_block(&indococo_bot::chain_search::gate(), env.arena.get_car_state(i).phys.pos, env.arena.get_ball_state().phys.pos, &opps);
+                            let why = indococo_bot::chain_search::gate_block(&indococo_bot::chain_search::gate(), { let c = env.arena.get_car_state(i).phys; (c.pos, c.vel) }, { let b = env.arena.get_ball_state().phys; (b.pos, b.vel) }, &opps);
                             acc.gate_intents += 1;
                             acc.gate_why[usize::from(why)] += 1;
                             armed_gate = why == 0;
@@ -3345,7 +3347,9 @@ fn gumbel(rng: &mut SmallRng) -> f32 {
 }
 
 /// Planner knobs (env PLAN_*): K top actions, M Gumbel-tail actions, override margin, decision delay in ticks, rollout
-/// steps (8 ticks each), sampling temperature, ball-term weight, goal-terminal value, leaf (critic | ball | mix), ball horizon s.
+/// horizon in 8-tick steps (PLAN_HORIZON 15 = 120 ticks = 1 s), rollout decision stride in ticks (PLAN_STRIDE, default 8: after
+/// the first 8-tick step the rollout policy re-decides every PLAN_STRIDE ticks and holds its action in between), sampling
+/// temperature, ball-term weight, goal-terminal value, leaf (critic | ball | mix), ball horizon s.
 #[derive(Clone, Copy, Debug)]
 struct PlanCfg {
     k: usize,
@@ -3358,6 +3362,7 @@ struct PlanCfg {
     goal_v: f32,
     leaf: u8,
     ball_h: f32,
+    stride: u8,
 }
 
 impl PlanCfg {
@@ -3379,6 +3384,7 @@ impl PlanCfg {
             goal_v: f("PLAN_GOAL_V", 2.0),
             leaf,
             ball_h: f("PLAN_BALL_H", 3.0),
+            stride: (f("PLAN_STRIDE", 8.0) as u8).max(1),
         }
     }
 }
@@ -3434,7 +3440,8 @@ impl Planner {
         let all: Vec<&Vec<f32>> = root_obs.iter().collect();
         let mut infer = 0.0f64;
         let ti = std::time::Instant::now();
-        let logits = actor_logits(actor, &all, dev);
+        // every forward runs inside the planner's pool, so the batched GEMM uses PLAN_THREADS threads (not the global pool)
+        let logits = self.pool.install(|| actor_logits(actor, &all, dev));
         infer += ti.elapsed().as_secs_f64() * 1e3;
         let row = |i: usize| &logits[i * N_ACTIONS..(i + 1) * N_ACTIONS];
         let ppo: Vec<usize> = (0..n).map(|i| (0..N_ACTIONS).max_by(|&a, &b| row(i)[a].total_cmp(&row(i)[b])).expect("actions")).collect();
@@ -3468,14 +3475,16 @@ impl Planner {
             });
         });
         let mut leaves: Vec<Leaf> = self.pool.install(|| self.scratch[..nc].par_iter_mut().map(leaf_of).collect());
-        for _ in 1..c.horizon {
+        // lockstep rollout: every live candidate advances together; one batched actor forward (all live candidates x all
+        // cars) per rollout decision, then dt ticks with those actions held, until the horizon (in ticks) is reached
+        for dt in indococo_bot::planner::rollout_chunks(c.horizon * 8, 8, usize::from(c.stride)) {
             let alive: Vec<usize> = (0..nc).filter(|&i| leaves[i].scored_by.is_none()).collect();
             if alive.is_empty() {
                 break;
             }
             let rows: Vec<&Vec<f32>> = alive.iter().flat_map(|&i| leaves[i].obs.iter()).collect();
             let ti = std::time::Instant::now();
-            let lg = actor_logits(actor, &rows, dev);
+            let lg = self.pool.install(|| actor_logits(actor, &rows, dev));
             infer += ti.elapsed().as_secs_f64() * 1e3;
             // one Gumbel draw per (car, action) per step, shared by every candidate (common random numbers)
             let noise: Vec<f32> = (0..n * N_ACTIONS).map(|_| gumbel(rng)).collect();
@@ -3498,7 +3507,7 @@ impl Planner {
                     .map(|(a, (i, e))| {
                         let st = e.current_state();
                         e.pre_step(&st, &acts[a]);
-                        run_ticks(e, 8);
+                        run_ticks(e, dt);
                         (*i, leaf_of(e))
                     })
                     .collect()
@@ -3516,7 +3525,7 @@ impl Planner {
         } else {
             let rows: Vec<&Vec<f32>> = open.iter().map(|&i| &leaves[i].obs[car]).collect();
             let ti = std::time::Instant::now();
-            let v = critic_values(critic, &rows, dev);
+            let v = self.pool.install(|| critic_values(critic, &rows, dev));
             infer += ti.elapsed().as_secs_f64() * 1e3;
             v
         };

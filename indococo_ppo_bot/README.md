@@ -46,7 +46,9 @@ indococo_ppo_bot/
     expert.rs             FR5 scripted flip reset expert in the 90-action space (lookahead reset + dodge use)
     team.rs               TM1 team helpers: closest / last-back / double commit, TouchTracker (passes, double taps), step source
     team_setters.rs       TM1 setters: team_play, aerial_pass, backboard_double_tap, support-car placement
-    chain_search.rs       offline search-only chain-dash controller (state-copied rollouts over press delay x dodge direction x wait roll) + pre-landing air-roll search
+    chain_search.rs       search-only (offline + deploy) chain-dash controller (state-copied rollouts over press delay x dodge direction x wait roll) + pre-landing air-roll search
+    deploy_search.rs      rlbot feature: chain_search in indococo-rlbot (TickHook on the shadow arena, gate, entry + link plans, stats, --chain-search)
+    planner.rs            1 s planner pieces: candidates, ball_term, margin, rollout_chunks (PLAN_STRIDE)
     galactus.rs           Galactus (GigaLearn) port: GalactusOBS + ball prediction, DefaultAction, frozen net; league opponent
     bc_cli.rs             FR5 `curr` / `normal-obs` subcommands (included by bin/train.rs)
     rewards/
@@ -256,10 +258,38 @@ The A-link watcher (`experiments/v2g_alinks_watch.sh`, tmux `v2g_alinks`) follow
   runs the A/B inside one game: team A (the episode's parity side) searches, team B plays the plain policy; per side touches, hard shots
   (ball >= 2300 uu/s after a touch), goals, links, chains and link pop-off by chain position (single / first / mid / last) go in the JSON
   `ab` block, summarized by `search_research/ab_summ.py`.
+  Closing-speed term (Titan, `CHAIN_SEARCH_GATE_CLOSE`, default off = infinity): reason 3 blocks the dash when the car closes
+  on the ball faster than the limit, closing speed = `(car_vel - ball_vel) . unit(ball - car)` (relative velocity along the line
+  of sight). Titan's full gate is `CHAIN_SEARCH_GATE_DIST=900 CHAIN_SEARCH_GATE_CLOSE=1700 CHAIN_SEARCH_GATE_OPP=0`. JSON key
+  `ab.gate.armed_ball_near_opp_closing_fast` (the old 3-reason key is still read by `ab_summ.py`). Test `chain_search::tests::gate_reasons`.
+  Results: `replay-analysis/search_research/entry_search_ab_titan.md`.
+- *Chain search in the deploy bot* (`src/deploy_search.rs`, `rlbot` feature, deploy-r6): the same `chain_search` code runs in
+  `indococo-rlbot` when `--chain-search`, `INDOCOCO_CHAIN_SEARCH=1` or a `chain_search.on` file next to the exe turns it on
+  (off by default; the startup line says `chain_search ON (gate ...)` or `chain_search off`). Data path: RLBot packet ->
+  `GameStateEnricher` shadow arena (stock RocketSim 0.3.3) -> policy controls -> dash macro / V2f2 link trigger ->
+  `TickHook::tick(frame, arena, car, decided, released, policy, &mut send)` (added to `rlgymppo-rlbot` by
+  `v2/patches/indococo-ppo-rlbot-tick-hook.patch`, applied by `v2/setup_third_party.sh`, `TICK_HOOK_PATCH=0` skips it) ->
+  `DeploySearch`: per frame `Truth` (dodge start / landing / armed) -> `Ctl::observe`; on a policy dash decision (a fresh
+  press or one the trigger released) `gate_block` (opponents from the shadow arena, teams from `CarInfo`) -> `plan_entry`
+  (13 press delays x 8 directions + no-op, 72-tick rollouts on state copies of the shadow arena) -> the chosen entry
+  controls until `ENTRY_HORIZON`; after a landing `Ctl::want` -> `plan` -> `decide` (chain links), with a late press sent on
+  the first frame at or after its tick if RLBot skipped a frame (a press is never dropped; test
+  `deploy_search::tests::entry_press_is_never_dropped`). `chain_search::CopyState` hides the RocketGPU / stock difference
+  (`copy_state_from` in training, `clone_from` in the pack). Gate default `deploy_search::DEFAULT_GATE` (applied unless
+  `CHAIN_SEARCH_GATE` is set): Chiefs' Titan gate (dist 900, opp 0, close 1700), chosen because chaining is the priority
+  (`replay-analysis/search_research/entry_search_ab_titan.md`); search threads `INDOCOCO_CHAIN_SEARCH_THREADS` (default min(8, cores)).
+  `indococo-rlbot --chain-search --chain-search-selftest <s>` runs a 1v1 in RocketSim (car 0 plain policy, car 1 the real
+  RLBot agent + search through generated packets), prints dodges / dashes / links per minute and the plan latency, and fails
+  unless entry and chain plans fired and plan p99 < `INDOCOCO_CHAIN_SEARCH_BUDGET_MS` (30).
 - *Planner scaffold, offline* (`src/planner.rs`, `indococo-train planner-bench`): PPO top-K + keep-current + Gumbel-tail candidates, 120-tick
   rollouts with PPO driving both sides at temperature 0.5 (common random numbers), leaf = critic + `ball_w` x `ball_term` (ball-physics
   goal-within-3 s, `tools/ball_mix.py` is the Python twin) or the goal terminal, override only above a 0.1 margin. Tests
   `ball_term_matches_python`, `candidates_and_margin`.
+  Batching: every rollout step is one `actor_logits` call over all live candidates x cars, and the leaves are one critic
+  pass (lockstep). `PLAN_STRIDE` (default 8) is how many physics ticks each sampled action is held after the first 8
+  (`planner::rollout_chunks`, test `rollout_chunks_cover_the_horizon`): 8 = 15 actor passes per 1 s plan, 16 = 8, 24 = 6.
+  The root, rollout and critic passes run inside the planner's rayon pool (`PLAN_THREADS`), which sets the burn flex GEMM
+  thread count. Timing and concede check: `replay-analysis/search_research/planner_batch_stride.md`.
 - *Critic gate, offline* (`indococo-train critic-gate <actor> <critic A> <critic B> <mode> <episodes> <workers> <out.csv>`,
   `tools/critic_gate.py`, write-up `replay-analysis/search_research/critic_gate.md`): is a critic good enough to score a
   state 1 s ahead? Data path: env loop (actor greedy + 3% random, deploy macro) in self-play (`selfplay-kickoff`,
@@ -1322,6 +1352,13 @@ as overrides. The binaries read the actor's input width at startup
 (92, 106, team-ext 235, team-ext + prediction 270, V2e 348) and refuse
 to load if it does not match the obs builder (no silent fallback).
 Auto-discovered pack weights must be 270- or 348-wide.
+
+Chain-search test build (deploy-r6): `indococo-rlbot-cs(.exe)` plus
+`bot_chain_search.toml` (`--chain-search`) sit next to the default bot,
+which is unchanged. Build: `v2/setup_third_party.sh` (applies the tick-hook
+patch), then `v2/build_rlbot.sh` for Linux; for Windows
+`CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc v2/build_rlbot.sh --target x86_64-pc-windows-gnu`
+(imports only KERNEL32 / msvcrt / ntdll / ws2_32 / bcryptprimitives).
 
 ## Not ported or differences
 

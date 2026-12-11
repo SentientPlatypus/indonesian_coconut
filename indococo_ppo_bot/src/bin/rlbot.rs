@@ -25,6 +25,11 @@
 //! cars per team: a RocketSim match where every car is driven by the
 //! policy, printing the model, obs width and an action summary.
 //!
+//! `--chain-search` (or `INDOCOCO_CHAIN_SEARCH=1`, or a `chain_search.on` file next to the exe) turns on the
+//! deploy entry + chain search (`indococo_bot::deploy_search`, off by default; `bot_chain_search.toml` launches it).
+//! `--chain-search-selftest <seconds>` runs it offline through the parity harness and asserts it fires and stays
+//! under `INDOCOCO_CHAIN_SEARCH_BUDGET_MS` (default 30) at p99.
+//!
 //! `--dash-macro` sets `RLGYMPPO_DASH_MACRO=1` (ts8 1-tick jump release, same
 //! trigger as the V2 trainer). `--obs-wheels` sets `INDOCOCO_OBS_WHEELS=1`
 //! (partial wheel contact in the on_ground column; obs width stays 270).
@@ -92,6 +97,10 @@ impl PpoBotConfig for IndococoConfig {
             shared_head: None,
             actor,
         }
+    }
+
+    fn tick_hook() -> Option<Box<dyn rlgymppo_rlbot::TickHook>> {
+        indococo_bot::deploy_search::enabled().then(|| Box::new(indococo_bot::deploy_search::DeploySearch::new()) as Box<dyn rlgymppo_rlbot::TickHook>)
     }
 }
 
@@ -161,6 +170,8 @@ struct Choice {
     team: Option<String>,
     selftest: Option<usize>,
     parity: Option<usize>,
+    chain_search: bool,
+    search_selftest: Option<usize>,
     dash_macro: bool,
     obs_wheels: bool,
 }
@@ -169,6 +180,7 @@ fn usage() -> ! {
     eprintln!(
         "usage: indococo-rlbot [--1v1 <name>|<dir>|<file.bpk>] [--team <name>|<dir>|<file.bpk>]\n\
          [--selftest 1|2|3] [--parity <seconds>] [--dash-macro] [--obs-wheels] [--no-dash-macro] [--no-obs-wheels]\n\
+         [--chain-search] [--chain-search-selftest <seconds>]\n\
          env: INDOCOCO_1V1_MODEL, INDOCOCO_TEAM_MODEL, INDOCOCO_WEIGHTS (overrides both),\n\
          RLGYMPPO_DASH_MACRO=1|0, INDOCOCO_OBS_WHEELS=1|0\n\
          defaults: newest .bpk under weights/ for every mode; dash macro on, wheel obs on, tick skip {TICK_SKIP}"
@@ -197,6 +209,8 @@ fn parse_args() -> Choice {
         team: env_opt("INDOCOCO_TEAM_MODEL"),
         selftest: None,
         parity: None,
+        chain_search: env_flag("INDOCOCO_CHAIN_SEARCH", false) || chain_search_file(),
+        search_selftest: None,
         dash_macro: env_flag("RLGYMPPO_DASH_MACRO", true),
         obs_wheels: env_flag("INDOCOCO_OBS_WHEELS", true),
     };
@@ -225,6 +239,11 @@ fn parse_args() -> Choice {
                 );
             }
             "--parity" => c.parity = Some(val().parse().unwrap_or_else(|_| usage())),
+            "--chain-search" => c.chain_search = true,
+            "--chain-search-selftest" => {
+                c.search_selftest = Some(val().parse().unwrap_or_else(|_| usage()));
+                c.chain_search = true;
+            }
             "--dash-macro" => c.dash_macro = true,
             "--obs-wheels" => c.obs_wheels = true,
             "--no-dash-macro" => c.dash_macro = false,
@@ -245,6 +264,11 @@ fn actor_path() -> PathBuf {
         .get()
         .cloned()
         .expect("model chosen before the policy loads")
+}
+
+/// A `chain_search.on` file next to the executable turns the deploy search on (like `debug_ctrl.on`).
+fn chain_search_file() -> bool {
+    std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("chain_search.on").exists())).unwrap_or(false)
 }
 
 /// `weights/` next to the executable.
@@ -469,13 +493,26 @@ fn choose_model(per_team: usize) -> usize {
         eprintln!(
             "indococo-rlbot: loaded {} ({} bytes, actor input {width}, \
              {per_team}v{per_team}, extended obs {ext}, team obs {team}, prediction obs {pred}, \
-             obs_wheels {}, dash_macro {}, tick_skip {TICK_SKIP}; build {} {DEPLOY_REV}, frame_dedup on, ctrl_log {})",
+             obs_wheels {}, dash_macro {}, tick_skip {TICK_SKIP}; build {} {DEPLOY_REV}, frame_dedup on, ctrl_log {}, {})",
             path.display(),
             format_bytes(size),
             obs::obs_wheels(),
             std::env::var("RLGYMPPO_DASH_MACRO").is_ok_and(|v| v == "1"),
             env!("INDOCOCO_BUILD_GIT"),
-            if rlgymppo_rlbot::ctrl_log::enabled() { "on" } else { "off" }
+            if rlgymppo_rlbot::ctrl_log::enabled() { "on" } else { "off" },
+            if indococo_bot::deploy_search::enabled() {
+                let g = indococo_bot::chain_search::gate();
+                format!(
+                    "chain_search ON (gate {} dist {} opp {} close {}, threads {})",
+                    if g.on { "on" } else { "off" },
+                    g.dist,
+                    g.opp,
+                    g.close,
+                    indococo_bot::deploy_search::threads()
+                )
+            } else {
+                "chain_search off".to_string()
+            }
         );
     }
     width
@@ -485,7 +522,8 @@ fn choose_model(per_team: usize) -> usize {
 /// r3: one tick of agent logic per physics frame (frame dedup), pack flip_time parity, opt-in control log.
 /// r4: V2f windowed link trigger (armed 0.3 s after a dash landing), scripted control-parity gate.
 /// r5: V2f2 "delay, never drop": an armed press waits at most 2 ticks for < 3 wheels, then goes raw.
-const DEPLOY_REV: &str = "deploy-r5";
+/// r6: optional entry + chain search (--chain-search / chain_search.on / bot_chain_search.toml); off = r5 behaviour.
+const DEPLOY_REV: &str = "deploy-r6";
 
 type Inner = ConfigurablePpoBot<V2DefaultObs, Actions, SharedInfo, IndococoConfig>;
 
@@ -649,9 +687,18 @@ fn main() {
     } else {
         unsafe { std::env::set_var("INDOCOCO_OBS_WHEELS", "0") };
     }
+    if choice.chain_search {
+        unsafe { std::env::set_var("INDOCOCO_CHAIN_SEARCH", "1") };
+        indococo_bot::deploy_search::apply_default_gate();
+    }
     let selftest_n = choice.selftest;
     let parity_s = choice.parity;
+    let search_s = choice.search_selftest;
     assert!(CHOICE.set(choice).is_ok());
+    if let Some(s) = search_s {
+        parity::search_selftest(s);
+        return;
+    }
     if let Some(s) = parity_s {
         parity::run(s);
         return;

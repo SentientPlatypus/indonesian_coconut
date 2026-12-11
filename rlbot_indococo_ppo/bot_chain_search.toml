@@ -1,0 +1,22 @@
+#:schema https://rlbot.org/schemas/agent.json
+[settings]
+name = "Indonesian Coconut (chain search test)"
+loadout_file = "loadout.toml"
+root_dir = ""
+# deploy-r6 test build: same policy as bot.toml (newest .bpk in weights/), plus the
+# gated entry-dash search and chain-link search (src/deploy_search.rs). The default
+# bot.toml and indococo-rlbot(.exe) are unchanged.
+run_command = "indococo-rlbot-cs.exe --chain-search"
+run_command_linux = "./indococo-rlbot-cs --chain-search"
+agent_id = "indonesian_coconut/indococo_ppo_chain_search"
+
+[details]
+description = """
+Test build of Indonesian Coconut with search-driven chain dashes: a gated
+entry-dash search and a chain-link search on copies of the shadow RocketSim
+arena, about 5 ms per plan. Same weights/ folder as the main bot. See README.md.
+"""
+source_link = "https://github.com/SentientPlatypus/indonesian_coconut/tree/indococo-ppo-V2"
+developer = "SentientPlatypus"
+language = "Rust"
+tags = ["1v1", "teamplay"]

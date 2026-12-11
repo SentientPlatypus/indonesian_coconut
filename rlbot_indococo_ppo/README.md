@@ -36,6 +36,7 @@ bot. No flags.
 | `bot.toml` | **Indonesian Coconut (indococo-ppo)**: plain launch, no flags. The binary loads the newest `.bpk` under `weights/`. |
 | `indococo-rlbot.exe` | Windows x86_64 binary (cross-built with `x86_64-pc-windows-gnullvm` + llvm-mingw/UCRT). |
 | `indococo-rlbot` | Linux x86_64 binary. |
+| `bot_chain_search.toml`, `indococo-rlbot-cs.exe`, `indococo-rlbot-cs` | deploy-r6 chain-search test bot (Windows / Linux), see below. Default bot unchanged. |
 | `weights/v2b/actor.bpk` | Bundled V2b actor, 31,966,568 bytes, same file as `../checkpoints_to_test/v2b_67386M.bpk` (md5 `0108578d7775c8da8578708cbc19c4d7`). Used until you paste a newer file into `weights/`. |
 | `loadout.toml` | Indonesian (red/white) car: Fennec, Stripes decal, Indonesia flag antenna, Palm Tree topper, Peppermint wheels, Candy Cane trail, Fireworks explosion; item ids from RLBotGUI items.csv. |
 
@@ -84,6 +85,41 @@ Deploy parity (no Rocket League): `./indococo-rlbot --parity 300` plays 5 sim mi
 driven by the real RLBot agent through generated packets (one and two packets per frame, as RLBot sends
 at `PacketSendRate=240`) and prints its dodge rate, obs differences against the trainer obs and argmax
 agreement, ending in `parity OK`.
+
+## Chain-search test build (deploy-r6)
+
+`bot_chain_search.toml` is a second bot, **Indonesian Coconut (chain search test)**, that runs
+`indococo-rlbot-cs.exe --chain-search` (Linux: `./indococo-rlbot-cs`). It uses the same `weights/`
+folder and loadout as the main bot; `bot.toml` and `indococo-rlbot(.exe)` are unchanged (deploy-r5).
+On top of the policy it adds the search-driven chain dashes from training's offline A/B:
+
+* **Entry search**: when the policy decides to dash (a fresh jump + dodge, or one the V2f2 trigger
+  released), a gate checks the shadow arena: the ball must be at least 900 uu away and the car must not be closing on the ball faster than
+  1700 uu/s (Chiefs' Titan gate, the deploy default; set `CHAIN_SEARCH_GATE_DIST=2500 CHAIN_SEARCH_GATE_OPP=1000`
+  for the safer d2500 gate). If it passes, 105 candidates (13 press delays x 8
+  dodge directions + no dash) are rolled out 72 physics ticks on copies of the shadow RocketSim arena,
+  and the best entry is executed.
+* **Chain-link search**: after a dash lands, the next link (press tick, direction, wait roll) is planned the same
+  way inside the 0.3 s link window.
+
+How to test it live:
+
+1. Copy this folder to Windows as usual (keep `indococo-rlbot-cs.exe` next to `weights/`). Paste the `.bpk` to
+   test into `weights/` (for example `weights/v2g2_79841M.bpk`).
+2. In the RLBot GUI, add `bot_chain_search.toml` (Add bot / browse to it). It appears as
+   **Indonesian Coconut (chain search test)**. Put it against the main bot or against yourself.
+3. The console's first line should end with `deploy-r6, ... chain_search ON (gate on dist ... opp ... close ..., threads N)`.
+   Every 50 plans it prints a `chain_search:` line with entry intents, how many the gate blocked (near / opp /
+   fast), plans, links, late presses and plan ms p50 / p90 / p99. Plans should be about 5 ms p50 and stay under 30 ms;
+   if the p99 climbs past `16 ms on a slow PC, set `INDOCOCO_CHAIN_SEARCH_THREADS` (default min(8, cores)).
+4. Offline check first, from this folder: `indococo-rlbot-cs.exe --chain-search --chain-search-selftest 60`
+   (a 1v1 in RocketSim; car 1 is the real RLBot agent + search). It ends with
+   `chain-search selftest OK (plan p99 ... ms < 30 ms)` and prints dodges, dashes and links per minute for both cars.
+
+Other switches: `INDOCOCO_CHAIN_SEARCH=1` or an empty `chain_search.on` file next to the exe also turns the search
+on; `CHAIN_SEARCH_GATE=1` with `CHAIN_SEARCH_GATE_DIST` / `CHAIN_SEARCH_GATE_OPP` / `CHAIN_SEARCH_GATE_CLOSE`
+overrides the default gate. The Windows exe is built with `x86_64-pc-windows-gnu` (mingw-gcc, msvcrt, only system
+DLLs), not gnullvm like the main exe.
 
 ## Which build is running, and the control log
 

@@ -478,3 +478,34 @@ fn col_name(k: usize) -> String {
     }
     format!("base {k}")
 }
+
+/// `--chain-search-selftest <seconds>`: the parity harness's 1v1 (car 0 trainer-driven plain policy, car 1 the real RLBot
+/// agent through generated packets, one packet per frame) with the deploy entry + chain search on for car 1. Asserts the
+/// search fired (entry and chain plans > 0) and its plan wall time p99 stays under INDOCOCO_CHAIN_SEARCH_BUDGET_MS
+/// (default 30). The harness is synchronous: a slow plan cannot skip frames here (in a live match it can; the agent then
+/// sends a skipped press on the next frame and counts it as late).
+pub fn search_selftest(seconds: usize) {
+    assert!(indococo_bot::deploy_search::enabled(), "--chain-search-selftest needs the search on");
+    let width = choose_model(1);
+    init_meshes();
+    let budget: f64 = std::env::var("INDOCOCO_CHAIN_SEARCH_BUDGET_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(30.0);
+    let p = one_pass(seconds, true, 1, 0, 7);
+    let s = indococo_bot::deploy_search::stats();
+    let mins = seconds as f64 / 60.0;
+    println!("chain-search selftest: model width {width}, {seconds}s 1v1, {} agent decisions", p.decisions);
+    for (c, who) in [(0, "car 0 plain policy (trainer-driven)"), (1, "car 1 RLBot agent + chain search")] {
+        println!(
+            "   {who}: dodges {:.1}/min, replay-proxy floor dashes {:.2}/min, links {:.2}/min",
+            f64::from(p.counts.dodges[c]) / mins,
+            f64::from(p.counts.proxy_dashes[c]) / mins,
+            f64::from(p.counts.proxy_links[c]) / mins
+        );
+    }
+    println!("   {}", indococo_bot::deploy_search::summary(&s));
+    let all: Vec<f64> = s.entry_ms.iter().chain(&s.chain_ms).copied().collect();
+    let p99 = indococo_bot::deploy_search::quantile(&all, 0.99);
+    assert!(s.entry_plans > 0, "the entry search never fired ({} dash intents, blocked {:?})", s.entry_intents, s.entry_blocked);
+    assert!(s.chain_plans > 0, "the chain search never fired");
+    assert!(p99 < budget, "search plan p99 {p99:.1} ms >= budget {budget} ms");
+    println!("chain-search selftest OK (plan p99 {p99:.1} ms < {budget} ms)");
+}

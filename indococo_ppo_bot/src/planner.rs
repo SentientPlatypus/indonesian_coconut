@@ -75,6 +75,21 @@ pub fn choose(scores: &[f32], margin: f32) -> usize {
     if scores[best] - scores[0] >= margin { best } else { 0 }
 }
 
+/// Tick lengths of the rollout's policy decisions after the first step (`first` ticks): `stride` ticks each, the last one cut
+/// at `horizon_ticks`. Stride 8 on a 120-tick horizon = 14 more decisions (15 forwards with the root); 16 = 7; 24 = 5.
+#[must_use]
+pub fn rollout_chunks(horizon_ticks: usize, first: usize, stride: usize) -> Vec<u8> {
+    let stride = stride.clamp(1, 255);
+    let mut out = Vec::new();
+    let mut done = first;
+    while done < horizon_ticks {
+        let dt = stride.min(horizon_ticks - done);
+        out.push(dt as u8);
+        done += dt;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -94,6 +109,15 @@ mod tests {
             let got = ball_term(p, v, s, 3.0);
             assert!((got - want).abs() < 0.02, "{p:?} {v:?}: {got} vs {want}");
         }
+    }
+
+    #[test]
+    fn rollout_chunks_cover_the_horizon() {
+        assert_eq!(rollout_chunks(120, 8, 8), vec![8u8; 14]);
+        assert_eq!(rollout_chunks(120, 8, 16), vec![16u8; 7]);
+        assert_eq!(rollout_chunks(120, 8, 24), vec![24, 24, 24, 24, 16]);
+        assert!(rollout_chunks(8, 8, 16).is_empty()); // horizon = first step: no rollout decisions
+        assert_eq!(rollout_chunks(120, 8, 0).iter().map(|&d| usize::from(d)).sum::<usize>(), 112); // stride 0 clamps to 1
     }
 
     #[test]

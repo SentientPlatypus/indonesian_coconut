@@ -88,6 +88,14 @@ if [[ ${CHAINSEARCH_PATCH:-1} == 1 && ! -e $T/RocketGPU/.chainsearch_patched ]];
   echo "rocketgpu-chainsearch.patch $(sha256sum "$P/rocketgpu-chainsearch.patch" | cut -c1-12)" > "$T/RocketGPU/.chainsearch_patched"
   echo "applied rocketgpu-chainsearch.patch"
 fi
+# Deploy chain search (src/deploy_search.rs, indococo-rlbot --chain-search): PpoBotConfig::tick_hook / TickHook, a
+# per-physics-frame control override the RLBot agent calls with its shadow arena and car index (no hook = r5 behaviour).
+# RLBot builds only (training does not use rlgymppo-rlbot); TICK_HOOK_PATCH=0 skips it.
+if [[ ${TICK_HOOK_PATCH:-1} == 1 && ! -e $T/indococo-ppo/.rlbot_tick_hook_patched ]]; then
+  ( cd "$T/indococo-ppo" && patch -p1 --no-backup-if-mismatch < "$P/indococo-ppo-rlbot-tick-hook.patch" ) || exit 1
+  echo "indococo-ppo-rlbot-tick-hook.patch $(sha256sum "$P/indococo-ppo-rlbot-tick-hook.patch" | cut -c1-12)" > "$T/indococo-ppo/.rlbot_tick_hook_patched"
+  echo "applied indococo-ppo-rlbot-tick-hook.patch"
+fi
 if [[ ! -e $T/rocketsim_cpu/Cargo.toml ]]; then
   cp -r "$B/vendor/rocketsim" "$T/rocketsim_cpu"
   python3 - "$T/rocketsim_cpu/Cargo.toml" <<'PY'

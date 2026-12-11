@@ -31,8 +31,8 @@
 use rlgymppo::dash_macro;
 use rlgymppo::rlgym::rocketsim::{init, Arena, CarBodyConfig, CarControls, CarState, GameMode, Team, Vec3A};
 
-/// Dodge -> landing within 0.25 s = a wavedash (the V2c metric / Chiefs' proxy).
-pub const WAVEDASH: usize = 30;
+// Truth / WAVEDASH live in chain_search (it also builds for the RLBot pack); re-exported here for the old paths.
+pub use crate::chain_search::{Truth, WAVEDASH};
 const WINDOW: usize = rlgymppo::dash_macro::V2F_LINK_WINDOW_TICKS as usize;
 pub(crate) use crate::chain_seed::{TitanLand, titan_lands};
 
@@ -100,40 +100,6 @@ pub struct Run {
     pub wheels_after_warmup: usize,
 }
 
-/// Tick-exact dodge / landing detector for one car (see the module doc).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Truth {
-    prev_flipped: bool,
-    dodge_air: bool,
-}
-
-impl Truth {
-    /// `in_dash`: the car is mid-dash (dodged, not landed yet), e.g. a `chain_seed` spawn.
-    #[must_use]
-    pub fn new(st: &CarState, in_dash: bool) -> Self {
-        Self { prev_flipped: st.has_flipped, dodge_air: in_dash }
-    }
-
-    /// (dodge start, landing) after one physics tick.
-    pub fn tick(&mut self, st: &CarState) -> (bool, bool) {
-        let wheels = st.wheels_with_contact().iter().filter(|w| w.is_some()).count();
-        self.tick_raw(st.has_flipped, wheels, st.phys.pos.z)
-    }
-
-    /// [`Self::tick`] from the raw fields (any simulator).
-    pub fn tick_raw(&mut self, has_flipped: bool, wheels: usize, z: f32) -> (bool, bool) {
-        let start = has_flipped && !self.prev_flipped && z < dash_macro::MAX_Z;
-        self.prev_flipped = has_flipped;
-        if has_flipped && wheels < 3 {
-            self.dodge_air = true;
-        }
-        let land = self.dodge_air && wheels >= 3 && z < 40.0;
-        if land {
-            self.dodge_air = false;
-        }
-        (start, land)
-    }
-}
 
 /// The seed as the training `chain_seed` setter spawns it (a dash about to land: 25 uu up, falling, nose-down 11 deg, spin
 /// clamped to 4 rad/s), heading +y at (0, -4000); `speed` overrides |v_xy| if set.

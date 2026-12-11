@@ -8,8 +8,8 @@
 //!   `Arena::copy_state_from` (`rg_arena_copy_state`, v2/patches/rocketgpu-chainsearch.patch: the same copy without
 //!   re-creating the simulator, ~10x cheaper) refreshes them per decision. The test `clone_continues_bit_exact`
 //!   checks a clone, a state copy and the source stay bit-identical through a dodge.
-//! * **Trigger**: an armed landing (Stage 0 truth, [`crate::chain_stage0::Truth`]: >= 3 wheels and z < 40 <=
-//!   [`crate::chain_stage0::WAVEDASH`] ticks after a dodge, or a chain_seed spawn) opens a window. While it is open the
+//! * **Trigger**: an armed landing (Stage 0 truth, [`Truth`]: >= 3 wheels and z < 40 <=
+//!   [`WAVEDASH`] ticks after a dodge, or a chain_seed spawn) opens a window. While it is open the
 //!   controller re-plans every decision step (8 ticks: age 0, 8, 16, 24 after the landing) until it commits a press,
 //!   as long as the chain has < [`MAX_LINKS`] search links.
 //! * **Candidates**: [`DELAYS`] (press 0, 2, .., 28 ticks from now) x [`DIRS`] (8 dodge directions) x [`ROLLS`]
@@ -28,9 +28,78 @@
 //!
 //! [`Ctl`] runs it closed-loop per car inside the env loop of `indococo-train chain-search` (src/bin/train.rs).
 use rayon::prelude::*;
-use rlgymppo::rlgym::rocketsim::{Arena, CarControls, CarState, Vec3A};
+// rlgymppo_utils::rocketsim is the trainer's RocketGPU crate in train builds and stock RocketSim (vendor/rocketsim) in
+// the RLBot pack (v2/build_rlbot.sh), so this module builds for both.
+use rlgymppo_utils::rocketsim::{Arena, CarControls, CarState, Vec3A};
 
-use crate::chain_stage0::{Truth, WAVEDASH};
+/// Dodge -> landing within 0.25 s = a wavedash (the V2c metric / Chiefs' proxy).
+pub const WAVEDASH: usize = 30;
+/// Dodge starts above this z are not dashes (= `rlgymppo::dash_macro::MAX_Z`, checked in the tests).
+pub const DODGE_MAX_Z: f32 = 150.0;
+
+/// Tick-exact dodge / landing detector for one car (see the module doc).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Truth {
+    prev_flipped: bool,
+    dodge_air: bool,
+}
+
+impl Truth {
+    /// `in_dash`: the car is mid-dash (dodged, not landed yet), e.g. a `chain_seed` spawn.
+    #[must_use]
+    pub fn new(st: &CarState, in_dash: bool) -> Self {
+        Self { prev_flipped: st.has_flipped, dodge_air: in_dash }
+    }
+
+    /// (dodge start, landing) after one physics tick.
+    pub fn tick(&mut self, st: &CarState) -> (bool, bool) {
+        let wheels = st.wheels_with_contact().iter().filter(|w| w.is_some()).count();
+        self.tick_raw(st.has_flipped, wheels, st.phys.pos.z)
+    }
+
+    /// [`Self::tick`] from the raw fields (any simulator).
+    pub fn tick_raw(&mut self, has_flipped: bool, wheels: usize, z: f32) -> (bool, bool) {
+        let start = has_flipped && !self.prev_flipped && z < DODGE_MAX_Z;
+        self.prev_flipped = has_flipped;
+        if has_flipped && wheels < 3 {
+            self.dodge_air = true;
+        }
+        let land = self.dodge_air && wheels >= 3 && z < 40.0;
+        if land {
+            self.dodge_air = false;
+        }
+        (start, land)
+    }
+}
+
+/// Deep state copy into an existing arena (scratch reuse). Trainer (RocketGPU): `Arena::copy_state_from` (FFI, no
+/// simulator re-create). RLBot pack (stock RocketSim, no in-place copy): `Clone::clone_from`.
+// shortcut: the pack's copy re-allocates the Bullet world per copy; upgrade with an in-place copy in vendor/rocketsim if
+// the deploy self-test's search latency gets close to its budget.
+pub trait CopyState {
+    fn copy_state(&mut self, src: &Self);
+    fn n_cars(&self) -> usize;
+}
+
+#[cfg(feature = "train")]
+impl CopyState for Arena {
+    fn copy_state(&mut self, src: &Self) {
+        self.copy_state_from(src);
+    }
+    fn n_cars(&self) -> usize {
+        self.num_cars()
+    }
+}
+
+#[cfg(not(feature = "train"))]
+impl CopyState for Arena {
+    fn copy_state(&mut self, src: &Self) {
+        self.clone_from(src);
+    }
+    fn n_cars(&self) -> usize {
+        self.get_arena_state().cars.len()
+    }
+}
 
 /// Press delays (ticks from the decision tick).
 pub const DELAYS: [usize; 15] = [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28];
@@ -45,7 +114,7 @@ pub const REARM_BONUS: f32 = 100.0;
 /// Search links per chain before the controller hands back to the policy.
 pub const MAX_LINKS: usize = 10;
 /// A link must start within this many ticks of its armed landing (Stage 0's `V2F_LINK_WINDOW_TICKS`).
-pub const LINK_WINDOW: usize = rlgymppo::dash_macro::V2F_LINK_WINDOW_TICKS as usize;
+pub const LINK_WINDOW: usize = 36; // = rlgymppo::dash_macro::V2F_LINK_WINDOW_TICKS (checked in the tests)
 /// Last decision age (ticks after the window opened); decisions at 0, 8, 16, 24.
 pub const LAST_DECISION: usize = 24;
 /// z ceiling for the floor pose / pop-off.
@@ -195,7 +264,7 @@ fn task(a: &mut Arena, b: &mut Arena, car: usize, base: &CarControls, roll: usiz
     (0..DIRS.len())
         .map(|dir| {
             let c = Cand { delay, dir, roll };
-            b.copy_state_from(a);
+            b.copy_state(a);
             (c, finish(b, car, c, base, delay, truth, u, v0))
         })
         .collect()
@@ -221,7 +290,7 @@ pub struct Scratch {
 
 impl Scratch {
     fn fit(&mut self, root: &Arena, n: usize) {
-        if !self.hold.as_ref().is_some_and(|h| h.num_cars() == root.num_cars()) {
+        if !self.hold.as_ref().is_some_and(|h| h.n_cars() == root.n_cars()) {
             (self.tasks, self.hold) = (Vec::new(), Some(root.clone()));
         }
         while self.tasks.len() < n {
@@ -244,9 +313,9 @@ pub fn plan(root: &Arena, car: usize, hold: CarControls, max_delay: usize, pool:
     let Scratch { tasks, hold: hold_arena } = scratch;
     let hold_arena = hold_arena.as_mut().expect("fit");
     for (a, _) in tasks.iter_mut().take(jobs.len()) {
-        a.copy_state_from(root);
+        a.copy_state(root);
     }
-    hold_arena.copy_state_from(root);
+    hold_arena.copy_state(root);
     let (outs, keep): (Vec<Vec<(Cand, Option<Outcome>)>>, f32) = pool.install(|| {
         rayon::join(
             || tasks[..jobs.len()].par_iter_mut().zip(jobs.par_iter()).map(|((a, b), &(roll, delay))| task(a, b, car, &hold, roll, delay, u, v0)).collect(),
@@ -378,7 +447,7 @@ pub fn plan_air(root: &Arena, car: usize, base: CarControls, pool: &rayon::Threa
     let Scratch { tasks, .. } = scratch;
     // Arena is Send but not Sync: the root is read here, on the caller's thread; a = pristine copy, b = rollout arena.
     for (a, _) in tasks.iter_mut().take(chunks.len()) {
-        a.copy_state_from(root);
+        a.copy_state(root);
     }
     let scored: Vec<(Option<AirCand>, f32)> = pool.install(|| {
         tasks[..chunks.len()]
@@ -387,7 +456,7 @@ pub fn plan_air(root: &Arena, car: usize, base: CarControls, pool: &rayon::Threa
             .flat_map_iter(|((a, b), ch)| {
                 ch.iter()
                     .map(|&c| {
-                        b.copy_state_from(a);
+                        b.copy_state(a);
                         (Some(c), air_rollout(b, car, Some(c), &base))
                     })
                     .collect::<Vec<_>>()
@@ -395,7 +464,7 @@ pub fn plan_air(root: &Arena, car: usize, base: CarControls, pool: &rayon::Threa
             .collect()
     });
     let (a, b) = &mut tasks[0];
-    b.copy_state_from(a);
+    b.copy_state(a);
     let noop = air_rollout(b, car, None, &base);
     let mut best = AirPlan { cand: None, score: noop, noop, n_cands: scored.len() };
     for (c, sc) in scored {
@@ -526,7 +595,7 @@ pub fn plan_entry(root: &Arena, car: usize, base: CarControls, held: bool, pool:
     scratch.fit(root, chunks.len());
     let Scratch { tasks, .. } = scratch;
     for (a, _) in tasks.iter_mut().take(chunks.len()) {
-        a.copy_state_from(root);
+        a.copy_state(root);
     }
     let scored: Vec<(EntryCand, f32, bool)> = pool.install(|| {
         tasks[..chunks.len()]
@@ -535,7 +604,7 @@ pub fn plan_entry(root: &Arena, car: usize, base: CarControls, held: bool, pool:
             .flat_map_iter(|((a, b), ch)| {
                 ch.iter()
                     .map(|&c| {
-                        b.copy_state_from(a);
+                        b.copy_state(a);
                         let (sc, armed) = entry_rollout(b, car, Some(c), &base, held);
                         (c, sc, armed)
                     })
@@ -544,7 +613,7 @@ pub fn plan_entry(root: &Arena, car: usize, base: CarControls, held: bool, pool:
             .collect()
     });
     let (a, b) = &mut tasks[0];
-    b.copy_state_from(a);
+    b.copy_state(a);
     let (noop, _) = entry_rollout(b, car, None, &base, held);
     let mut best = EntryPlan { cand: None, score: noop, noop, n_cands: scored.len(), n_armed: scored.iter().filter(|x| x.2).count() };
     for (c, sc, _) in scored {
@@ -563,6 +632,9 @@ pub struct Gate {
     pub on: bool,
     pub dist: f32,
     pub opp: f32,
+    /// Titan-derived arm (CHAIN_SEARCH_GATE_CLOSE=<uu/s>): block when the car closes on the ball faster than this along the
+    /// line of sight (relative velocity). Default off (infinity).
+    pub close: f32,
 }
 
 #[must_use]
@@ -570,19 +642,25 @@ pub fn gate() -> Gate {
     static G: std::sync::OnceLock<Gate> = std::sync::OnceLock::new();
     *G.get_or_init(|| {
         let f = |k: &str, d: f32| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
-        Gate { on: std::env::var("CHAIN_SEARCH_GATE").is_ok_and(|v| v == "1"), dist: f("CHAIN_SEARCH_GATE_DIST", 1500.0), opp: f("CHAIN_SEARCH_GATE_OPP", 1000.0) }
+        Gate { on: std::env::var("CHAIN_SEARCH_GATE").is_ok_and(|v| v == "1"), dist: f("CHAIN_SEARCH_GATE_DIST", 1500.0), opp: f("CHAIN_SEARCH_GATE_OPP", 1000.0), close: f("CHAIN_SEARCH_GATE_CLOSE", f32::INFINITY) }
     })
 }
 
 /// Why the gate blocks an entry search: 0 = armed, 1 = ball closer than the gate distance, 2 = an opponent is near the
-/// ball and closing on it. opps = (position, velocity) of every opposing car.
+/// ball and closing on it, 3 = the car closes on the ball faster than `close`. car / ball = (position, velocity); opps =
+/// (position, velocity) of every opposing car.
 #[must_use]
-pub fn gate_block(g: &Gate, car_pos: Vec3A, ball_pos: Vec3A, opps: &[(Vec3A, Vec3A)]) -> u8 {
+pub fn gate_block(g: &Gate, car: (Vec3A, Vec3A), ball: (Vec3A, Vec3A), opps: &[(Vec3A, Vec3A)]) -> u8 {
+    let ((car_pos, car_vel), (ball_pos, ball_vel)) = (car, ball);
     if !g.on {
         return 0;
     }
     if (car_pos - ball_pos).length() < g.dist {
         return 1;
+    }
+    let los = (ball_pos - car_pos).normalize_or_zero();
+    if (car_vel - ball_vel).dot(los) > g.close {
+        return 3;
     }
     let closing = |&(p, v): &(Vec3A, Vec3A)| {
         let d = ball_pos - p;
@@ -677,8 +755,28 @@ impl Ctl {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "train"))]
 mod tests {
+    #[test]
+    fn deploy_constants_match_the_trainer() {
+        assert_eq!(LINK_WINDOW, rlgymppo::dash_macro::V2F_LINK_WINDOW_TICKS as usize);
+        assert_eq!(DODGE_MAX_Z, rlgymppo::dash_macro::MAX_Z);
+    }
+
+    #[test]
+    fn gate_reasons() {
+        let g = Gate { on: true, dist: 1500.0, opp: 1000.0, close: 600.0 };
+        let (z, car) = (Vec3A::ZERO, (Vec3A::new(0.0, -3000.0, 17.0), Vec3A::new(0.0, 500.0, 0.0)));
+        let ball = (Vec3A::new(0.0, 0.0, 93.0), Vec3A::ZERO);
+        assert_eq!(gate_block(&g, car, ball, &[]), 0); // far, slow closing, no opponent
+        assert_eq!(gate_block(&g, (Vec3A::new(0.0, -1000.0, 17.0), car.1), ball, &[]), 1); // too near
+        assert_eq!(gate_block(&g, (car.0, Vec3A::new(0.0, 900.0, 0.0)), ball, &[]), 3); // closing too fast
+        // an opponent 600 uu from the ball driving at it blocks; one driving away does not
+        assert_eq!(gate_block(&g, car, ball, &[(Vec3A::new(600.0, 0.0, 17.0), Vec3A::new(-800.0, 0.0, 0.0))]), 2);
+        assert_eq!(gate_block(&g, car, ball, &[(Vec3A::new(600.0, 0.0, 17.0), Vec3A::new(800.0, 0.0, 0.0))]), 0);
+        assert_eq!(gate_block(&Gate { on: false, ..g }, (Vec3A::new(0.0, -10.0, 17.0), z), ball, &[]), 0); // off = always armed
+    }
+
     use super::*;
     use rlgymppo::rlgym::rocketsim::{init, CarBodyConfig, GameMode, Team};
 
