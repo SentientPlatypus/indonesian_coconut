@@ -132,16 +132,31 @@ rollout (collect thread, RocketGPU CUDA batch, unchanged)
                              chain_seed is ungated. Sampled with p_chain.
           stream B (plan)  : kickoff (ball at rest at centre), Galactus drill episodes, shots / saves (ball within 1500 of
                              the car and |y| > 2120 or |vy| > 1500). Sampled with p_planner.
+          IPC mode ([distill] ipc = socket path; V2i, required on the CUDA build):
+          -> distill::ipc::encode_snap: the step's full state (every car's state incl. contact flags / previous controls
+             and step controls, ball, pad cooldowns) + the exact obs rows the trainer built for this state (stashed by
+             V2DefaultObs::build_obs via TickResets::distill_obs) -> try_send into a bounded queue (queue x 4 frames) ->
+             thread distill-ipc writes length-prefixed frames to the Unix socket (reconnects every 1 s; full queue / no
+             obs rows = drop, counted). No arena clone, no extra arena call under KWI45_LOCK on the collect thread.
+          in-process mode (CPU builds only; check_mode refuses it on the CUDA build):
           -> pooled Arena (copy_state_from into a free arena of that team size; a new clone only while the pool is below
              `queue`) -> try_send on a bounded channel. Empty pool / try_lock miss / full channel = drop (counted): the
              collect thread never waits.
+CPU teacher process (IPC mode: tmux v2i_teacher = experiments/v2i_teacher.sh -> `indococo-train-eval distill-teacher
+  <rendered train toml>`, CPU RocketGPU build, CUDA_VISIBLE_DEVICES="", taskset 16-23, nice 19; capture off in this process)
+  distill::ipc::serve: bind the socket, one trainer connection at a time (survives the per-chunk trainer restarts) ->
+  decode_snap (validated: magic / version / counts / finite obs of width obs_size) -> pooled CPU arena of that team size ->
+  ipc::apply (state set) -> the same teacher threads below; labels go back as (stream, action, trainer obs row) frames
+  -> thread distill-ipc-rx on the trainer -> Ring. DISTILL_TEACHER counters every 60 s in exp_V2i/logs/teacher.log.
 CPU teachers (threads named distill-chain-* / distill-plan-*, no GPU)
-  stream A: obs = teacher env (same team size) copy_state_from + CPU obs builder (reset first); Entry ->
+  obs = the trainer's rows when the snapshot carries them (IPC), else teacher env copy_state_from + CPU obs builder.
+  Teacher / planner scratch envs are marked distill_capture_off, so rollouts never re-enter capture.
+  stream A: Entry ->
             chain_search::plan_entry (pose search, 13 delays x 8 dirs), label only if a candidate lands armed; Link ->
             chain_search::plan (15 delays x 8 dirs x 3 rolls, max delay 24), label only if a link is valid. Winner ->
             controls of this step (a press at delay < 4 = the press, a later press = this step's wait / drive controls, no
             winner = the policy's own controls) -> distill::nearest_action -> one of the 90 actions.
-  stream B: Planner (train.rs, the planner-bench code) with the newest checkpoint's actor + critic, K 4, M 2, PLAN_STRIDE 16,
+  stream B: Planner (train.rs, the planner-bench code) with the newest checkpoint's actor + critic (re-checked every 5 min), K 4, M 2, PLAN_STRIDE 16,
             mix leaf (critic + ball physics), margin 0.1, decision delay 0; keep = nearest_action(policy controls); a label
             only when the planner overrides PPO's argmax.
   -> Ring (fixed capacity ring_cap, two FIFO halves, one per stream, oldest evicted)
@@ -149,7 +164,8 @@ learner (fork patch v2/patches/indococo-ppo-v2i-distill.patch, rlgymppo::distill
   per PPO mini-batch, once the ring holds min_fill rows: batch rows (half per stream when both hold rows) ->
   CE = -mean log pi(teacher action | obs); w = min(0.05, 0.10 * ref / CE) with ref = mean |clipped surrogate| of the
   mini-batch (cap_ref "magnitude"; "signed" = |PPO policy loss|) -> loss += w * CE (one 4-scalar readback / mini-batch)
-  -> metrics.jsonl: Distill/loss, weight_eff, top1_agree, buf_len, chain_frac, planner_frac, labels_per_s, aux_share
+  -> metrics.jsonl: Distill/loss, weight_eff, cap_hit_rate (share of mini-batches where the 10% cap, not the 0.05 base,
+     set w), ipc_connected, top1_agree, buf_len, chain_frac, planner_frac, labels_per_s, aux_share
      (= w * CE / ref, <= 0.10), ppo_pl_abs, ppo_pl_mag, aux_batches, {chain,planner}_{offered,dropped,searched,labels}
 ```
 
@@ -159,11 +175,15 @@ learner (fork patch v2/patches/indococo-ppo-v2i-distill.patch, rlgymppo::distill
 | capture call | `src/env.rs` `SharedInfo::pre_physics` (+ `CaptureState`, `fresh` set by `record_setter`) | |
 | teacher threads, teacher env / obs | `src/bin/train.rs` `distill_teachers`, `teacher_env`, `teacher_obs` (started in `train_cfg` before the learner) | `chain_threads`, `chain_pool`, `planner_threads`, `planner_pool`, `plan_*` |
 | aux CE in the PPO mini-batch, `PolicyLoss::surrogate_mag`, report hook | fork: `rlgymppo/src/lib.rs` (`distill` module), `agent/mod.rs`, `agent/ppo_loss.rs` | `weight`, `cap_frac`, `cap_ref`, `batch`, `min_fill`, `ring_cap` |
-| tests | `distill::tests` (cap, ring eviction / balance, action mapping incl. the sim check that the mapped action dodges like the raw search control as entry and as link), `train.rs` `v2i_train_template_parses` | |
+| IPC wire format, socket client (trainer) and server (teacher), CUDA guard (`cuda_sim_build`, `check_mode`) | `src/distill.rs` `ipc` module | `ipc` |
+| teacher process entry, shared teacher threads, chain label | `src/bin/train.rs` `distill_teacher`, `spawn_teachers`, `chain_label`; launcher `experiments/v2i_teacher.sh` | |
+| trainer obs stash | `src/obs.rs` `V2DefaultObs::build_obs` -> `src/env.rs` `TickResets::distill_obs` (IPC mode only) | |
+| tests | `distill::tests` (cap, ring eviction / balance, action mapping incl. the sim check that the mapped action dodges like the raw search control as entry and as link, in-process refused on CUDA, label frame codec / garbage rejection, scratch envs never capture), `train.rs` `v2i_train_template_parses` (ipc set), `v2i_ipc_round_trip` (snapshot over a real socket pair -> rebuilt CPU arena equal state and 8-tick physics -> chain label -> label frame -> ring row = trainer obs) | |
 
-Known limits (shortcuts in the code): the planner teacher's weights are the checkpoint the trainer process started from
-(the launcher restarts it every 100M chunk, ~40 min); teacher obs come from a fresh obs builder (the env's rolling ball-prediction
-cache and slot permutation are not copied); the snapshot arena is the env's CPU arena after the RocketGPU write-back;
+Known limits (shortcuts in the code): the planner teacher reloads the newest checkpoint every 5 min (the trainer writes one per
+100M chunk); in-process mode only: teacher obs come from a fresh obs builder (IPC ships the trainer's rows); IPC snapshots omit
+wheel normals, the world contact normal and RocketGPU's internal V2e/V2f link-window state (contact is re-raycast next tick;
+V2i runs with the link trigger off); planner rollouts past the root use the teacher's own obs builder; the snapshot arena is the env's CPU arena after the RocketGPU write-back;
 armed landings are detected at step (8-tick) resolution; the ring is in memory and refills after each chunk restart.
 
 **V2h (launched 2026-12-11 from V2d 74841.2M; Emmett's "V2h CONSOLIDATED SPEC", Gene's go 12:04 AM ET).**

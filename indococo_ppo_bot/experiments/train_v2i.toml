@@ -287,7 +287,9 @@ name = "TM13"
 checkpoint = "@RUN@/opponents/TM13"
 weight = 0.30
 
-# V2i search distillation (src/distill.rs). Teachers: 2 + 2 threads x 2 rayon threads (spare cores; the trainer uses 24).
+# V2i search distillation (src/distill.rs). Teachers: 2 + 2 threads x 2 rayon threads in the separate CPU teacher process
+# (ipc = its Unix socket; experiments/v2i_teacher.sh, tmux v2i_teacher, cores 16-23 at nice 19). The CUDA trainer refuses
+# in-process teachers: every CUDA RocketGPU arena call takes KWI45_LOCK and the first in-process launch stalled at 0 iterations.
 [distill]
 enabled = true
 weight = 0.05
@@ -309,3 +311,4 @@ plan_stride = 16
 plan_k = 4
 plan_m = 2
 plan_margin = 0.1
+ipc = "@RUN@/distill.sock"

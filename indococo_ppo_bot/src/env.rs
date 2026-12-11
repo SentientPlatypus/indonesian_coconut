@@ -373,6 +373,11 @@ pub trait TickResets {
     fn drill_bonus(&self) -> &[f64] {
         &[]
     }
+    /// V2i IPC teacher mode: the obs builder hands over the rows it just built (the next decision's obs) so a captured
+    /// snapshot carries exactly what the policy saw. Default: nothing.
+    fn distill_obs(&mut self, rows: &[Vec<f32>]) {
+        let _ = rows;
+    }
 }
 
 impl TickResets for SharedInfo {
@@ -390,6 +395,21 @@ impl TickResets for SharedInfo {
 
     fn drill_bonus(&self) -> &[f64] {
         self.drill.as_ref().map_or(&[], |d| d.bonus.as_slice())
+    }
+
+    #[cfg(feature = "train")]
+    fn distill_obs(&mut self, rows: &[Vec<f32>]) {
+        if crate::distill::stash_obs() && !self.distill.off {
+            self.distill.obs.clone_from(&rows.to_vec());
+        }
+    }
+}
+
+#[cfg(feature = "train")]
+impl SharedInfo {
+    /// V2i: this env never captures teacher snapshots (planner rollout / teacher scratch envs).
+    pub fn distill_capture_off(&mut self) {
+        self.distill.off = true;
     }
 }
 

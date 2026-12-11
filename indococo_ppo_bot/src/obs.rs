@@ -1054,11 +1054,12 @@ impl<SI: crate::env::TickResets> Obs<SI> for V2DefaultObs {
                 }
                 rlgymppo_utils::kwi48_dump::rec(3, self.kwi48_key, &p);
             }
+            _si.distill_obs(&rows);
             return rows;
         }
-        (0..state.cars.len())
-            .map(|i| build_full(state, i, &order))
-            .collect()
+        let rows: FullObs = (0..state.cars.len()).map(|i| build_full(state, i, &order)).collect();
+        _si.distill_obs(&rows);
+        rows
     }
 }
 

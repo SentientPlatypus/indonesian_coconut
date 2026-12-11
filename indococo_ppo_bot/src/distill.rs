@@ -8,10 +8,17 @@
 //! * **Teachers** (src/bin/train.rs distill_teachers): CPU threads label snapshots with chain_search (stream A: plan_entry on a
 //!   dash intent, plan on an armed landing / chain_seed spawn) or the batched 1 s planner (stream B, only overrides).
 //!   The winning controls map to the nearest of the 90 discrete actions ([nearest_action]).
+//! * **IPC teacher mode** ([DistillCfg::ipc] set, required on the CUDA RocketGPU build where every arena call takes
+//!   KWI45_LOCK): the trainer never clones an arena. [capture] encodes the step's state (cars, ball, pads, the car's
+//!   policy controls) plus the exact obs rows the trainer built ([ipc] wire format) and try-sends the frame to a client
+//!   thread that writes it to a Unix socket; a reader thread pushes the returned (obs, action, stream) labels into the
+//!   ring. The teacher is a separate CPU-build process (`indococo-train-eval distill-teacher <train toml>`,
+//!   [ipc::serve]): it rebuilds the state in a pooled CPU arena, runs the same teacher threads and writes labels back.
 //! * **Ring** ([Ring]): per-stream FIFO halves of a fixed capacity, oldest evicted; [Ring::sample] draws ~50/50.
 //! * **Loss** (fork patch v2/patches/indococo-ppo-v2i-distill.patch): per PPO mini-batch, CE(pi(obs), teacher action) with
 //!   weight [capped_weight] (base 0.05, eff_weight * CE <= cap_frac * PPO policy-loss reference).
 use std::collections::VecDeque;
+use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Mutex, OnceLock};
@@ -63,6 +70,9 @@ pub struct DistillCfg {
     pub plan_k: usize,
     pub plan_m: usize,
     pub plan_margin: f32,
+    /// IPC teacher mode: Unix socket path of the CPU teacher process (`distill-teacher`); "" = in-process teachers
+    /// (refused on the CUDA RocketGPU build, see [check_mode]).
+    pub ipc: String,
 }
 
 impl Default for DistillCfg {
@@ -88,8 +98,25 @@ impl Default for DistillCfg {
             plan_k: 4,
             plan_m: 2,
             plan_margin: 0.1,
+            ipc: String::new(),
         }
     }
+}
+
+/// True on the CUDA RocketGPU trainer build (feature kwi45_cpu_pred is only set by `build_v2.sh cuda`) or a CUDA sim
+/// backend at runtime: every arena call there serializes on KWI45_LOCK, so in-process teachers starve the rollout.
+#[must_use]
+pub fn cuda_sim_build() -> bool {
+    cfg!(feature = "kwi45_cpu_pred") || std::env::var("RLGYMPPO_SIM_BACKEND").is_ok_and(|v| v.starts_with("rocketgpu_cuda"))
+}
+
+/// Trainer-side mode check: in-process teachers are refused on the CUDA build (they stalled V2i at 0 iterations,
+/// 2026-12-11); the IPC teacher mode is always allowed.
+pub fn check_mode(cfg: &DistillCfg, cuda: bool) -> Result<(), String> {
+    if cfg.enabled && cfg.ipc.is_empty() && cuda {
+        return Err("[distill] in-process teachers on the CUDA RocketGPU build starve the trainer (KWI45_LOCK); set [distill] ipc and run `distill-teacher` on the CPU build".into());
+    }
+    Ok(())
 }
 
 /// Aux weight after the cap: min(base, cap_frac * |reference| / aux), 0 for a non-finite / non-positive aux.
@@ -208,6 +235,8 @@ pub struct Snap {
     pub arena: Arena,
     pub car: usize,
     pub base: CarControls,
+    /// IPC mode: the trainer's own obs rows for this state (every car), so labels pair with exactly what the policy saw.
+    pub obs: Option<Vec<Vec<f32>>>,
 }
 
 impl Snap {
@@ -230,16 +259,44 @@ pub struct Hub {
     pub dropped: [AtomicU64; 2],
     pub searched: [AtomicU64; 2],
     pub labels: [AtomicU64; 2],
-    /// Learner side: (sum CE, sum eff weight, sum top-1 agreement, sum signed |policy loss|, sum magnitude, mini-batches).
-    learn: Mutex<[f64; 6]>,
+    /// Learner side: (sum CE, sum eff weight, sum top-1 agreement, sum signed |policy loss|, sum magnitude, mini-batches,
+    /// mini-batches where the cap bound (eff weight < base), sum eff weight x CE).
+    learn: Mutex<[f64; 8]>,
     last_report: Mutex<(std::time::Instant, u64)>,
+    /// Trainer, IPC mode: encoded snapshot frames to the socket client thread (bounded, try_send).
+    ipc_tx: Option<SyncSender<Vec<u8>>>,
+    /// Trainer, IPC mode: the client is connected to the teacher.
+    pub ipc_up: AtomicBool,
+    /// Teacher process: labels go back over this socket instead of into the ring.
+    teacher: bool,
+    pub label_out: Mutex<Option<UnixStream>>,
 }
 
 static HUB: OnceLock<Hub> = OnceLock::new();
 static ON: AtomicBool = AtomicBool::new(false);
 
-/// Installs the hub (once per process) and turns capture on.
+/// Trainer: installs the hub (once per process) and turns capture on; in IPC mode also starts the socket client.
 pub fn install(cfg: DistillCfg) -> &'static Hub {
+    let ipc = !cfg.ipc.is_empty();
+    let (itx, irx) = sync_channel(cfg.queue.max(1) * 4);
+    let hub = install_with(cfg, false, ipc.then_some(itx));
+    ON.store(hub.cfg.enabled, Relaxed);
+    IPC.store(ipc && hub.cfg.enabled, Relaxed);
+    if ipc && hub.cfg.enabled {
+        let path = hub.cfg.ipc.clone();
+        std::thread::Builder::new().name("distill-ipc".into()).spawn(move || ipc::client(&path, &irx, hub)).expect("spawn ipc client");
+    }
+    hub
+}
+
+/// Teacher process: the hub without capture (snapshots arrive over IPC; labels go back over the socket).
+pub fn install_teacher(cfg: DistillCfg) -> &'static Hub {
+    let hub = install_with(cfg, true, None);
+    ON.store(false, Relaxed);
+    hub
+}
+
+fn install_with(cfg: DistillCfg, teacher: bool, ipc_tx: Option<SyncSender<Vec<u8>>>) -> &'static Hub {
     let q = cfg.queue.max(1);
     let (ta, ra) = sync_channel(q);
     let (tb, rb) = sync_channel(q);
@@ -255,11 +312,22 @@ pub fn install(cfg: DistillCfg) -> &'static Hub {
         dropped: Default::default(),
         searched: Default::default(),
         labels: Default::default(),
-        learn: Mutex::new([0.0; 6]),
+        learn: Mutex::new([0.0; 8]),
         last_report: Mutex::new((std::time::Instant::now(), 0)),
+        ipc_tx,
+        ipc_up: AtomicBool::new(false),
+        teacher,
+        label_out: Mutex::new(None),
     });
-    ON.store(hub.cfg.enabled, Relaxed);
     hub
+}
+
+/// Trainer obs rows are stashed for capture only in IPC mode (in-process teachers rebuild obs themselves).
+static IPC: AtomicBool = AtomicBool::new(false);
+
+#[must_use]
+pub fn stash_obs() -> bool {
+    IPC.load(Relaxed)
 }
 
 #[must_use]
@@ -283,39 +351,73 @@ impl Hub {
 
     pub fn push_label(&self, stream: u8, obs: Vec<f32>, act: usize) {
         self.labels[usize::from(stream.min(1))].fetch_add(1, Relaxed);
+        if self.teacher {
+            let frame = ipc::encode_label(stream, act, &obs);
+            if let Ok(mut out) = self.label_out.lock() {
+                if out.as_mut().is_some_and(|s| ipc::write_frame(s, &frame).is_err()) {
+                    *out = None;
+                }
+            }
+            return;
+        }
         if let Ok(mut r) = self.ring.lock() {
             r.push(stream, obs, act);
         }
     }
 
-    fn offer(&self, kind: Kind, arena: &Arena, car: usize) {
-        let stream = if kind == Kind::Plan { STREAM_PLANNER } else { STREAM_CHAIN };
-        let si = usize::from(stream);
+    fn offer(&self, kind: Kind, arena: &Arena, car: usize, obs: &[Vec<f32>]) {
+        let si = usize::from(if kind == Kind::Plan { STREAM_PLANNER } else { STREAM_CHAIN });
         self.offered[si].fetch_add(1, Relaxed);
-        let per = (arena.num_cars() / 2).clamp(1, 3);
-        // a free pooled arena (state copy, cheap) or a new clone while the pool is below its size; else drop
-        let pooled = {
-            let Ok(mut p) = self.pool[si][per].try_lock() else {
+        // IPC mode: no arena clone on the trainer, just an encoded frame (dropped when the client queue is full or no
+        // trainer obs rows were stashed for this state)
+        if let Some(tx) = &self.ipc_tx {
+            if obs.len() != arena.num_cars() || tx.try_send(ipc::encode_snap(kind, arena, car, obs)).is_err() {
                 self.dropped[si].fetch_add(1, Relaxed);
-                return;
-            };
-            match p.0.pop() {
-                Some(mut a) => {
-                    a.copy_state_from(arena);
-                    Some(a)
-                }
-                None if p.1 < self.cfg.queue.max(1) => {
-                    p.1 += 1;
-                    Some(arena.clone())
-                }
-                None => None,
             }
-        };
-        let Some(a) = pooled else {
+            return;
+        }
+        let Some(a) = self.pooled(si, arena) else {
             self.dropped[si].fetch_add(1, Relaxed);
             return;
         };
-        let snap = Snap { kind, arena: a, car, base: *arena.get_car_controls(car) };
+        self.submit(Snap { kind, arena: a, car, base: *arena.get_car_controls(car), obs: None });
+    }
+
+    /// A free pooled arena holding `src`'s state (cheap copy) or a new clone while the pool is below its size; None = drop.
+    fn pooled(&self, si: usize, src: &Arena) -> Option<Arena> {
+        let per = (src.num_cars() / 2).clamp(1, 3);
+        let mut p = self.pool[si][per].try_lock().ok()?;
+        match p.0.pop() {
+            Some(mut a) => {
+                a.copy_state_from(src);
+                Some(a)
+            }
+            None if p.1 < self.cfg.queue.max(1) => {
+                p.1 += 1;
+                Some(src.clone())
+            }
+            None => None,
+        }
+    }
+
+    /// Teacher process: a decoded IPC snapshot into a pooled arena (from `template`, same cars) and onto its stream.
+    pub fn submit_wire(&self, w: ipc::WireSnap, template: &Arena) {
+        let si = usize::from(if w.kind == Kind::Plan { STREAM_PLANNER } else { STREAM_CHAIN });
+        self.offered[si].fetch_add(1, Relaxed);
+        let Some(mut a) = self.pooled(si, template) else {
+            self.dropped[si].fetch_add(1, Relaxed);
+            return;
+        };
+        if !ipc::apply(&w, &mut a) {
+            self.dropped[si].fetch_add(1, Relaxed);
+            self.recycle(Snap { kind: w.kind, arena: a, car: 0, base: CarControls::DEFAULT, obs: None });
+            return;
+        }
+        self.submit(Snap { kind: w.kind, arena: a, car: w.car, base: w.base, obs: Some(w.obs) });
+    }
+
+    fn submit(&self, snap: Snap) {
+        let si = usize::from(snap.stream());
         match self.tx[si].try_send(snap) {
             Ok(()) => {}
             Err(TrySendError::Full(s) | TrySendError::Disconnected(s)) => {
@@ -350,13 +452,16 @@ impl Hub {
                 l[k] += f64::from(v);
             }
             l[5] += 1.0;
+            // cap hit: the 10% cap (not the base weight) set this mini-batch's weight
+            l[6] += f64::from(u8::from(w < self.cfg.weight * (1.0 - 1e-6)));
+            l[7] += f64::from(w) * f64::from(ce);
         }
     }
 
     /// Distill/* metrics since the last call.
     pub fn report(&self) -> Vec<(String, f64)> {
         let (len, a, b) = self.ring.lock().map_or((0, 0, 0), |r| (r.len(), r.stream_len(0), r.stream_len(1)));
-        let l = self.learn.lock().map(|mut l| std::mem::replace(&mut *l, [0.0; 6])).unwrap_or([0.0; 6]);
+        let l = self.learn.lock().map(|mut l| std::mem::replace(&mut *l, [0.0; 8])).unwrap_or([0.0; 8]);
         let total = self.labels[0].load(Relaxed) + self.labels[1].load(Relaxed);
         let rate = self.last_report.lock().map_or(0.0, |mut lr| {
             let dt = lr.0.elapsed().as_secs_f64().max(1e-3);
@@ -371,15 +476,18 @@ impl Hub {
             ("Distill/planner_frac".to_string(), b as f64 / len.max(1) as f64),
             ("Distill/labels_per_s".to_string(), rate),
             ("Distill/aux_batches".to_string(), l[5]),
+            ("Distill/ipc_connected".to_string(), f64::from(u8::from(self.ipc_up.load(Relaxed)))),
         ];
         if l[5] > 0.0 {
             out.extend([
                 ("Distill/loss".to_string(), l[0] / n),
                 ("Distill/weight_eff".to_string(), l[1] / n),
+                ("Distill/cap_hit_rate".to_string(), l[6] / n),
                 ("Distill/top1_agree".to_string(), l[2] / n),
                 ("Distill/ppo_pl_abs".to_string(), l[3] / n),
                 ("Distill/ppo_pl_mag".to_string(), l[4] / n),
-                ("Distill/aux_share".to_string(), l[1] * l[0] / l[4].max(1e-12)),
+                // sum(w x CE) / sum(magnitude): <= cap_frac when the cap holds (was sum(w) x sum(CE) / sum(mag), n x too big)
+                ("Distill/aux_share".to_string(), l[7] / l[4].max(1e-12)),
             ]);
         }
         for (s, name) in [(0usize, "chain"), (1, "planner")] {
@@ -414,12 +522,16 @@ impl rlgymppo::distill::Source for Hub {
 pub struct CaptureState {
     pub dodge_air: Vec<bool>,
     pub fresh: bool,
+    /// IPC mode: the obs rows the trainer built for the current decision state (stashed by the obs builder).
+    pub obs: Vec<Vec<f32>>,
+    /// Teacher / planner scratch envs: never capture (their rollouts must not feed snapshots back into the hub).
+    pub off: bool,
 }
 
 /// Collect thread, per env and step, after the step's controls are set and before its physics. Cheap unless capture is
 /// on; never blocks (pool try_lock, channel try_send).
 pub fn capture(arena: &Arena, state: &GameState, setter: &str, drill: bool, cs: &mut CaptureState, rng: &mut SmallRng) {
-    if !ON.load(Relaxed) {
+    if cs.off || !ON.load(Relaxed) {
         return;
     }
     let Some(h) = HUB.get() else { return };
@@ -459,7 +571,7 @@ pub fn capture(arena: &Arena, state: &GameState, setter: &str, drill: bool, cs: 
             let opps: Vec<(Vec3A, Vec3A)> = (0..n).filter(|&j| team(j) != team(i)).map(|j| { let p = arena.get_car_state(j).phys; (p.pos, p.vel) }).collect();
             let ungated = seeded;
             if (ungated || crate::chain_search::gate_block(&g, (st.phys.pos, st.phys.vel), (ball.pos, ball.vel), &opps) == 0) && rng.random_bool(h.cfg.p_chain.clamp(0.0, 1.0)) {
-                h.offer(k, arena, i);
+                h.offer(k, arena, i, &cs.obs);
             }
             continue;
         }
@@ -470,7 +582,427 @@ pub fn capture(arena: &Arena, state: &GameState, setter: &str, drill: bool, cs: 
         let near = (st.phys.pos - bp).length() < 1500.0;
         let goalward = bp.y.abs() > 2120.0 || ball.vel.y.abs() > 1500.0;
         if (kickoff || drill || near && goalward) && rng.random_bool(h.cfg.p_planner.clamp(0.0, 1.0)) {
-            h.offer(Kind::Plan, arena, i);
+            h.offer(Kind::Plan, arena, i, &cs.obs);
+        }
+    }
+}
+
+/// V2i IPC teacher protocol (Unix socket, local only). Every message is a frame: u32 LE payload length, then the
+/// payload (little endian throughout):
+/// * snapshot (trainer -> teacher): 0xA5, version, kind (0 entry, 1 entry held, 2 link, 3 plan), car, n cars, base
+///   controls, ball (pos, rot 3x3 cols, vel, ang vel, sleeping, deactivation time), pads (u16 count, cooldowns), per car
+///   (team, step controls, full car state incl. contact flags and previous controls), obs rows (u16 rows, u32 width, f32s).
+/// * label (teacher -> trainer): 0x5A, version, stream, u16 action, u32 width, the trainer obs row it labels.
+/// Decoders validate magic / version / counts / ranges / finite obs and return None on anything else.
+pub mod ipc {
+    use std::io::{Read, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::mpsc::Receiver;
+
+    use rlgymppo_utils::rocketsim::{ActivationState, Arena, BallState, BoostPadState, CarControls, CarState, Mat3A, Vec3A};
+
+    use super::{Hub, Kind};
+    use crate::action::N_ACTIONS;
+
+    const SNAP: u8 = 0xA5;
+    const LABEL: u8 = 0x5A;
+    const VERSION: u8 = 1;
+    /// Frame size guard (a 3v3 snapshot with 6 obs rows of 270 floats is ~8 KB).
+    pub const MAX_FRAME: usize = 1 << 20;
+
+    struct W(Vec<u8>);
+    impl W {
+        fn u8(&mut self, v: u8) {
+            self.0.push(v);
+        }
+        fn b(&mut self, v: bool) {
+            self.0.push(u8::from(v));
+        }
+        fn u16(&mut self, v: u16) {
+            self.0.extend_from_slice(&v.to_le_bytes());
+        }
+        fn u32(&mut self, v: u32) {
+            self.0.extend_from_slice(&v.to_le_bytes());
+        }
+        fn u64(&mut self, v: u64) {
+            self.0.extend_from_slice(&v.to_le_bytes());
+        }
+        fn f(&mut self, v: f32) {
+            self.0.extend_from_slice(&v.to_le_bytes());
+        }
+        fn v3(&mut self, v: Vec3A) {
+            v.to_array().into_iter().for_each(|x| self.f(x));
+        }
+        fn m3(&mut self, m: Mat3A) {
+            m.to_cols_array().into_iter().for_each(|x| self.f(x));
+        }
+        fn ctl(&mut self, c: &CarControls) {
+            [c.throttle, c.steer, c.pitch, c.yaw, c.roll].into_iter().for_each(|x| self.f(x));
+            self.u8(u8::from(c.jump) | u8::from(c.boost) << 1 | u8::from(c.handbrake) << 2);
+        }
+    }
+
+    struct R<'a>(&'a [u8], usize);
+    impl R<'_> {
+        fn take<const N: usize>(&mut self) -> Option<[u8; N]> {
+            let s = self.0.get(self.1..self.1 + N)?;
+            self.1 += N;
+            s.try_into().ok()
+        }
+        fn u8(&mut self) -> Option<u8> {
+            self.take::<1>().map(|b| b[0])
+        }
+        fn b(&mut self) -> Option<bool> {
+            self.u8().map(|v| v != 0)
+        }
+        fn u16(&mut self) -> Option<u16> {
+            self.take().map(u16::from_le_bytes)
+        }
+        fn u32(&mut self) -> Option<u32> {
+            self.take().map(u32::from_le_bytes)
+        }
+        fn u64(&mut self) -> Option<u64> {
+            self.take().map(u64::from_le_bytes)
+        }
+        fn f(&mut self) -> Option<f32> {
+            self.take().map(f32::from_le_bytes)
+        }
+        fn v3(&mut self) -> Option<Vec3A> {
+            Some(Vec3A::new(self.f()?, self.f()?, self.f()?))
+        }
+        fn m3(&mut self) -> Option<Mat3A> {
+            let mut a = [0.0f32; 9];
+            for x in &mut a {
+                *x = self.f()?;
+            }
+            Some(Mat3A::from_cols_array(&a))
+        }
+        fn ctl(&mut self) -> Option<CarControls> {
+            let (throttle, steer, pitch, yaw, roll) = (self.f()?, self.f()?, self.f()?, self.f()?, self.f()?);
+            let bits = self.u8()?;
+            Some(CarControls { throttle, steer, pitch, yaw, roll, jump: bits & 1 != 0, boost: bits & 2 != 0, handbrake: bits & 4 != 0 })
+        }
+        fn rows(&mut self) -> Option<Vec<Vec<f32>>> {
+            let (n, width) = (usize::from(self.u16()?), self.u32()? as usize);
+            if n * width * 4 > MAX_FRAME {
+                return None;
+            }
+            let mut out = Vec::with_capacity(n);
+            for _ in 0..n {
+                let mut row = Vec::with_capacity(width);
+                for _ in 0..width {
+                    let x = self.f()?;
+                    if !x.is_finite() {
+                        return None;
+                    }
+                    row.push(x);
+                }
+                out.push(row);
+            }
+            Some(out)
+        }
+        fn done(&self) -> bool {
+            self.1 == self.0.len()
+        }
+    }
+
+    fn put_rows(w: &mut W, rows: &[Vec<f32>]) {
+        w.u16(rows.len() as u16);
+        w.u32(rows.first().map_or(0, Vec::len) as u32);
+        rows.iter().flatten().for_each(|&x| w.f(x));
+    }
+
+    fn put_car(w: &mut W, s: &CarState) {
+        w.v3(s.phys.pos);
+        w.m3(s.phys.rot_mat);
+        w.v3(s.phys.vel);
+        w.v3(s.phys.ang_vel);
+        for v in [s.has_jumped, s.has_double_jumped, s.has_flipped, s.is_flipping, s.is_jumping, s.jump_hold_broken, s.is_supersonic, s.is_boosting, s.is_auto_flipping, s.is_demoed, s.is_on_ground()] {
+            w.b(v);
+        }
+        w.v3(s.flip_rel_torque);
+        w.u32(s.jump_ticks);
+        for v in [s.flip_time, s.air_time, s.air_time_since_jump, s.boost, s.handbrake_val, s.supersonic_grace_timer, s.time_since_boosted, s.boosting_time, s.auto_flip_timer, s.auto_flip_torque_scale, s.bump_cooldown_timer, s.demo_respawn_timer] {
+            w.f(v);
+        }
+        w.u32(s.bump_cooldown_victim.map_or(u32::MAX, |v| v as u32));
+        w.b(s.last_extra_hit_tick.is_some());
+        w.u64(s.last_extra_hit_tick.unwrap_or(0));
+        for c in s.wheels_with_contact() {
+            w.b(c.is_some());
+        }
+        w.ctl(s.prev_controls());
+    }
+
+    // shortcut: wheel normals, world contact normal and the RocketGPU-internal V2e/V2f link-window state are not sent
+    // (contact is re-raycast on the next tick; V2i runs with the link trigger off); upgrade with a raw rg_get_car blob
+    // if teacher / trainer rollouts are ever compared tick for tick.
+    fn get_car(r: &mut R) -> Option<CarState> {
+        let mut s = CarState::DEFAULT;
+        s.phys.pos = r.v3()?;
+        s.phys.rot_mat = r.m3()?;
+        s.phys.vel = r.v3()?;
+        s.phys.ang_vel = r.v3()?;
+        let mut f = [false; 11];
+        for x in &mut f {
+            *x = r.b()?;
+        }
+        [s.has_jumped, s.has_double_jumped, s.has_flipped, s.is_flipping, s.is_jumping, s.jump_hold_broken, s.is_supersonic, s.is_boosting, s.is_auto_flipping, s.is_demoed] = [f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9]];
+        s.flip_rel_torque = r.v3()?;
+        s.jump_ticks = r.u32()?;
+        let mut v = [0.0f32; 12];
+        for x in &mut v {
+            *x = r.f()?;
+        }
+        [s.flip_time, s.air_time, s.air_time_since_jump, s.boost, s.handbrake_val, s.supersonic_grace_timer, s.time_since_boosted, s.boosting_time, s.auto_flip_timer, s.auto_flip_torque_scale, s.bump_cooldown_timer, s.demo_respawn_timer] = v;
+        let victim = r.u32()?;
+        s.bump_cooldown_victim = (victim != u32::MAX).then_some(victim as usize);
+        let (has_hit, hit) = (r.b()?, r.u64()?);
+        s.last_extra_hit_tick = has_hit.then_some(hit);
+        let mut wheels = [false; 4];
+        for x in &mut wheels {
+            *x = r.b()?;
+        }
+        s.set_contact_flags(f[10], wheels);
+        s.set_prev_controls(r.ctl()?);
+        Some(s)
+    }
+
+    /// Trainer: one snapshot frame payload (state of every car, ball, pads, the step's controls and `obs`).
+    #[must_use]
+    pub fn encode_snap(kind: Kind, arena: &Arena, car: usize, obs: &[Vec<f32>]) -> Vec<u8> {
+        let mut w = W(Vec::with_capacity(512 + obs.len() * obs.first().map_or(0, Vec::len) * 4));
+        let n = arena.num_cars();
+        w.u8(SNAP);
+        w.u8(VERSION);
+        w.u8(match kind {
+            Kind::Entry { held: false } => 0,
+            Kind::Entry { held: true } => 1,
+            Kind::Link => 2,
+            Kind::Plan => 3,
+        });
+        w.u8(car as u8);
+        w.u8(n as u8);
+        w.ctl(arena.get_car_controls(car));
+        let b = arena.get_ball_state();
+        w.v3(b.phys.pos);
+        w.m3(b.phys.rot_mat);
+        w.v3(b.phys.vel);
+        w.v3(b.phys.ang_vel);
+        w.b(b.activation_state == ActivationState::Sleeping);
+        w.f(b.deactivation_time);
+        let np = arena.num_boost_pads();
+        w.u16(np as u16);
+        (0..np).for_each(|i| w.f(arena.get_boost_pad_state(i).cooldown));
+        for i in 0..n {
+            w.u8(arena.get_car_info(i).team as u8);
+            w.ctl(arena.get_car_controls(i));
+            put_car(&mut w, arena.get_car_state(i));
+        }
+        put_rows(&mut w, obs);
+        w.0
+    }
+
+    /// A decoded snapshot (teacher side).
+    pub struct WireSnap {
+        pub kind: Kind,
+        pub car: usize,
+        pub base: CarControls,
+        pub ball: BallState,
+        pub pads: Vec<f32>,
+        pub cars: Vec<(u8, CarControls, CarState)>,
+        pub obs: Vec<Vec<f32>>,
+    }
+
+    impl WireSnap {
+        #[must_use]
+        pub fn per_team(&self) -> usize {
+            (self.cars.len() / 2).clamp(1, 3)
+        }
+    }
+
+    #[must_use]
+    pub fn decode_snap(buf: &[u8]) -> Option<WireSnap> {
+        let mut r = R(buf, 0);
+        if r.u8()? != SNAP || r.u8()? != VERSION {
+            return None;
+        }
+        let kind = match r.u8()? {
+            0 => Kind::Entry { held: false },
+            1 => Kind::Entry { held: true },
+            2 => Kind::Link,
+            3 => Kind::Plan,
+            _ => return None,
+        };
+        let (car, n) = (usize::from(r.u8()?), usize::from(r.u8()?));
+        if !(2..=6).contains(&n) || car >= n {
+            return None;
+        }
+        let base = r.ctl()?;
+        let mut ball = BallState::DEFAULT;
+        ball.phys.pos = r.v3()?;
+        ball.phys.rot_mat = r.m3()?;
+        ball.phys.vel = r.v3()?;
+        ball.phys.ang_vel = r.v3()?;
+        ball.activation_state = if r.b()? { ActivationState::Sleeping } else { ActivationState::Active };
+        ball.deactivation_time = r.f()?;
+        let np = usize::from(r.u16()?);
+        let pads = (0..np).map(|_| r.f()).collect::<Option<Vec<_>>>()?;
+        let mut cars = Vec::with_capacity(n);
+        for _ in 0..n {
+            let team = r.u8()?;
+            let ctl = r.ctl()?;
+            let mut st = get_car(&mut r)?;
+            st.controls = ctl;
+            cars.push((team, ctl, st));
+        }
+        let obs = r.rows()?;
+        (r.done() && obs.len() == n).then_some(WireSnap { kind, car, base, ball, pads, cars, obs })
+    }
+
+    /// Teacher: writes a decoded snapshot into an arena with the same cars (count and teams). False = shape mismatch.
+    pub fn apply(w: &WireSnap, arena: &mut Arena) -> bool {
+        if arena.num_cars() != w.cars.len() || arena.num_boost_pads() != w.pads.len() {
+            return false;
+        }
+        if (0..w.cars.len()).any(|i| arena.get_car_info(i).team as u8 != w.cars[i].0) {
+            return false;
+        }
+        arena.set_ball_state(w.ball);
+        for (i, &cd) in w.pads.iter().enumerate() {
+            arena.set_boost_pad_state(i, BoostPadState { cooldown: cd });
+        }
+        for (i, (_, ctl, st)) in w.cars.iter().enumerate() {
+            arena.set_car_state_full(i, *st);
+            arena.set_car_controls(i, *ctl);
+        }
+        true
+    }
+
+    #[must_use]
+    pub fn encode_label(stream: u8, act: usize, obs: &[f32]) -> Vec<u8> {
+        let mut w = W(Vec::with_capacity(12 + obs.len() * 4));
+        w.u8(LABEL);
+        w.u8(VERSION);
+        w.u8(stream);
+        w.u16(act as u16);
+        w.u32(obs.len() as u32);
+        obs.iter().for_each(|&x| w.f(x));
+        w.0
+    }
+
+    /// (stream, action, obs row); None on a malformed frame, an action outside the table or a non-finite obs.
+    #[must_use]
+    pub fn decode_label(buf: &[u8]) -> Option<(u8, usize, Vec<f32>)> {
+        let mut r = R(buf, 0);
+        if r.u8()? != LABEL || r.u8()? != VERSION {
+            return None;
+        }
+        let (stream, act, width) = (r.u8()?, usize::from(r.u16()?), r.u32()? as usize);
+        if stream > 1 || act >= N_ACTIONS || width * 4 > MAX_FRAME {
+            return None;
+        }
+        let obs = (0..width).map(|_| r.f().filter(|x| x.is_finite())).collect::<Option<Vec<_>>>()?;
+        r.done().then_some((stream, act, obs))
+    }
+
+    pub fn write_frame(s: &mut impl Write, payload: &[u8]) -> std::io::Result<()> {
+        let mut buf = Vec::with_capacity(4 + payload.len());
+        buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        buf.extend_from_slice(payload);
+        s.write_all(&buf)
+    }
+
+    pub fn read_frame(s: &mut impl Read) -> std::io::Result<Vec<u8>> {
+        let mut len = [0u8; 4];
+        s.read_exact(&mut len)?;
+        let n = u32::from_le_bytes(len) as usize;
+        if n > MAX_FRAME {
+            return Err(std::io::Error::other(format!("frame of {n} bytes > {MAX_FRAME}")));
+        }
+        let mut buf = vec![0u8; n];
+        s.read_exact(&mut buf)?;
+        Ok(buf)
+    }
+
+    /// Trainer: connects (retrying every second, so the teacher may start before or after the trainer), writes queued
+    /// snapshot frames and pushes the labels a reader thread gets back into the ring. Only this thread and its reader
+    /// block on the socket; the collect loop only ever try_sends into `rx`'s bounded queue.
+    pub fn client(path: &str, rx: &Receiver<Vec<u8>>, hub: &'static Hub) {
+        let mut logged = false;
+        loop {
+            let mut s = match UnixStream::connect(path) {
+                Ok(s) => s,
+                Err(e) => {
+                    if !logged {
+                        println!("DISTILL ipc: waiting for the teacher at {path} ({e})");
+                        logged = true;
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    continue;
+                }
+            };
+            println!("DISTILL ipc: connected to {path}");
+            logged = false;
+            hub.ipc_up.store(true, Relaxed);
+            if let Ok(mut rd) = s.try_clone() {
+                std::thread::Builder::new()
+                    .name("distill-ipc-rx".into())
+                    .spawn(move || {
+                        while let Ok(f) = read_frame(&mut rd) {
+                            match decode_label(&f) {
+                                Some((stream, act, obs)) if obs.len() == crate::obs::obs_size() => hub.push_label(stream, obs, act),
+                                _ => eprintln!("DISTILL ipc: bad label frame ({} bytes) dropped", f.len()),
+                            }
+                        }
+                    })
+                    .expect("spawn ipc reader");
+            }
+            loop {
+                let Ok(m) = rx.recv() else { return };
+                if write_frame(&mut s, &m).is_err() {
+                    break;
+                }
+            }
+            hub.ipc_up.store(false, Relaxed);
+            let _ = s.shutdown(std::net::Shutdown::Both);
+            println!("DISTILL ipc: teacher connection lost; reconnecting");
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
+
+    /// Teacher process: listens on `path` (a stale socket file from an earlier teacher is replaced; any other file is
+    /// refused), serves one trainer connection at a time (the launcher restarts the trainer every 100M-step chunk) and
+    /// feeds decoded snapshots to the hub's teacher threads; labels go back through `hub.label_out`.
+    pub fn serve(hub: &'static Hub, path: &str, template: &dyn Fn(usize) -> Arena) {
+        use std::os::unix::fs::FileTypeExt;
+        if let Ok(m) = std::fs::symlink_metadata(path) {
+            assert!(m.file_type().is_socket(), "{path} exists and is not a socket; refusing to replace it");
+            std::fs::remove_file(path).expect("remove stale teacher socket");
+        }
+        let l = UnixListener::bind(path).unwrap_or_else(|e| panic!("bind {path}: {e}"));
+        println!("DISTILL teacher listening on {path}");
+        let mut tmpl: [Option<Arena>; 4] = Default::default();
+        for conn in l.incoming() {
+            let Ok(mut s) = conn else { continue };
+            println!("DISTILL teacher: trainer connected");
+            *hub.label_out.lock().expect("label_out") = s.try_clone().ok();
+            let mut bad = 0u64;
+            while let Ok(f) = read_frame(&mut s) {
+                let Some(w) = decode_snap(&f).filter(|w| w.obs.iter().all(|o| o.len() == crate::obs::obs_size())) else {
+                    bad += 1;
+                    if bad.is_power_of_two() {
+                        eprintln!("DISTILL teacher: {bad} bad snapshot frames dropped");
+                    }
+                    continue;
+                };
+                let per = w.per_team();
+                let t = tmpl[per].get_or_insert_with(|| template(per));
+                hub.submit_wire(w, t);
+            }
+            *hub.label_out.lock().expect("label_out") = None;
+            println!("DISTILL teacher: trainer disconnected");
         }
     }
 }
@@ -602,5 +1134,67 @@ mod tests {
             flipped += usize::from(ra.0);
         }
         assert!(flipped > 0, "the link seed must allow a link dodge");
+    }
+    #[test]
+    fn aux_share_and_cap_hit_rate_are_per_batch_means() {
+        let (tx, rx) = sync_channel(1);
+        let (ta, ra) = sync_channel(1);
+        let h = Hub { cfg: DistillCfg::default(), tx: [tx, ta], rx: [Mutex::new(Some(rx)), Mutex::new(Some(ra))], pool: Default::default(), ring: Mutex::new(Ring::new(4)), rng: Mutex::new(SmallRng::seed_from_u64(0)), offered: Default::default(), dropped: Default::default(), searched: Default::default(), labels: Default::default(), learn: Mutex::new([0.0; 8]), last_report: Mutex::new((std::time::Instant::now(), 0)), ipc_tx: None, ipc_up: AtomicBool::new(false), teacher: false, label_out: Mutex::new(None) };
+        // three capped mini-batches (w x CE = 0.1 x mag) and one at the base weight
+        for (ce, mag) in [(15.0f32, 0.6f32), (16.0, 0.6), (15.0, 0.6), (0.5, 0.6)] {
+            let w = h.weight(ce, 0.0, mag);
+            h.record(ce, w, 0.0, 0.0, mag);
+        }
+        let r: std::collections::HashMap<String, f64> = h.report().into_iter().collect();
+        assert!((r["Distill/cap_hit_rate"] - 0.75).abs() < 1e-9, "{r:?}");
+        assert!(r["Distill/aux_share"] <= 0.10 + 1e-6, "aux share {} must respect the cap", r["Distill/aux_share"]);
+    }
+
+    #[test]
+    fn in_process_teachers_refused_on_cuda() {
+        let on = DistillCfg { enabled: true, ..DistillCfg::default() };
+        assert!(check_mode(&on, true).is_err(), "in-process on CUDA must be refused");
+        assert!(check_mode(&on, false).is_ok());
+        assert!(check_mode(&DistillCfg { ipc: "/tmp/x.sock".into(), ..on.clone() }, true).is_ok(), "IPC mode is fine on CUDA");
+        assert!(check_mode(&DistillCfg::default(), true).is_ok(), "disabled = nothing to refuse");
+    }
+
+    #[test]
+    fn label_frames_round_trip_and_reject_garbage() {
+        let obs: Vec<f32> = (0..7).map(|k| k as f32 * 0.5).collect();
+        let f = ipc::encode_label(STREAM_PLANNER, 42, &obs);
+        assert_eq!(ipc::decode_label(&f), Some((STREAM_PLANNER, 42, obs.clone())));
+        assert!(ipc::decode_label(&ipc::encode_label(STREAM_CHAIN, N_ACTIONS, &obs)).is_none(), "action out of range");
+        assert!(ipc::decode_label(&ipc::encode_label(STREAM_CHAIN, 1, &[f32::NAN])).is_none(), "non-finite obs");
+        assert!(ipc::decode_label(&f[..f.len() - 1]).is_none(), "truncated");
+        let mut cur = std::io::Cursor::new(Vec::new());
+        ipc::write_frame(&mut cur, &f).expect("write");
+        cur.set_position(0);
+        assert_eq!(ipc::read_frame(&mut cur).expect("read"), f);
+        let mut big = std::io::Cursor::new(((ipc::MAX_FRAME + 1) as u32).to_le_bytes().to_vec());
+        assert!(ipc::read_frame(&mut big).is_err(), "oversized frame refused");
+    }
+
+    /// Planner / teacher scratch envs (CaptureState::off) never offer a snapshot, even with capture on and every gate
+    /// passing; the same state with off = false does.
+    #[test]
+    fn capture_skips_scratch_envs() {
+        use crate::setters::{SetterKind, WeightedSetter};
+        use rlgymppo::rlgym::rocketsim::init;
+        let _ = init(concat!(env!("CARGO_MANIFEST_DIR"), "/../collision_meshes"), true);
+        let hub = install(DistillCfg { enabled: true, p_planner: 1.0, p_chain: 1.0, queue: 64, ..DistillCfg::default() });
+        let mix = vec![WeightedSetter { opp_weights: Default::default(), mode_weights: Default::default(), weight: 1.0, kind: SetterKind::Kickoff }];
+        let mut env = crate::env::create_env_sized(&crate::rewards::RewardConfig::default(), &mix, 1);
+        env.reset();
+        let st = env.current_state();
+        let mut rng = SmallRng::seed_from_u64(3);
+        let offered = || hub.offered[1].load(Relaxed);
+        let mut cs = CaptureState { off: true, ..CaptureState::default() };
+        let before = offered();
+        capture(&env.arena, &st, "kickoff", false, &mut cs, &mut rng);
+        assert_eq!(offered(), before, "scratch env captured");
+        cs.off = false;
+        capture(&env.arena, &st, "kickoff", false, &mut cs, &mut rng);
+        assert!(offered() > before, "kickoff state with p_planner 1 must offer");
     }
 }
