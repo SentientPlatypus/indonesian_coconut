@@ -51,6 +51,24 @@ pub const LAST_DECISION: usize = 24;
 /// z ceiling for the floor pose / pop-off.
 pub const POP_Z: f32 = 40.0;
 
+/// Variant toggles (env, read once; defaults = the 2026-12-10 baseline). CHAIN_SEARCH_DRIVE=1: while waiting for the
+/// press the policy's throttle / steer / boost / handbrake drive (rolled out and executed) instead of Stage 0's coast.
+/// CHAIN_SEARCH_ZALL=1: z <= 40 is rejected on every tick of the rollout (also after the dodge landed).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Opts {
+    pub drive: bool,
+    pub zall: bool,
+}
+
+#[must_use]
+pub fn opts() -> Opts {
+    static O: std::sync::OnceLock<Opts> = std::sync::OnceLock::new();
+    *O.get_or_init(|| {
+        let on = |k: &str| std::env::var(k).is_ok_and(|v| v == "1");
+        Opts { drive: on("CHAIN_SEARCH_DRIVE"), zall: on("CHAIN_SEARCH_ZALL") }
+    })
+}
+
 /// One link candidate: press after `delay` ticks, dodge direction index into [`DIRS`], wait roll index into [`ROLLS`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cand {
@@ -87,14 +105,25 @@ pub fn wait_ctl(roll: f32) -> CarControls {
     CarControls { throttle: 0.0, handbrake: true, roll, ..CarControls::DEFAULT }
 }
 
-/// Controls on tick `t` (counted from the decision) of a link candidate.
+/// The neutral drive part of a link candidate's controls: Stage 0's coast, or (CHAIN_SEARCH_DRIVE=1) the policy's
+/// throttle / steer / boost / handbrake held from the decision.
 #[must_use]
-pub fn cand_ctl(c: Cand, t: usize) -> CarControls {
+fn drive_ctl(base: &CarControls) -> CarControls {
+    if opts().drive {
+        CarControls { throttle: base.throttle, steer: base.steer, boost: base.boost, handbrake: base.handbrake, ..CarControls::DEFAULT }
+    } else {
+        wait_ctl(0.0)
+    }
+}
+
+/// Controls on tick t (counted from the decision) of a link candidate; base = the policy's controls at the decision.
+#[must_use]
+pub fn cand_ctl(c: Cand, t: usize, base: &CarControls) -> CarControls {
     let (pitch, roll) = DIRS[c.dir];
     if t < c.delay {
-        wait_ctl(ROLLS[c.roll])
+        CarControls { roll: ROLLS[c.roll], ..drive_ctl(base) }
     } else {
-        CarControls { jump: t == c.delay, pitch, roll, ..wait_ctl(0.0) }
+        CarControls { jump: t == c.delay, pitch, roll, ..drive_ctl(base) }
     }
 }
 
@@ -116,10 +145,11 @@ struct Outcome {
 }
 
 /// Continues a link candidate on `a` (already advanced `from` ticks, nothing rejected so far) to the horizon.
-fn finish(a: &mut Arena, car: usize, c: Cand, from: usize, mut truth: Truth, u: Vec3A, v0: f32) -> Option<Outcome> {
+fn finish(a: &mut Arena, car: usize, c: Cand, base: &CarControls, from: usize, mut truth: Truth, u: Vec3A, v0: f32) -> Option<Outcome> {
     let (mut start, mut land): (Option<usize>, Option<usize>) = (None, None);
+    let zall = opts().zall;
     for t in from..HORIZON {
-        a.set_car_controls(car, cand_ctl(c, t));
+        a.set_car_controls(car, cand_ctl(c, t, base));
         a.step_tick();
         let st = a.get_car_state(car);
         let (s, l) = truth.tick(st);
@@ -132,7 +162,7 @@ fn finish(a: &mut Arena, car: usize, c: Cand, from: usize, mut truth: Truth, u: 
         if l && start.is_some() && land.is_none() {
             land = Some(t);
         }
-        if land.is_none() && st.phys.pos.z > POP_Z {
+        if (zall || land.is_none()) && st.phys.pos.z > POP_Z {
             return None; // pop-off
         }
     }
@@ -148,10 +178,10 @@ fn finish(a: &mut Arena, car: usize, c: Cand, from: usize, mut truth: Truth, u: 
 
 /// One (roll, delay) task: wait `delay` ticks with that roll on `a` (a copy of the root), then branch every direction
 /// on `b` (re-copied from `a` per direction).
-fn task(a: &mut Arena, b: &mut Arena, car: usize, roll: usize, delay: usize, u: Vec3A, v0: f32) -> Vec<(Cand, Option<Outcome>)> {
+fn task(a: &mut Arena, b: &mut Arena, car: usize, base: &CarControls, roll: usize, delay: usize, u: Vec3A, v0: f32) -> Vec<(Cand, Option<Outcome>)> {
     let mut truth = Truth::new(a.get_car_state(car), false);
     for _ in 0..delay {
-        a.set_car_controls(car, wait_ctl(ROLLS[roll]));
+        a.set_car_controls(car, CarControls { roll: ROLLS[roll], ..drive_ctl(base) });
         a.step_tick();
         let st = a.get_car_state(car);
         truth.tick(st);
@@ -163,7 +193,7 @@ fn task(a: &mut Arena, b: &mut Arena, car: usize, roll: usize, delay: usize, u: 
         .map(|dir| {
             let c = Cand { delay, dir, roll };
             b.copy_state_from(a);
-            (c, finish(b, car, c, delay, truth, u, v0))
+            (c, finish(b, car, c, base, delay, truth, u, v0))
         })
         .collect()
 }
@@ -216,7 +246,7 @@ pub fn plan(root: &Arena, car: usize, hold: CarControls, max_delay: usize, pool:
     hold_arena.copy_state_from(root);
     let (outs, keep): (Vec<Vec<(Cand, Option<Outcome>)>>, f32) = pool.install(|| {
         rayon::join(
-            || tasks[..jobs.len()].par_iter_mut().zip(jobs.par_iter()).map(|((a, b), &(roll, delay))| task(a, b, car, roll, delay, u, v0)).collect(),
+            || tasks[..jobs.len()].par_iter_mut().zip(jobs.par_iter()).map(|((a, b), &(roll, delay))| task(a, b, car, &hold, roll, delay, u, v0)).collect(),
             || hold_score(hold_arena, car, hold, u, v0),
         )
     });
@@ -228,6 +258,285 @@ pub fn plan(root: &Arena, car: usize, hold: CarControls, max_delay: usize, pool:
         best.n_rearmed += usize::from(o.rearmed);
         if o.score > best.score {
             (best.link, best.score) = (Some(c), o.score);
+        }
+    }
+    best
+}
+
+// ---- pre-landing air-roll search (Emmett 2026-12-10): in the last ~0.3 s of a dash dodge's descent, search roll / pitch
+// inputs so the car touches down in Titan's link pose, then the chain search takes over at the armed landing.
+
+/// Air-roll / pitch input levels searched (each axis).
+pub const AIR_AXES: [f32; 5] = [-1.0, -0.5, 0.0, 0.5, 1.0];
+/// Ticks the (roll, pitch) input is held before it is released to zero.
+pub const AIR_HOLDS: [usize; 6] = [4, 8, 12, 16, 24, 32];
+/// Rollout length, and ticks after the landing at which the pose is scored (the car rocks onto two wheels).
+pub const AIR_HORIZON: usize = 64;
+pub const AIR_SETTLE: usize = 8;
+/// Decision cadence (ticks) while the trigger holds.
+pub const AIR_EVERY: usize = 4;
+/// Trigger: z below this, falling, dodge flipped within AIR_FLIP_TIME seconds (a landing later than the wavedash
+/// window after the dodge is not an armed landing, so there is nothing to hand off).
+pub const AIR_Z: f32 = 150.0;
+pub const AIR_FLIP_TIME: f32 = 0.30;
+/// Titan's link pose: |roll| and pitch (degrees; negative = nose down).
+pub const TITAN_ROLL: f32 = 17.5;
+pub const TITAN_PITCH: f32 = -8.0;
+
+/// One air candidate: hold (roll, pitch) = (AIR_AXES[roll], AIR_AXES[pitch]) for AIR_HOLDS[hold] ticks, then zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AirCand {
+    pub roll: usize,
+    pub pitch: usize,
+    pub hold: usize,
+}
+
+/// An air decision. cand None = keep the policy's controls. score / noop: pose score of the best candidate / of keeping.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AirPlan {
+    pub cand: Option<AirCand>,
+    pub score: f32,
+    pub noop: f32,
+    pub n_cands: usize,
+}
+
+/// Controls on tick t of an air candidate: the policy's drive inputs, no jump, no yaw.
+#[must_use]
+pub fn air_ctl(c: AirCand, t: usize, base: &CarControls) -> CarControls {
+    let on = t < AIR_HOLDS[c.hold];
+    CarControls {
+        pitch: if on { AIR_AXES[c.pitch] } else { 0.0 },
+        roll: if on { AIR_AXES[c.roll] } else { 0.0 },
+        yaw: 0.0,
+        jump: false,
+        ..*base
+    }
+}
+
+/// The air search runs while the car is in the descent of a recent dodge.
+#[must_use]
+pub fn air_trigger(st: &CarState) -> bool {
+    wheels(st) == 0 && st.phys.pos.z < AIR_Z && st.phys.vel.z < 0.0 && st.has_flipped && st.flip_time <= AIR_FLIP_TIME && !st.is_demoed
+}
+
+/// (|roll|, pitch) in degrees (pitch negative = nose down).
+#[must_use]
+pub fn pose_deg(st: &CarState) -> (f32, f32) {
+    let m = &st.phys.rot_mat;
+    (m.y_axis.z.atan2(m.z_axis.z).to_degrees().abs(), m.x_axis.z.clamp(-1.0, 1.0).asin().to_degrees())
+}
+
+/// Titan-pose score (<= 0, 0 = exact): squared roll / pitch error in tolerance units, -6 each for not being on exactly
+/// two wheels and for no flip.
+#[must_use]
+pub fn pose_score(st: &CarState) -> f32 {
+    let (roll, pitch) = pose_deg(st);
+    let (er, ep) = ((roll - TITAN_ROLL) / 6.0, (pitch - TITAN_PITCH) / 4.0);
+    -(er * er + ep * ep) - if wheels(st) == 2 { 0.0 } else { 6.0 } - if flip_ready(st) { 0.0 } else { 6.0 }
+}
+
+/// Does this pose count as Titan's (|roll| 10-25, nose down 2-14 degrees, two wheels, flip available)?
+#[must_use]
+pub fn pose_ok(st: &CarState) -> bool {
+    let (roll, pitch) = pose_deg(st);
+    wheels(st) == 2 && flip_ready(st) && (10.0..=25.0).contains(&roll) && (-14.0..=-2.0).contains(&pitch)
+}
+
+/// Rolls one air candidate (None = keep base) on a (state-copied) arena; pose score AIR_SETTLE ticks after the landing,
+/// -1000 if it does not land inside AIR_HORIZON.
+fn air_rollout(a: &mut Arena, car: usize, c: Option<AirCand>, base: &CarControls) -> f32 {
+    let mut truth = Truth::new(a.get_car_state(car), true);
+    let mut land: Option<usize> = None;
+    for t in 0..AIR_HORIZON {
+        let ctl = c.map_or(CarControls { jump: false, ..*base }, |c| air_ctl(c, t, base));
+        a.set_car_controls(car, ctl);
+        a.step_tick();
+        let st = a.get_car_state(car);
+        if land.is_none() && truth.tick(st).1 {
+            land = Some(t);
+        }
+        if land.is_some_and(|l| t == l + AIR_SETTLE) {
+            return pose_score(st);
+        }
+    }
+    -1000.0
+}
+
+/// Searches one air decision for car on copies of root (every other car holds its current controls); candidates are
+/// chunked over scratch arenas on pool. Ties keep the policy. The result does not depend on the pool size.
+#[must_use]
+pub fn plan_air(root: &Arena, car: usize, base: CarControls, pool: &rayon::ThreadPool, scratch: &mut Scratch) -> AirPlan {
+    let cands: Vec<AirCand> = (0..AIR_AXES.len())
+        .flat_map(|roll| (0..AIR_AXES.len()).flat_map(move |pitch| (0..AIR_HOLDS.len()).map(move |hold| AirCand { roll, pitch, hold })))
+        .collect();
+    let per = cands.len().div_ceil(pool.current_num_threads().max(1) * 2);
+    let chunks: Vec<&[AirCand]> = cands.chunks(per).collect();
+    scratch.fit(root, chunks.len());
+    let Scratch { tasks, .. } = scratch;
+    // Arena is Send but not Sync: the root is read here, on the caller's thread; a = pristine copy, b = rollout arena.
+    for (a, _) in tasks.iter_mut().take(chunks.len()) {
+        a.copy_state_from(root);
+    }
+    let scored: Vec<(Option<AirCand>, f32)> = pool.install(|| {
+        tasks[..chunks.len()]
+            .par_iter_mut()
+            .zip(chunks.par_iter())
+            .flat_map_iter(|((a, b), ch)| {
+                ch.iter()
+                    .map(|&c| {
+                        b.copy_state_from(a);
+                        (Some(c), air_rollout(b, car, Some(c), &base))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    });
+    let (a, b) = &mut tasks[0];
+    b.copy_state_from(a);
+    let noop = air_rollout(b, car, None, &base);
+    let mut best = AirPlan { cand: None, score: noop, noop, n_cands: scored.len() };
+    for (c, sc) in scored {
+        if sc > best.score {
+            (best.cand, best.score) = (c, sc);
+        }
+    }
+    best
+}
+
+// ---- entry-dash search (Emmett 2026-12-10, primary landing variant): when the policy starts a dash (the V2 macro's jump
+// release, i.e. a dodge intent right after a floor jump), search the dodge's direction and its timing on the way down so
+// the car touches down softly in Titan's pose (Chiefs: |roll| ~15, roll rate ~4 rad/s with the dodge torque's sign,
+// vz ~ 0, two wheels, flip available), then the armed landing opens the normal chain-search window.
+
+/// Dodge press delays (ticks after the decision tick). Delay 0 is the policy's own fresh press; when the V2 macro is
+/// releasing jump (held = true: jump was held the tick before) a press at delay 0 has no edge and does not dodge.
+pub const ENTRY_DELAYS: [usize; 13] = [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24];
+/// Rollout length: the latest press (24) + the wavedash window (30) + settle + margin.
+pub const ENTRY_HORIZON: usize = 72;
+/// The pose is scored this many ticks after the landing (the car is still in the flip, rocking onto two wheels).
+pub const ENTRY_SETTLE: usize = 2;
+/// Titan's touchdown targets (Chiefs, titan_chain_entry_landing.md): |roll| deg, |roll rate| rad/s; vz target 0 uu/s.
+pub const ENTRY_ROLL: f32 = 15.0;
+pub const ENTRY_RATE: f32 = 4.0;
+
+/// One entry candidate: press the dodge after delay ENTRY_DELAYS[delay] ticks in direction DIRS[dir].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EntryCand {
+    pub delay: usize,
+    pub dir: usize,
+}
+
+/// An entry decision. cand None = keep the policy's dash. score / noop: pose score of the best candidate / of the policy's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EntryPlan {
+    pub cand: Option<EntryCand>,
+    pub score: f32,
+    pub noop: f32,
+    pub n_cands: usize,
+    /// Candidates that landed armed (within the wavedash window of the dodge).
+    pub n_armed: usize,
+}
+
+/// The policy's drive inputs (no jump, no rotation).
+fn policy_drive(base: &CarControls) -> CarControls {
+    CarControls { throttle: base.throttle, steer: base.steer, boost: base.boost, handbrake: base.handbrake, ..CarControls::DEFAULT }
+}
+
+/// Controls on tick t of an entry candidate: jump released, a press + direction at the delay, then drive only.
+#[must_use]
+pub fn entry_ctl(c: EntryCand, t: usize, base: &CarControls) -> CarControls {
+    let d = policy_drive(base);
+    if t == ENTRY_DELAYS[c.delay] {
+        let (pitch, roll) = DIRS[c.dir];
+        CarControls { jump: true, pitch, roll, ..d }
+    } else {
+        d
+    }
+}
+
+/// The policy's own dash: its controls held for the 8-tick step (jump released on the first tick when it was held, as
+/// the V2 macro does), then drive only (shortcut: the policy's later steps are unknown; upgrade by rolling the policy).
+fn entry_noop_ctl(t: usize, base: &CarControls, held: bool) -> CarControls {
+    match t {
+        0 => CarControls { jump: base.jump && !held, ..*base },
+        1..=7 => *base,
+        _ => policy_drive(base),
+    }
+}
+
+/// Touchdown score (<= 0, 0 = Titan's): squared |roll| / roll-rate / vz errors in tolerance units (the roll rate must have
+/// the dodge torque's sign), -6 for not exactly two wheels, -6 for no flip, -40 for an unarmed landing.
+#[must_use]
+pub fn entry_score(st: &CarState, vz_land: f32, torque_x: f32, armed: bool) -> f32 {
+    let (roll, _) = pose_deg(st);
+    let rate = st.phys.ang_vel.dot(st.phys.rot_mat.x_axis);
+    let rate_err = if torque_x.abs() < 0.1 { 3.0 } else { (rate * torque_x.signum() - ENTRY_RATE) / 1.5 };
+    let (er, ev) = ((roll - ENTRY_ROLL) / 6.0, vz_land / 60.0);
+    -(er * er + rate_err * rate_err + ev * ev)
+        - if wheels(st) == 2 { 0.0 } else { 6.0 }
+        - if flip_ready(st) { 0.0 } else { 6.0 }
+        - if armed { 0.0 } else { 40.0 }
+}
+
+/// Rolls one entry candidate (None = the policy's) on a state-copied arena. Returns (score, armed landing).
+fn entry_rollout(a: &mut Arena, car: usize, c: Option<EntryCand>, base: &CarControls, held: bool) -> (f32, bool) {
+    let mut truth = Truth::new(a.get_car_state(car), false);
+    let (mut start, mut land, mut vz, mut tq): (Option<usize>, Option<usize>, f32, f32) = (None, None, 0.0, 0.0);
+    for t in 0..ENTRY_HORIZON {
+        a.set_car_controls(car, c.map_or_else(|| entry_noop_ctl(t, base, held), |c| entry_ctl(c, t, base)));
+        a.step_tick();
+        let st = a.get_car_state(car);
+        let (s, l) = truth.tick(st);
+        if s && start.is_none() {
+            (start, tq) = (Some(t), st.flip_rel_torque.x);
+        }
+        if l && start.is_some() && land.is_none() {
+            (land, vz) = (Some(t), st.phys.vel.z);
+        }
+        if let (Some(l0), Some(s0)) = (land, start)
+            && t == l0 + ENTRY_SETTLE
+        {
+            let armed = l0 - s0 <= WAVEDASH;
+            return (entry_score(st, vz, tq, armed), armed);
+        }
+    }
+    (-1000.0, false)
+}
+
+/// Searches one entry decision for car on copies of root (the plan_air layout: candidates chunked over scratch arenas,
+/// ties keep the policy, independent of the pool size). base = the policy's controls at the decision, held = it held jump.
+#[must_use]
+pub fn plan_entry(root: &Arena, car: usize, base: CarControls, held: bool, pool: &rayon::ThreadPool, scratch: &mut Scratch) -> EntryPlan {
+    let cands: Vec<EntryCand> = (0..ENTRY_DELAYS.len()).flat_map(|delay| (0..DIRS.len()).map(move |dir| EntryCand { delay, dir })).collect();
+    let per = cands.len().div_ceil(pool.current_num_threads().max(1) * 2);
+    let chunks: Vec<&[EntryCand]> = cands.chunks(per).collect();
+    scratch.fit(root, chunks.len());
+    let Scratch { tasks, .. } = scratch;
+    for (a, _) in tasks.iter_mut().take(chunks.len()) {
+        a.copy_state_from(root);
+    }
+    let scored: Vec<(EntryCand, f32, bool)> = pool.install(|| {
+        tasks[..chunks.len()]
+            .par_iter_mut()
+            .zip(chunks.par_iter())
+            .flat_map_iter(|((a, b), ch)| {
+                ch.iter()
+                    .map(|&c| {
+                        b.copy_state_from(a);
+                        let (sc, armed) = entry_rollout(b, car, Some(c), &base, held);
+                        (c, sc, armed)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    });
+    let (a, b) = &mut tasks[0];
+    b.copy_state_from(a);
+    let (noop, _) = entry_rollout(b, car, None, &base, held);
+    let mut best = EntryPlan { cand: None, score: noop, noop, n_cands: scored.len(), n_armed: scored.iter().filter(|x| x.2).count() };
+    for (c, sc, _) in scored {
+        if sc > best.score {
+            (best.cand, best.score) = (Some(c), sc);
         }
     }
     best
@@ -245,6 +554,8 @@ pub struct Ctl {
     pressed: bool,
     /// Search presses in the current chain.
     pub chain: usize,
+    /// The policy's controls at the decision (the drive part of the candidate, CHAIN_SEARCH_DRIVE=1).
+    base: CarControls,
 }
 
 /// What the controller wants on a tick.
@@ -297,7 +608,7 @@ impl Ctl {
     #[must_use]
     pub fn want(&self, t: usize) -> Want {
         if let (Some((c, t0)), true) = (self.commit, self.pressed) {
-            return Want::Ctl(cand_ctl(c, t - t0));
+            return Want::Ctl(cand_ctl(c, t - t0, &self.base));
         }
         if let Some(w) = self.win {
             let age = t - w;
@@ -306,14 +617,14 @@ impl Ctl {
             }
         }
         match self.commit {
-            Some((c, t0)) => Want::Ctl(cand_ctl(c, t - t0)),
+            Some((c, t0)) => Want::Ctl(cand_ctl(c, t - t0, &self.base)),
             None => Want::Policy,
         }
     }
 
     /// Stores the decision taken at tick `t` (a don't-link plan drops any earlier commit).
-    pub fn decide(&mut self, t: usize, p: &Plan) {
-        self.commit = p.link.map(|c| (c, t));
+    pub fn decide(&mut self, t: usize, p: &Plan, base: CarControls) {
+        (self.commit, self.base) = (p.link.map(|c| (c, t)), base);
     }
 }
 
@@ -372,6 +683,23 @@ mod tests {
         assert_eq!(p1, p4);
         assert_eq!(p1.n_cands, 360);
         assert!(p1.n_valid > 0, "no valid link from a Titan link seed");
+    }
+
+    /// The entry timing is exact (press only at the delay, jump released before it) and the entry plan from a floor pose
+    /// sees all 104 candidates and is the same on 1 and 4 threads.
+    #[test]
+    fn entry_plan_is_exact_and_thread_independent() {
+        let c = EntryCand { delay: 2, dir: 1 };
+        let base = CarControls { jump: true, throttle: 1.0, ..CarControls::DEFAULT };
+        let jumps: Vec<usize> = (0..ENTRY_HORIZON).filter(|&t| entry_ctl(c, t, &base).jump).collect();
+        assert_eq!(jumps, vec![ENTRY_DELAYS[2]]);
+        assert!(!entry_noop_ctl(0, &base, true).jump && entry_noop_ctl(0, &base, false).jump && entry_noop_ctl(1, &base, true).jump && !entry_noop_ctl(8, &base, true).jump);
+        let (a, car) = arena_with_seed();
+        let pool = |n| rayon::ThreadPoolBuilder::new().num_threads(n).build().expect("pool");
+        let (mut s1, mut s4) = (Scratch::default(), Scratch::default());
+        let (p1, p4) = (plan_entry(&a, car, base, false, &pool(1), &mut s1), plan_entry(&a, car, base, false, &pool(4), &mut s4));
+        assert_eq!(p1, p4);
+        assert_eq!(p1.n_cands, ENTRY_DELAYS.len() * DIRS.len());
     }
 
     /// `cargo test --release ... chain_search::tests::clone_and_tick_cost -- --ignored --nocapture`: µs per arena clone

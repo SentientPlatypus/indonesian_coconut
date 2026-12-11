@@ -46,7 +46,7 @@ indococo_ppo_bot/
     expert.rs             FR5 scripted flip reset expert in the 90-action space (lookahead reset + dodge use)
     team.rs               TM1 team helpers: closest / last-back / double commit, TouchTracker (passes, double taps), step source
     team_setters.rs       TM1 setters: team_play, aerial_pass, backboard_double_tap, support-car placement
-    chain_search.rs       offline search-only chain-dash controller (state-copied rollouts over press delay x dodge direction x wait roll)
+    chain_search.rs       offline search-only chain-dash controller (state-copied rollouts over press delay x dodge direction x wait roll) + pre-landing air-roll search
     galactus.rs           Galactus (GigaLearn) port: GalactusOBS + ball prediction, DefaultAction, frozen net; league opponent
     bc_cli.rs             FR5 `curr` / `normal-obs` subcommands (included by bin/train.rs)
     rewards/
@@ -208,6 +208,29 @@ The A-link watcher (`experiments/v2g_alinks_watch.sh`, tmux `v2g_alinks`) follow
   1 thread, the same plan asserted). `policy` mode = the checkpoint alone on the same setups. Test:
   `chain_search::tests::clone_continues_bit_exact` (clone and state copy stay bit-identical through a dodge; plan on 1
   vs 4 threads equal); `clone_and_tick_cost` (ignored) prints clone / copy / tick us.
+  Variants (env, default off): `CHAIN_SEARCH_DRIVE=1` (the policy's throttle / steer / boost / handbrake held from
+  the decision drive the wait and the dodge, rolled out and executed, instead of Stage 0's coast), `CHAIN_SEARCH_ZALL=1`
+  (z <= 40 is a hard reject on every rollout tick, also after the landing), `CHAIN_SEARCH_ENTRY=1` (entry-dash search,
+  primary landing variant: when the V2 macro releases jump for a car, i.e. the policy starts a dash,
+  `plan_entry` state-copies the arena into 13 dodge press delays (1..25 ticks, jump released until then) x 8 dodge
+  directions + the policy's own dash, 72-tick rollouts, scores the touchdown (`entry_score`: |roll| 15, roll rate 4 rad/s
+  with the dodge torque's sign, vz 0, two wheels, flip available, landing armed = within 30 ticks of the dodge) 2 ticks
+  after the landing; the best candidate's controls are executed until the landing, then the chain search takes over; the
+  JSON `entry` block + `landing` block report decisions, moves and the touchdown vz / roll rate / roll), `CHAIN_SEARCH_AIR=1` (fallback, pre-landing
+  air-roll search: `chain_search::air_trigger` = airborne, z < 150, falling, dodge flipped <= 0.3 s ago; every 4 ticks
+  `plan_air` state-copies the arena into 150 (roll x pitch x hold) candidates + keep-policy, 64-tick rollouts, scores
+  `pose_score` = Titan link pose (|roll| 17.5, pitch -8, two wheels, flip available) 8 ticks after the landing; the
+  armed landing then opens the normal chain-search window; the JSON `air` block reports the pose-ok rate at every armed
+  landing + 8 ticks, with or without it).
+- *Critic gate, offline* (`indococo-train critic-gate <actor> <critic A> <critic B> <mode> <episodes> <workers> <out.csv>`,
+  `tools/critic_gate.py`, write-up `replay-analysis/search_research/critic_gate.md`): is a critic good enough to score a
+  state 1 s ahead? Data path: env loop (actor greedy + 3% random, deploy macro) in self-play (`selfplay-kickoff`,
+  `selfplay-default`) or the Galactus drill (`drill-musty` / `drill-double_tap`, seeds from the replay banks) ->
+  every Nth step both critics' values (`Net::forward` on the obs the actor sees) + ball / car state + the episode's
+  goal tick and team -> one CSV row per car-step -> `critic_gate.py` labels any window (goal for / against within
+  1.0 / 1.5 s, censored windows dropped), AUC with an episode bootstrap, ballistic-baseline AUC, calibration quintiles,
+  value separation, the drill danger check and real-seed outcomes. Read-only: no training, no weights written.
+  `critic_gate.py --selftest` checks the AUC code.
 - Training drills use `attacker = "playback"` (the port as attacker cut collection to 4-6k SPS); the mid-eval drill
   eval uses the port.
 
