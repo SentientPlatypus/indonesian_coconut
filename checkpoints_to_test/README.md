@@ -18,6 +18,14 @@ Headless evals use seed 424242, the air-time clamp on (as deployed), a fresh eng
 
 
 
+### v2i_76064M.bpk
+
+| | |
+|---|---|
+| Lineage | V2i peak-A-links checkpoint (`exp_V2i/checkpoints/1797042648`, 76063.7M steps, +601.2M from V2h 75,462.5M; 270-wide V2d inputs, dash macro + wheel obs on, async CPU search distillation with 10% aux cap). **Not promoted**: team_best stays TM13 62386.1M. Testing notes: [`v2i_76064M.md`](v2i_76064M.md). Copy into [`rlbot_indococo_ppo/weights/`](../rlbot_indococo_ppo/) and run either `bot.toml` (raw policy) or `bot_chain_search.toml` (live chain search on top). |
+| H2H | A-links eval at 76,063.7M (2,000 g vs TM13, no search): 1v1 **60.8%**, 2v2 **51.7%**, 3v3 **43.2%**, pooled A-links **0.0734 / car-min** (1v1 0.0813, 2v2 0.0733, 3v3 0.0699, mean chain len 1.046). Mid-eval vs V2d (104 g): 1v1 **47.1%**, 2v2 **45.2%**, 3v3 **31.1%**. |
+| md5 / sha256 | `24982bfee4801c4b7a388a709f3f1803` / `90e1ad08d29c6ca8a92f339677dc45d979194f0052076eeeca77ba2d8c3faf7b` |
+
 ### v2g2_79841M.bpk
 
 | | |
