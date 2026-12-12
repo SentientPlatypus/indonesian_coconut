@@ -733,6 +733,7 @@ impl RewardConfig {
             ("musty", w.musty, Box::new(Musty::new(self.musty.clone()))),
             ("chain_dash", w.chain_dash, {
                 crate::v2e::set_chain_reg_params(self.chain_dash.v2e_reg_target, self.chain_dash.v2e_reg_hard);
+                super::chain_dash::set_tick_metric_guards(&self.chain_dash);
                 Box::new(ChainDash::new(self.chain_dash.clone()))
             }),
             ("boost_waste", w.boost_waste, Box::new(BoostWaste::new(self.boost_waste.clone()))),
@@ -1611,5 +1612,27 @@ mod extends_tests {
         assert_eq!(c.weights.playmaking_bump, 660.0, "clearing credit 55% of goal 1200");
         assert_eq!(c.team.v2e_two_v_one_mult, 2.0);
         assert_eq!(c.team.spirit, vec![[0.0, 1.0]], "team spirit stays 1.0");
+    }
+
+    /// V2j TS6 reward: per-step continuous terms x0.75 (events unchanged), the V2j chain guards on, boost_waste exempt
+    /// from kickoffs until 2.5 s after the first touch, role / commit holds 8 -> 11 steps, V2h terms kept.
+    #[test]
+    fn v2j_ts6_reward_template() {
+        let c = RewardConfig::from_file(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/experiments/v2j_ts6.toml"))).expect("v2j_ts6.toml");
+        let h = RewardConfig::from_file(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/experiments/v2h.toml"))).expect("v2h.toml");
+        let (w, hw) = (&c.weights, &h.weights);
+        for (a, b) in [(w.vel_ball_to_goal, hw.vel_ball_to_goal), (w.speed_to_ball, hw.speed_to_ball), (w.last_man_goalside, hw.last_man_goalside), (w.double_commit, hw.double_commit), (w.teammate_spacing, hw.teammate_spacing), (w.support_role, hw.support_role), (w.tandem, hw.tandem)] {
+            assert!((a - 0.75 * b).abs() < 1e-9, "{a} vs 0.75 x {b}");
+        }
+        for (a, b) in [(w.goal, hw.goal), (w.touch, hw.touch), (w.demo, hw.demo), (w.chain_dash, hw.chain_dash), (w.boost_waste, hw.boost_waste), (w.possession, hw.possession)] {
+            assert_eq!(a, b);
+        }
+        let p = &c.chain_dash;
+        assert_eq!((p.v2j_min_up_z, p.v2j_max_z, p.v2j_min_gain, p.v2j_escape_speed, p.v2j_min_link_gap_s), (0.7, 40.0, 200.0, 2000.0, 0.08));
+        assert!(p.v2g2_tick_flip_rise_only && (p.v2e_no_dodge_cost - 0.75 * h.chain_dash.v2e_no_dodge_cost).abs() < 1e-12);
+        assert_eq!(p.v2e_wavedash_scale, h.chain_dash.v2e_wavedash_scale, "V2h entry pay kept");
+        assert_eq!((c.team.kickoff_exempt.clone(), c.team.kickoff_grace_s), (vec!["boost_waste".to_string()], 2.5));
+        assert_eq!((c.team.roles.as_ref().map(|r| r.hold), c.team.commit_order.as_ref().map(|r| r.hold)), (Some(11), Some(11)));
+        assert_eq!(c.team.roles.as_ref().map(|r| r.margin), h.team.roles.as_ref().map(|r| r.margin), "deep merge keeps the other role fields");
     }
 }

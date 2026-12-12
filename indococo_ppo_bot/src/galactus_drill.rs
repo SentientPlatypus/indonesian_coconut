@@ -116,6 +116,9 @@ pub struct GalactusDrill {
     /// (@@on_roof@@). 0 = off (V2g / V2g2).
     pub carry_goal_side: f64,
     pub carry_goal_side_dist: f32,
+    /// V2j kickoff drill: only a goal or `timeout_s` ends the episode (no save / clear end), so play goes on after the
+    /// first touch. false = V2g / V2h.
+    pub play_on: bool,
 }
 
 impl Default for GalactusDrill {
@@ -137,6 +140,7 @@ impl Default for GalactusDrill {
             goal_side_bonus: 30.0,
             carry_goal_side: 0.0,
             carry_goal_side_dist: 2000.0,
+            play_on: false,
         }
     }
 }
@@ -436,6 +440,11 @@ fn end_of(scored: bool, def_touch: bool, by: f32, vy: f32, start_side: f32, el: 
     }
 }
 
+/// [`end_of`] with the save / clear ends dropped for a `play_on` drill.
+fn drill_end(end: Option<End>, play_on: bool) -> Option<End> {
+    end.filter(|e| !play_on || !matches!(e, End::Save | End::Clear))
+}
+
 /// How a drill episode ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum End {
@@ -629,7 +638,7 @@ impl DrillEp {
                 self.carry_gs_steps += u32::from(any);
             }
         }
-        self.end = end_of(
+        self.end = drill_end(end_of(
             gs.is_ball_scored(),
             def_touch.is_some(),
             gs.ball.phys.pos.y * sign,
@@ -637,7 +646,7 @@ impl DrillEp {
             self.start_side,
             el,
             cfg.timeout_s,
-        );
+        ), cfg.play_on);
     }
 
     /// Terminal (save / clear; goals end through OnGoal).
@@ -979,6 +988,18 @@ mod tests {
     }
 
     #[test]
+    fn play_on_drops_save_and_clear_only() {
+        for e in [End::Save, End::Clear] {
+            assert_eq!(drill_end(Some(e), true), None);
+            assert_eq!(drill_end(Some(e), false), Some(e));
+        }
+        for e in [End::Goal { conceded: true }, End::Goal { conceded: false }, End::Timeout] {
+            assert_eq!(drill_end(Some(e), true), Some(e));
+        }
+        assert_eq!(drill_end(None, true), None);
+    }
+
+    #[test]
     fn episode_ends_on_goal_save_clear_or_timeout() {
         let e = |scored, touch, by, vy, el| end_of(scored, touch, by, vy, 2000.0, el, 4.0);
         assert_eq!(e(true, false, 5200.0, 0.0, 1.0), Some(End::Goal { conceded: true }));
@@ -1005,6 +1026,23 @@ mod tests {
             let t = flip_from_s(s).expect("musty seeds always get a flip");
             if s.event_type == "flip_reset" {
                 assert!((t + s.offset_s).abs() < 1e-6, "{}: reset at the event", s.key);
+            }
+        }
+    }
+
+    /// V2j kickoff bank: 5 kickoff spawns, ball at rest on the centre spot, both cars grounded with a flip, facing the
+    /// ball, ours the point reflection of Galactus's.
+    #[test]
+    fn kickoff_bank_parses() {
+        let b = parse_bank("kickoff", include_str!("../assets/galactus_drill/kickoff_seeds.csv"), include_str!("../assets/galactus_drill/kickoff_paths.csv"));
+        assert_eq!(b.seeds.len(), 5);
+        for s in &b.seeds {
+            assert!(s.ball.pos.x == 0.0 && s.ball.pos.y == 0.0 && s.ball.vel.length() == 0.0);
+            assert!(s.gal.on_ground && s.our.on_ground && s.gal.has_dodge && s.our.has_dodge);
+            assert!((s.our.body.pos + s.gal.body.pos).with_z(0.0).length() < 1e-3 && s.gal.body.pos.y < -2000.0);
+            for c in [&s.gal, &s.our] {
+                let f = quat_mat(c.quat).x_axis;
+                assert!(f.dot((s.ball.pos - c.body.pos).with_z(0.0).normalize()) > 0.99, "{} faces the ball", s.key);
             }
         }
     }

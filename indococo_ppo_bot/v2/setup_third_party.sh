@@ -104,6 +104,14 @@ if [[ ${V2I_DISTILL_PATCH:-1} == 1 && ! -e $T/indococo-ppo/.v2i_distill_patched 
   echo "indococo-ppo-v2i-distill.patch $(sha256sum "$P/indococo-ppo-v2i-distill.patch" | cut -c1-12)" > "$T/indococo-ppo/.v2i_distill_patched"
   echo "applied indococo-ppo-v2i-distill.patch"
 fi
+# V2j: car z and up.z appended to the V2e per-tick trace (V2eTickSnap / RgV2eSnap), for the chain reward's upright and
+# low-ceiling guards ([chain_dash] v2j_*). Needs the V2e patch; V2J_POSE_PATCH=0 skips it (the trace then reads z = up.z = 0,
+# so leave the v2j guards off on such a tree).
+if [[ ${V2E_PATCH:-1} == 1 && ${V2J_POSE_PATCH:-1} == 1 && ! -e $T/RocketGPU/.v2j_pose_patched ]]; then
+  ( cd "$T/RocketGPU" && patch -p1 --no-backup-if-mismatch < "$P/rocketgpu-v2j-pose.patch" ) || exit 1
+  echo "rocketgpu-v2j-pose.patch $(sha256sum "$P/rocketgpu-v2j-pose.patch" | cut -c1-12)" > "$T/RocketGPU/.v2j_pose_patched"
+  echo "applied rocketgpu-v2j-pose.patch"
+fi
 if [[ ! -e $T/rocketsim_cpu/Cargo.toml ]]; then
   cp -r "$B/vendor/rocketsim" "$T/rocketsim_cpu"
   python3 - "$T/rocketsim_cpu/Cargo.toml" <<'PY'

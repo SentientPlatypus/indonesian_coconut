@@ -1,0 +1,67 @@
+--- a/include/rocketgpu/detail/step/arena_geometry.hpp
++++ b/include/rocketgpu/detail/step/arena_geometry.hpp
+@@ -1553,6 +1553,9 @@
+     float hspeed = 0.0f;         // horizontal speed, uu/s
+     float boost = 0.0f;
+     float forward_speed = 0.0f;  // vel . forward (uu/s), for the toward-play gate
++    // V2j (appended): car z (uu) and up.z of this tick, for the chain reward's upright / low-ceiling guards.
++    float pos_z = 0.0f;
++    float up_z = 0.0f;
+ };
+ constexpr int kV2eRing = 8;
+ // V2f: the link trigger is armed for this many ticks after a dash landing (0.3 s at 120 Hz), the chain reward's
+--- a/include/rocketgpu/detail/step/env_step.hpp
++++ b/include/rocketgpu/detail/step/env_step.hpp
+@@ -7039,6 +7039,8 @@
+     s.boost = car.boost;
+     s.forward_speed =
+         car.vel.x * car.basis_forward.x + car.vel.y * car.basis_forward.y + car.vel.z * car.basis_forward.z;
++    s.pos_z = car.pos.z;
++    s.up_z = car.basis_up.z;
+     ++w.v2e_seq;
+     if (nworld == 0 && car.world_contact.has_contact) {
+         nsum = car.world_contact.contact_normal;
+--- a/rust/shim/shim.cpp
++++ b/rust/shim/shim.cpp
+@@ -1077,6 +1077,8 @@
+                 o.ring[t].hspeed = w.v2e_ring[t].hspeed;
+                 o.ring[t].boost = w.v2e_ring[t].boost;
+                 o.ring[t].forward_speed = w.v2e_ring[t].forward_speed;
++                o.ring[t].pos_z = w.v2e_ring[t].pos_z;
++                o.ring[t].up_z = w.v2e_ring[t].up_z;
+             }
+         }
+         result = static_cast<int>(m);
+--- a/rust/shim/shim.h
++++ b/rust/shim/shim.h
+@@ -104,6 +104,7 @@
+     uint8_t reported_has_flipped, demoed, wheel_contact, wheel_floor;
+     float flip_time, hspeed, boost;
+     float forward_speed;
++    float pos_z, up_z;  // V2j: car z (uu), up.z
+ };
+ struct RgV2eCar {
+     float susp_comp_uu[4];
+--- a/rust/src/ffi.rs
++++ b/rust/src/ffi.rs
+@@ -237,6 +237,9 @@
+     pub hspeed: f32,
+     pub boost: f32,
+     pub forward_speed: f32,
++    /// V2j: car z (uu) and up.z of the tick.
++    pub pos_z: f32,
++    pub up_z: f32,
+ }
+ 
+ /// V2e: per-car suspension compression (uu, 0 without contact), contact normal and the last 8 ticks.
+--- a/src/cpu_ispc/rg_types.isph
++++ b/src/cpu_ispc/rg_types.isph
+@@ -245,6 +245,8 @@
+     float hspeed;
+     float boost;
+     float forward_speed;
++    float pos_z;
++    float up_z;
+ };
+ 
+ struct WheelRuntimeState {

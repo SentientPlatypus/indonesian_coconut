@@ -94,6 +94,69 @@ pub struct ChainDashParams {
     /// 0 = off. Total per chain capped at `v2h_landing_cap`; not clawed back (shortcut: the guards are the check).
     pub v2h_landing_bonus: f64,
     pub v2h_landing_cap: f64,
+    /// V2j (Emmett / Chiefs 2026-12-12, after the TS4 scratch clip: popped side-dodges tumbling upside down to z 70-75
+    /// farmed the tick counters): hack-proof guards on the per-tick detectors (`step_v2e` pay and the `car_ticks`
+    /// metric). A touchdown (a dodge's floor landing, or the floor-pose dodge that settles a link) counts only if all hold;
+    /// a failed one is no wavedash, pays nothing and ends the chain. 0 = off for each.
+    /// * `v2j_min_up_z`: up.z at the touchdown above this (V2j 0.7).
+    /// * `v2j_max_z`: car z on every tick from the dodge through the touchdown at or below this (uu; V2j 40).
+    /// * `v2j_min_gain`: horizontal speed gained since the dodge start >= this (uu/s; V2j 200) ...
+    /// * `v2j_escape_speed`: ... or touchdown speed >= this (uu/s; V2j 2000), so near-supersonic upkeep links still count.
+    pub v2j_min_up_z: f64,
+    pub v2j_max_z: f64,
+    pub v2j_min_gain: f64,
+    pub v2j_escape_speed: f64,
+    /// V2j: a dodge that starts less than this (s) after the previous dodge start is never a chain link (V2j 0.08 = 10
+    /// ticks; Titan's link-to-link p10 is 0.10 s). Kills multi-tick chatter without clipping Titan-speed chains. 0 = off.
+    pub v2j_min_link_gap_s: f64,
+}
+
+impl ChainDashParams {
+    /// V2j: any hack-proof guard on.
+    fn v2j_on(&self) -> bool {
+        self.v2j_min_up_z > 0.0 || self.v2j_max_z > 0.0 || self.v2j_min_gain > 0.0 || self.v2j_min_link_gap_s > 0.0
+    }
+
+    /// V2j touchdown guard at tick `s`: upright, z held low since the dodge (`max_z` = highest z since the dodge start),
+    /// and a real speed gain (`gain` uu/s since the dodge start) or the supersonic escape. True when the guards are off.
+    fn v2j_touchdown_ok(&self, s: &TickSample, max_z: f64, gain: f64) -> bool {
+        (self.v2j_min_up_z <= 0.0 || s.up_z > self.v2j_min_up_z)
+            && (self.v2j_max_z <= 0.0 || max_z.max(s.pos_z) <= self.v2j_max_z)
+            && (self.v2j_min_gain <= 0.0
+                || gain >= self.v2j_min_gain
+                || (self.v2j_escape_speed > 0.0 && s.hspeed >= self.v2j_escape_speed))
+    }
+
+    /// V2j: a dodge at `tick` is far enough after the previous dodge start to be a link.
+    fn v2j_gap_ok(&self, last_dodge: Option<u64>, tick: u64) -> bool {
+        let min = (self.v2j_min_link_gap_s * TICKS_PER_SECOND - 1e-9).ceil();
+        self.v2j_min_link_gap_s <= 0.0 || last_dodge.is_none_or(|t| tick.saturating_sub(t) as f64 >= min)
+    }
+}
+
+/// V2j: the reward config's per-tick guards, copied into the `Events/* (tick)` metric tracker ([`tick_metric_params`]).
+static TICK_METRIC_GUARDS: std::sync::OnceLock<ChainDashParams> = std::sync::OnceLock::new();
+
+/// V2j: called where the chain_dash reward is built (rewards/config.rs); the first call wins (one reward config per process).
+pub fn set_tick_metric_guards(p: &ChainDashParams) {
+    let _ = TICK_METRIC_GUARDS.set(p.clone());
+}
+
+/// Params of the `Events/Wavedashes (tick)` / `Events/Chain dashes (tick)` tracker (env.rs): the metric detector
+/// (dodge-to-land <= 0.25 s) with the reward's per-tick dodge rule (`v2g2_tick_flip_rise_only`) and V2j guards, so the
+/// metric counts exactly what the reward could pay. Without a reward config: the plain metric detector.
+#[must_use]
+pub fn tick_metric_params() -> ChainDashParams {
+    let mut m = ChainDashParams { max_dodge_to_land_s: WAVEDASH_MAX_DODGE_TO_LAND_S, ..ChainDashParams::default() };
+    if let Some(g) = TICK_METRIC_GUARDS.get() {
+        m.v2g2_tick_flip_rise_only = g.v2g2_tick_flip_rise_only;
+        m.v2j_min_up_z = g.v2j_min_up_z;
+        m.v2j_max_z = g.v2j_max_z;
+        m.v2j_min_gain = g.v2j_min_gain;
+        m.v2j_escape_speed = g.v2j_escape_speed;
+        m.v2j_min_link_gap_s = g.v2j_min_link_gap_s;
+    }
+    m
 }
 
 /// V2e regulator state (process-wide: all envs share one multiplier). EMA of the chain_dash share of |reward|, and the
@@ -164,6 +227,11 @@ impl Default for ChainDashParams {
             v2g2_tick_flip_rise_only: false,
             v2h_landing_bonus: 0.0,
             v2h_landing_cap: 1.5,
+            v2j_min_up_z: 0.0,
+            v2j_max_z: 0.0,
+            v2j_min_gain: 0.0,
+            v2j_escape_speed: 0.0,
+            v2j_min_link_gap_s: 0.0,
         }
     }
 }
@@ -209,6 +277,9 @@ struct CarDash {
     link_max_z: f64,
     /// V2h: floor wheels on the previous tick (the pose the press was made in).
     prev_floor_wheels: u8,
+    /// V2j: highest per-tick z since the last dodge start, and that dodge's tick.
+    dodge_max_z: f64,
+    last_dodge: Option<u64>,
 }
 
 /// V2e: one chain = an entry dodge (speed before it < `v2e_chain_start_max`, checked once) and the links after it.
@@ -518,6 +589,9 @@ pub struct TickSample {
     pub floor_pose: bool,
     /// V2h: wheels on a floor-type surface (0-4; 0 when the trace is unavailable).
     pub floor_wheels: u8,
+    /// V2j: car z (uu) and up.z of this tick (rocketgpu-v2j-pose.patch; the decision-end state without a trace).
+    pub pos_z: f64,
+    pub up_z: f64,
 }
 
 /// One car's V2e chain result for a decision.
@@ -560,6 +634,8 @@ pub fn samples_from_trace(v2e: &crate::v2e::V2eStep, c: usize, end_tick: u64) ->
             demoed: s.demoed != 0,
             floor_pose: popcount(s.wheel_floor) >= 1,
             floor_wheels: popcount(s.wheel_floor) as u8,
+            pos_z: f64::from(s.pos_z),
+            up_z: f64::from(s.up_z),
         })
         .collect()
 }
@@ -595,6 +671,8 @@ impl ChainDashTracker {
                     demoed: c.is_demoed(),
                     floor_pose: c.on_world_surface(),
                     floor_wheels: 0,
+                    pos_z: c.pos.z,
+                    up_z: c.up.z,
                 }];
                 Self::car_ticks(d, c, state, &one, &p, max_age, window)
             } else {
@@ -615,19 +693,35 @@ impl ChainDashTracker {
         window: u64,
     ) -> Vec<Landing> {
         let mut lands = Vec::new();
+        let guards = p.v2j_on();
         for s in smp {
             if s.demoed {
                 *d = CarDash::default();
                 continue;
             }
             let tick = s.tick;
-            let dodged = !d.prev_has_flipped && (s.has_flipped || s.flip_time + 1e-6 < d.prev_flip_time);
+            // V2g2 / V2j: the reward's per-tick dodge rule (has_flipped rise only) when it is on.
+            let dodged = !d.prev_has_flipped
+                && (s.has_flipped || (!p.v2g2_tick_flip_rise_only && s.flip_time + 1e-6 < d.prev_flip_time));
             if dodged {
                 d.dodge = Some((tick, d.prev_hspeed));
+                // V2j: a re-dodge sooner than the min link gap cannot extend a chain
+                if !p.v2j_gap_ok(d.last_dodge, tick) {
+                    d.last_land = None;
+                }
+                d.last_dodge = Some(tick);
+                d.dodge_max_z = s.pos_z;
+            } else {
+                d.dodge_max_z = d.dodge_max_z.max(s.pos_z);
             }
             if let Some((t0, start)) = d.dodge {
                 if tick.saturating_sub(t0) > max_age {
                     d.dodge = None;
+                } else if !d.prev_on_ground && s.on_floor && guards && !p.v2j_touchdown_ok(s, d.dodge_max_z, s.hspeed - start) {
+                    // V2j: popped / upside-down / no-gain touchdown: not a wavedash, ends the chain
+                    d.dodge = None;
+                    d.chain = 0;
+                    d.last_land = None;
                 } else if !d.prev_on_ground && s.on_floor {
                     let gain_uu = (s.hspeed - start).max(0.0);
                     let linked = matches!(d.last_land, Some(t) if tick.saturating_sub(t) <= window);
@@ -682,6 +776,7 @@ impl ChainDashTracker {
         let link_window = (p.v2e_link_window_s * tps) as u64;
         let link_full = (p.v2e_link_full_s * tps) as u64;
         let repress_window = (0.6 * tps) as u64;
+        let guards = p.v2j_on();
         let mut out = Vec::with_capacity(state.cars.len());
         for (i, (c, d)) in state.cars.iter().zip(self.cars.iter_mut()).enumerate() {
             let mut pay = V2ePay::default();
@@ -701,6 +796,8 @@ impl ChainDashTracker {
                     demoed: c.is_demoed(),
                     floor_pose: c.on_world_surface(),
                     floor_wheels: 0,
+                    pos_z: c.pos.z,
+                    up_z: c.up.z,
                 }];
                 &one
             } else {
@@ -726,8 +823,20 @@ impl ChainDashTracker {
                 // an earlier link is settled when its floor landing comes, or when the next dodge starts
                 let settle_before = d.pending_link && (landed || dodged);
                 let (pend_start, pend_idx, pend_two) = (d.v2e.link_start, d.v2e.link_idx, d.v2e.link_two);
-                if landed {
+                // V2j: touchdown guards of the pending dodge (z max through this tick). A floor landing is clean only after
+                // a live dodge that passes them; a dirty one opens no link window, pays nothing and ends the chain.
+                let pend_max_z = d.dodge_max_z.max(s.pos_z);
+                let clean = landed
+                    && (!guards
+                        || d.dodge.is_some_and(|(t0, st)| {
+                            tick.saturating_sub(t0) <= max_age && p.v2j_touchdown_ok(s, pend_max_z, s.hspeed - st)
+                        }));
+                let dirty = landed && !clean;
+                let settle_ok = if landed { clean } else { !guards || p.v2j_touchdown_ok(s, pend_max_z, s.hspeed - pend_start) };
+                if clean {
                     d.v2e.last_floor_land = Some(tick);
+                } else if dirty {
+                    d.v2e.last_floor_land = None;
                 }
                 if dodged {
                     let v = &d.v2e;
@@ -736,8 +845,10 @@ impl ChainDashTracker {
                     pay.repress += u32::from(matches!(gap, Some(g) if g <= repress_window));
                     let is_link = v.active
                         && s.floor_pose
-                        && matches!(gap, Some(g) if g <= link_window);
+                        && matches!(gap, Some(g) if g <= link_window)
+                        && p.v2j_gap_ok(d.last_dodge, tick);
                     d.dodge = Some((tick, d.prev_hspeed));
+                    d.last_dodge = Some(tick);
                     if is_link {
                         let g = gap.unwrap_or(0);
                         let taper = if g <= link_full {
@@ -774,11 +885,17 @@ impl ChainDashTracker {
                         }
                     }
                 }
+                d.dodge_max_z = if dodged { s.pos_z } else { pend_max_z };
                 let v = &mut d.v2e;
                 if v.active {
                     v.hwm = v.hwm.max(s.hspeed);
                 }
-                if settle_before && v.active {
+                if settle_before && v.active && !settle_ok {
+                    // V2j: the link's touchdown failed a guard: no pay, the chain ends
+                    pay.links -= v2f_clawback(v, s.hspeed, &p);
+                    v.active = false;
+                    d.pending_link = false;
+                } else if settle_before && v.active {
                     let net = (v.hwm - v.start_speed).max(0.0);
                     let inc = (net - v.credited).max(0.0);
                     v.credited += inc;
@@ -812,10 +929,15 @@ impl ChainDashTracker {
                         d.pending_link = false;
                     }
                 }
+                if dirty && v.active {
+                    pay.links -= v2f_clawback(v, s.hspeed, &p);
+                    v.active = false;
+                    d.pending_link = false;
+                }
                 // lone wavedash: the pending dodge lands on the floor within max_dodge_to_land_s and was not a link
                 if landed {
                     if let Some((t0, start)) = d.dodge {
-                        if tick > t0 && tick.saturating_sub(t0) <= max_age && !d.dodge_is_link {
+                        if clean && tick > t0 && tick.saturating_sub(t0) <= max_age && !d.dodge_is_link {
                             let gain_uu = (s.hspeed - start).max(0.0);
                             let low = if s.boost < p.low_boost_below { p.low_boost_mult } else { 1.0 };
                             pay.wavedash += (gain_uu / CAR_MAX_SPEED).min(1.0) * low * dir * p.v2e_wavedash_scale;
@@ -1087,6 +1209,8 @@ mod tests {
             demoed: false,
             floor_pose: floor,
             floor_wheels: if floor { 4 } else { 0 },
+            pos_z: 17.0,
+            up_z: 1.0,
         }
     }
 
@@ -1375,5 +1499,146 @@ mod tests {
             k += 4;
         }
         assert!((total - 1.5).abs() < 1e-9, "capped landing total {total}");
+    }
+
+    /// V2j guards as launched (ts6): upright 0.7, z <= 40 from dodge to touchdown, +200 uu/s or >= 2000 uu/s, 0.08 s
+    /// dodge-to-dodge, has_flipped-rise dodges.
+    fn v2j_params() -> ChainDashParams {
+        ChainDashParams {
+            max_dodge_to_land_s: 0.25,
+            v2g2_tick_flip_rise_only: true,
+            v2j_min_up_z: 0.7,
+            v2j_max_z: 40.0,
+            v2j_min_gain: 200.0,
+            v2j_escape_speed: 2000.0,
+            v2j_min_link_gap_s: 0.08,
+            ..ChainDashParams::default()
+        }
+    }
+
+    fn pose(s: TickSample, z: f64, up: f64) -> TickSample {
+        TickSample { pos_z: z, up_z: up, ..s }
+    }
+
+    /// One dash cycle of 12 ticks (0.10 s dodge-to-dodge) from tick k: ground at speed a, floor-pose dodge at k+1, 6 air
+    /// ticks peaking at z peak with up.z up, floor landing at k+8 at speed b (z land, up.z up), 3 ground ticks.
+    fn v2j_cycle(k: u64, a: f64, b: f64, peak: f64, land: f64, up: f64) -> Vec<TickSample> {
+        let ground = |k: u64, sp: f64| TickSample { on_ground: true, ..ts(k, false, false, 1.0, sp, true) };
+        let dodge = |k: u64, sp: f64| TickSample { on_ground: true, floor_pose: true, ..ts(k, true, true, 0.0, sp, true) };
+        let air = |k: u64, sp: f64| TickSample { has_flipped: true, flip_time: 0.02, ..ts(k, true, true, 0.02, sp, false) };
+        let mut v = vec![pose(ground(k, a), 17.0, 0.95), pose(dodge(k + 1, a), 26.0, 0.95)];
+        v.extend((k + 2..k + 8).map(|t| pose(air(t, a + (b - a) * 0.5), peak, up)));
+        v.push(pose(ground(k + 8, b), land, up));
+        v.extend((k + 9..k + 12).map(|t| pose(ground(t, b), 17.0, 0.95)));
+        v
+    }
+
+    /// Runs one trace through a fresh reward tracker (step_v2e) and a fresh metric tracker (step_ticks), one decision per
+    /// 6 ticks. Returns (summed V2ePay, V2e links of the chain, metric landings, metric chain links).
+    fn v2j_run(p: &ChainDashParams, ticks: &[TickSample], start: f64) -> (V2ePay, u32, usize, usize) {
+        let mut rw = ChainDashTracker::new(p.clone());
+        let mut mt = ChainDashTracker::new(ChainDashParams { max_dodge_to_land_s: WAVEDASH_MAX_DODGE_TO_LAND_S, ..p.clone() });
+        rw.reset(&st(0, car(17.0, start, true, false, 1.0)));
+        mt.reset(&st(0, car(17.0, start, true, false, 1.0)));
+        let mut sum = V2ePay::default();
+        let (mut lands, mut chains) = (0, 0);
+        for d in ticks.chunks(6) {
+            let state = st(d.last().unwrap().tick, car(17.0, 0.0, true, false, 1.0));
+            for x in rw.step_v2e(&state, &[d.to_vec()]) {
+                sum.wavedash += x.wavedash;
+                sum.links += x.links;
+            }
+            for l in mt.step_ticks(&state, &[d.to_vec()]).iter().flatten() {
+                lands += 1;
+                chains += usize::from(l.chain > 0);
+            }
+        }
+        (sum, rw.v2e_chain_links(0), lands, chains)
+    }
+
+    /// V2j (the TS4 scratch exploit): side-dodges that pop to z 73 and come down upside down (up.z -0.9) pay nothing and
+    /// log no wavedash / link with the guards; the same trace without them pays (so the test bites).
+    #[test]
+    fn v2j_popped_upside_down_tumble_pays_and_logs_nothing() {
+        let mut ticks = Vec::new();
+        let mut sp = 800.0;
+        for n in 0..4u64 {
+            ticks.extend(v2j_cycle(1 + 12 * n, sp, sp + 250.0, 73.0, 37.0, -0.9));
+            sp += 250.0;
+        }
+        let (pay, links, lands, chains) = v2j_run(&v2j_params(), &ticks, 800.0);
+        assert_eq!((pay.wavedash, pay.links, links, lands, chains), (0.0, 0.0, 0, 0, 0), "guarded: {pay:?}");
+        let (off, off_links, off_lands, _) = v2j_run(&ChainDashParams { max_dodge_to_land_s: 0.25, ..ChainDashParams::default() }, &ticks, 800.0);
+        assert!(off.wavedash + off.links > 0.0 && off_links > 0 && off_lands == 4, "unguarded pays: {off:?} {off_links} {off_lands}");
+        // each guard alone kills it: low but upside down, upright but popped
+        let low_flipped: Vec<_> = (0..4u64).flat_map(|n| v2j_cycle(1 + 12 * n, 800.0 + 250.0 * n as f64, 1050.0 + 250.0 * n as f64, 30.0, 30.0, -0.9)).collect();
+        let popped_up: Vec<_> = (0..4u64).flat_map(|n| v2j_cycle(1 + 12 * n, 800.0 + 250.0 * n as f64, 1050.0 + 250.0 * n as f64, 73.0, 30.0, 0.95)).collect();
+        for t in [low_flipped, popped_up] {
+            let (pay, links, lands, chains) = v2j_run(&v2j_params(), &t, 800.0);
+            assert_eq!((pay.wavedash, pay.links, links, lands, chains), (0.0, 0.0, 0, 0, 0), "{pay:?}");
+        }
+    }
+
+    /// V2j: a clean low chain (z <= 35, up.z 0.95, 0.10 s dodge-to-dodge, +250 uu/s per dash) pays the entry and the links
+    /// and logs 3 wavedashes, 2 of them chain links.
+    #[test]
+    fn v2j_clean_upright_low_chain_pays_and_logs() {
+        let mut ticks = Vec::new();
+        let mut sp = 600.0;
+        for n in 0..3u64 {
+            ticks.extend(v2j_cycle(1 + 12 * n, sp, sp + 250.0, 35.0, 17.0, 0.95));
+            sp += 250.0;
+        }
+        let (pay, links, lands, chains) = v2j_run(&v2j_params(), &ticks, 600.0);
+        assert!(pay.wavedash > 0.0 && pay.links > 0.0, "{pay:?}");
+        assert_eq!((links, lands, chains), (2, 3, 2));
+        // identical to the unguarded pay: the guards only remove, never add
+        let (off, off_links, ..) = v2j_run(&ChainDashParams { max_dodge_to_land_s: 0.25, v2g2_tick_flip_rise_only: true, ..ChainDashParams::default() }, &ticks, 600.0);
+        assert!((off.wavedash - pay.wavedash).abs() < 1e-12 && (off.links - pay.links).abs() < 1e-12 && off_links == 2, "{off:?}");
+    }
+
+    /// V2j: a near-supersonic upkeep link (lands at 2050 uu/s, +30 uu/s) passes through the escape hatch; without it the
+    /// +200 uu/s gain rule ends the chain with no link pay.
+    #[test]
+    fn v2j_supersonic_maintenance_link_passes_escape_hatch() {
+        let mut ticks = v2j_cycle(1, 1550.0, 2020.0, 30.0, 17.0, 0.95);
+        ticks.extend(v2j_cycle(13, 2020.0, 2050.0, 30.0, 17.0, 0.95));
+        let (pay, links, lands, chains) = v2j_run(&v2j_params(), &ticks, 1550.0);
+        assert!(pay.links > 0.0 && links == 1 && lands == 2 && chains == 1, "{pay:?} {links} {lands} {chains}");
+        let (no_esc, _, no_lands, no_chains) = v2j_run(&ChainDashParams { v2j_escape_speed: 0.0, ..v2j_params() }, &ticks, 1550.0);
+        assert_eq!((no_esc.links, no_lands, no_chains), (0.0, 1, 0), "{no_esc:?}");
+    }
+
+    /// V2j: a second dodge 6 ticks (0.05 s < 0.08 s) after the first is chatter, never a chain link (pay or metric); the
+    /// same trace with the gap guard off links.
+    #[test]
+    fn v2j_multi_tick_chatter_is_not_a_link() {
+        let ground = |k: u64, sp: f64| pose(TickSample { on_ground: true, ..ts(k, false, false, 1.0, sp, true) }, 17.0, 0.95);
+        let dodge = |k: u64, sp: f64| pose(TickSample { on_ground: true, floor_pose: true, ..ts(k, true, true, 0.0, sp, true) }, 26.0, 0.95);
+        let air = |k: u64, sp: f64| pose(TickSample { has_flipped: true, flip_time: 0.02, ..ts(k, true, true, 0.02, sp, false) }, 30.0, 0.95);
+        // dodge 2, land 4 (+250), dodge 8 (6 ticks after the first), land 10 (+250), then ground
+        let mut ticks = vec![ground(1, 600.0), dodge(2, 600.0), air(3, 700.0), ground(4, 850.0)];
+        ticks.extend([ground(5, 850.0), ground(6, 850.0), ground(7, 850.0), dodge(8, 850.0), air(9, 950.0), ground(10, 1100.0)]);
+        ticks.extend((11..19).map(|k| ground(k, 1100.0)));
+        let (pay, links, lands, chains) = v2j_run(&v2j_params(), &ticks, 600.0);
+        assert_eq!((pay.links, links, chains), (0.0, 0, 0), "chatter: {pay:?}");
+        assert_eq!(lands, 2, "both are still wavedashes");
+        let (off, off_links, _, off_chains) = v2j_run(&ChainDashParams { v2j_min_link_gap_s: 0.0, ..v2j_params() }, &ticks, 600.0);
+        assert!(off.links > 0.0 && off_links == 1 && off_chains == 1, "gap guard off links: {off:?}");
+    }
+
+    /// V2j: the metric tracker takes the reward config's dodge rule and guards (env.rs rebuilds it per episode).
+    #[test]
+    fn v2j_tick_metric_params_copy_the_guards() {
+        let m = tick_metric_params();
+        assert_eq!(m.max_dodge_to_land_s, WAVEDASH_MAX_DODGE_TO_LAND_S);
+        set_tick_metric_guards(&v2j_params());
+        let m = tick_metric_params();
+        assert_eq!(m.max_dodge_to_land_s, WAVEDASH_MAX_DODGE_TO_LAND_S);
+        if m.v2j_max_z > 0.0 {
+            // this process's first call won (another test may have set it first only with the same v2j params)
+            assert!(m.v2g2_tick_flip_rise_only && m.v2j_min_up_z == 0.7 && m.v2j_min_gain == 200.0 && m.v2j_escape_speed == 2000.0 && m.v2j_min_link_gap_s == 0.08);
+        }
+        assert!(v2j_params().v2j_gap_ok(Some(0), 10) && !v2j_params().v2j_gap_ok(Some(0), 9), "0.08 s = 10 ticks");
     }
 }

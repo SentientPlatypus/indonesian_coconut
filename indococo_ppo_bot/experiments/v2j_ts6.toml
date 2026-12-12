@@ -1,0 +1,41 @@
+# V2j Step 1 (TS8 -> TS6 from V2d 74,841M; Gene "yeah launch it" 2026-12-12) = v2h.toml with:
+#  - TS6 (indococo-train built with TICK_SKIP = 6, 20 Hz decisions): every per-step continuous term x0.75 so the reward per
+#    second matches TS8 (vel_ball_to_goal, speed_to_ball, last_man_goalside, double_commit, teammate_spacing, support_role,
+#    tandem, the no-dodge cost; the drills' carry_goal_side is in train_v2j_ts6.toml). Event terms (goal, touch, demo,
+#    chain_dash, playmaking, air_dribble_carry) unchanged. boost_waste pays per boost used, so it is already TS-invariant.
+#    shortcut: possession (68) mixes a per-step retain with capture events and stays unscaled, split it if V2j over-holds.
+#    The team role / commit-order holds are in steps: 8 -> 11 (0.53 s at TS6 vs 0.53 s at TS8).
+#  - V2j chain guards (reward and Events (tick) metrics alike): upright up_z > 0.7 at touchdown, z <= 40 per tick from
+#    the dodge through the landing (entry wavedashes and links), dv_xy >= 200 or v_xy >= 2000 (supersonic escape), dodge
+#    gap >= 0.08 s (multi-tick chatter is no link). Rise-only dodges (v2g2_tick_flip_rise_only) already on.
+#  - kickoff: boost_waste exempt until 2.5 s after the first touch (kickoff_exempt was empty).
+extends = "v2h.toml"
+
+[chain_dash]
+v2e_no_dodge_cost = 0.00075
+v2e_link_window_s = 0.3
+v2g2_tick_flip_rise_only = true
+v2j_min_up_z = 0.7
+v2j_max_z = 40.0
+v2j_min_gain = 200.0
+v2j_escape_speed = 2000.0
+v2j_min_link_gap_s = 0.08
+
+[weights]
+vel_ball_to_goal = 4.5
+speed_to_ball = 0.375
+last_man_goalside = 0.225
+double_commit = 1.5
+teammate_spacing = 0.75
+support_role = 0.225
+tandem = 0.75
+
+[team]
+kickoff_exempt = ["boost_waste"]
+kickoff_grace_s = 2.5
+
+[team.commit_order]
+hold = 11
+
+[team.roles]
+hold = 11

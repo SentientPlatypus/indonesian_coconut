@@ -186,6 +186,43 @@ wheel normals, the world contact normal and RocketGPU's internal V2e/V2f link-wi
 V2i runs with the link trigger off); planner rollouts past the root use the teacher's own obs builder; the snapshot arena is the env's CPU arena after the RocketGPU write-back;
 armed landings are detected at step (8-tick) resolution; the ring is in memory and refills after each chunk restart.
 
+**V2j Step 1 (launched 2026-12-12 from V2d 74841.2M at TS6; Gene's "yeah launch it" in the Indonesian Coconut group chat).**
+Run dir `/home/ubuntu/ippo_runs/v2j_ts6`, tmux `v2j_ts6`, launcher `experiments/v2j_ts6_launch.sh` (copied to the run dir as
+`launch_v2j_ts6.sh`; single process, no chunk loop / mid-eval; first run seeds `checkpoints/<now-60>` from
+`/opt/dlami/nvme/v2/v2g_init/v2d_74841M_c74750` with `cumulative_timesteps = 74841200000`, copies TM13 / TM3_final from exp_V2h and
+the kickoff bank into `drill_bank/`, renders `train_v2j_ts6.toml` (`__RUN__`) and `rewards_v2j_ts6.toml` (extends
+`cfg/experiments/v2j_ts6.toml` + `spirit_origin`)). Binary: `indococo-train` built from a copied tree with `consts.rs TICK_SKIP = 6` and
+the fork's `rgpu_backend.rs TICKS = 6` (`/opt/dlami/nvme/v2/ts6_bin/indococo-train`). No KL anchor / CARL / ripple side buffer.
+- **Trace pose** (`v2/patches/rocketgpu-v2j-pose.patch`, applied by `v2/setup_third_party.sh` after the V2e patch): the per-tick V2e ring
+  (`V2eTickSnap` -> shim `RgV2eSnap` -> `ffi.rs`) carries `pos_z` and `up_z` (= `car.basis_up.z`); `v2e::TickSample` gains both
+  (the CPU fallbacks fill them from the car state).
+- **Ring replay fix** (`v2e.rs ticks()`): a step replays only its last `min(seq, 8, TICK_SKIP)` ticks. At TICK_SKIP < 8 the 8-slot ring
+  still holds ticks of the previous step, so the old `min(seq, 8)` replayed them twice (TS4: up to 4 ticks double-counted per step);
+  the TS4-scratch tick wavedash / chain rates are inflated by it. TS8 is unchanged.
+- **V2j chain guards** (`ChainDashParams v2j_*`, all 0 = off = V2h): touchdown upright `up_z > v2j_min_up_z` (0.7), z <= `v2j_max_z`
+  (40) on every tick from the dodge through the landing (entry wavedashes and links), `dv_xy >= v2j_min_gain` (200) or
+  `v_xy >= v2j_escape_speed` (2000, supersonic maintenance links), dodge-to-dodge gap >= `v2j_min_link_gap_s` (0.08 s = 10 ticks:
+  multi-tick flip chatter is no link; landing-to-press stays `v2e_link_window_s` 0.3, so a link spans <= 0.25 + 0.3 s). The reward
+  (`step_v2e`): a dirty landing pays nothing, sets no link-window start and ends an active chain (a failed settle claws back as
+  before). The tick metrics (`car_ticks`, Events (tick)) use the same guards: `config.rs` copies `v2g2_tick_flip_rise_only` and the
+  `v2j_*` fields into a process-wide `TICK_METRIC_GUARDS` (`set_tick_metric_guards`), and `env.rs reset()` rebuilds the metric tracker
+  from `tick_metric_params()`, so Events (tick) counts are what V2j pays for.
+- **Setters**: a mode weight of 0 now drops an entry in that mode for every opponent too (`effective_weight`; V2h has no entry with both),
+  which keeps the kickoff drill 1v1-only. `galactus_drill play_on = true`: only a goal or `timeout_s` ends the episode (no save / clear end).
+- **Config** (`experiments/v2j_ts6.toml` extends `v2h.toml`, `experiments/train_v2j_ts6.toml` = exp_V2h `train_v2.toml` with): gamma
+  0.995^(6/8) = 0.99625; per-step continuous weights x0.75 (vel_ball_to_goal 4.5, speed_to_ball 0.375, last_man_goalside 0.225,
+  double_commit 1.5, teammate_spacing 0.75, support_role 0.225, tandem 0.75, v2e_no_dodge_cost 0.00075, drill carry_goal_side 0.75);
+  events, boost_waste (per boost used), possession (mixed), entropy 0.008, LR 5e-5 unchanged; role / commit-order holds 8 -> 11 steps;
+  `kickoff_exempt = ["boost_waste"]`, `kickoff_grace_s = 2.5`; 2000 iterations x 300k = 600M; V2h live-Galactus musty / double-tap drills
+  and tandem kept; new low-momentum ground chain start (`chain_dash` ground, 350-1400 uu/s, boost 0-20, weight 0.06); new 1v1 kickoff
+  drill (`galactus_drill set = "kickoff"`, `assets/galactus_drill/kickoff_*.csv`: 5 kickoff spawns, Galactus blue attacking +y from the
+  standard spawn, us on the point reflection, ball at rest on the centre spot; `attacker = "galactus"`, `handoff_s = 0`, spot `actual`,
+  no noise, no drill bonuses, `play_on`, 8 s timeout; `opp_weights` 0.165 per opponent kind, `mode_weights` 2 / 3 = 0 = 11.9% of 1v1
+  opponent rollouts).
+- Known limits: the frozen TS8 opponents (TM13, TM3_final, past V2d-era selves) and the Galactus port (trained at TS8, action delay 7)
+  act on the TS6 cadence; possession's per-step retain is not scaled; the kickoff drill's `setter_scale.galactus_drill.chain_dash = 0`
+  also zeroes dash pay in kickoff drills.
+
 **V2h (launched 2026-12-11 from V2d 74841.2M; Emmett's "V2h CONSOLIDATED SPEC", Gene's go 12:04 AM ET).**
 Run dir `/home/ubuntu/ippo_runs/exp_V2h`, tmux `v2h`, launcher `experiments/v2h_launch.sh` (a wrapper over `v2g_launch.sh` like
 `v2g2_launch.sh`: `START_CK` = the V2d checkpoint, which is also the KL anchor, `ORIGIN = 74841200000` so the end / lr hold / KL decay /

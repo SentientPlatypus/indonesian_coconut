@@ -93,6 +93,8 @@ impl SharedInfoProvider for SharedInfo {
         self.resets.reset(state);
         self.events.reset(StateView::from_game_state(state));
         self.prev_view = None;
+        // V2j: rebuilt per episode so it picks up the reward config's per-tick guards (set when the reward is built)
+        self.v2e_events = crate::rewards::chain_dash::ChainDashTracker::new(crate::rewards::chain_dash::tick_metric_params());
         self.v2e_events.reset(&StateView::from_game_state(state));
         self.kwi48_pred.clear();
         self.critic_extra.reset(&StateView::from_game_state(state));

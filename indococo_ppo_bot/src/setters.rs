@@ -59,7 +59,9 @@ pub struct WeightedSetter {
     pub opp_weights: std::collections::BTreeMap<String, f32>,
     /// Per-team-size weight overrides, keyed "1" / "2" / "3" (cars per team =
     /// num_cars / 2). Precedence: opp_weights[opponent] > mode_weights[mode] >
-    /// weight. Empty (default) keeps the legacy single-mix sampling bit-for-bit.
+    /// weight, except that a mode weight of 0 drops the entry in that mode for
+    /// every opponent too (V2j: 1v1-only opponent drills). Empty (default) keeps
+    /// the legacy single-mix sampling bit-for-bit.
     #[serde(default)]
     pub mode_weights: BTreeMap<String, f32>,
     #[serde(flatten)]
@@ -70,8 +72,10 @@ pub struct WeightedSetter {
 impl WeightedSetter {
     #[must_use]
     pub fn effective_weight(&self, per_team: usize, opp: Option<&str>) -> f32 {
+        let mode = self.mode_weights.get(&per_team.to_string()).copied();
+        if mode == Some(0.0) { return 0.0; }
         if let Some(w) = opp.and_then(|o| self.opp_weights.get(o)) { return *w; }
-        if let Some(w) = self.mode_weights.get(&per_team.to_string()) { return *w; }
+        if let Some(w) = mode { return w; }
         self.weight
     }
 }
@@ -89,8 +93,10 @@ impl MixWeight {
     }
     #[must_use]
     fn effective_weight(&self, per_team: usize, opp: Option<&str>) -> f32 {
+        let mode = self.mode_weights.get(&per_team.to_string()).copied();
+        if mode == Some(0.0) { return 0.0; }
         if let Some(w) = opp.and_then(|o| self.opp_weights.get(o)) { return *w; }
-        if let Some(w) = self.mode_weights.get(&per_team.to_string()) { return *w; }
+        if let Some(w) = mode { return w; }
         self.weight
     }
 }
@@ -2500,6 +2506,20 @@ mod tests {
         assert!((s.effective_weight(3, None) - 0.2).abs() < 1e-6);
         assert!((s.effective_weight(3, Some("galactus")) - 0.3).abs() < 1e-6);
         assert!((s.effective_weight(2, Some("nexto")) - 0.15).abs() < 1e-6);
+        // V2j: a 0 mode weight drops an opponent drill in that mode (1v1-only kickoff drill vs Galactus)
+        let d: WeightedSetter = toml::from_str(
+            r#"
+            kind = "kickoff"
+            weight = 0.0
+            mode_weights = { "2" = 0.0, "3" = 0.0 }
+            opp_weights = { TM13 = 0.165 }
+            "#,
+        )
+        .unwrap();
+        assert!((d.effective_weight(1, Some("TM13")) - 0.165).abs() < 1e-6);
+        assert_eq!(d.effective_weight(2, Some("TM13")), 0.0);
+        assert_eq!(d.effective_weight(3, Some("TM13")), 0.0);
+        assert_eq!(d.effective_weight(1, None), 0.0);
     }
 
     #[test]
@@ -3186,5 +3206,27 @@ mod snapshot_format_tests {
         .expect("human_replay toml");
         assert_eq!(parsed.kind.label(), "human_replay");
         assert_ne!(parsed.kind.label(), "replay");
+    }
+
+    /// V2j TS6 train template: gamma 0.995^(6/8), the 1v1-only kickoff drill vs Galactus at 10-15% of 1v1 opponent
+    /// rollouts (never in self-play or 2v2 / 3v3), the low-momentum ground chain start, and the mix builds.
+    #[test]
+    fn v2j_ts6_train_template_mix() {
+        #[derive(Deserialize)]
+        struct T { gamma: f64, state_setters: Vec<WeightedSetter> }
+        let text = include_str!("../experiments/train_v2j_ts6.toml")
+            .replace("__RUN__/drill_bank", concat!(env!("CARGO_MANIFEST_DIR"), "/assets/galactus_drill"))
+            .replace("__RUN__", "/tmp/v2j_ts6");
+        let t: T = toml::from_str(&text).expect("train_v2j_ts6.toml");
+        assert!((t.gamma - 0.995f64.powf(0.75)).abs() < 1e-5, "{}", t.gamma);
+        let is_kick = |s: &WeightedSetter| matches!(&s.kind, SetterKind::GalactusDrill(d) if d.set == "kickoff" && d.play_on);
+        let sum = |m: usize, o: Option<&str>, f: &dyn Fn(&WeightedSetter) -> bool| t.state_setters.iter().filter(|s| f(s)).map(|s| s.effective_weight(m, o)).sum::<f32>();
+        let share = sum(1, Some("TM13"), &is_kick) / sum(1, Some("TM13"), &|_| true);
+        assert!((0.10..=0.15).contains(&share), "kickoff drill share {share}");
+        for (m, o) in [(1, None), (2, Some("TM13")), (3, Some("past")), (3, None)] {
+            assert_eq!(sum(m, o, &is_kick), 0.0, "mode {m} opp {o:?}");
+        }
+        assert!(t.state_setters.iter().any(|s| matches!(&s.kind, SetterKind::ChainDash(c) if c.speed == [350.0, 1400.0] && c.boost == [0.0, 20.0]) && s.weight > 0.0));
+        let _mix = build_mix::<crate::env::SharedInfo>(&t.state_setters);
     }
 }

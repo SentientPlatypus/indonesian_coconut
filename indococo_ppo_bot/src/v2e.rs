@@ -118,11 +118,12 @@ impl V2eStep {
             && self.cars.get(c).is_some_and(|car| car.v2f_armed_edge_seq == 0 || car.seq.wrapping_sub(car.v2f_armed_edge_seq) >= 8)
     }
 
-    /// The ticks of the last decision for car `c`, oldest first (at most 8).
+    /// The ticks of the last decision for car `c`, oldest first (at most 8 and at most `TICK_SKIP`: below ts8 the 8-slot
+    /// ring still holds ticks of the previous decision, and replaying them double-counted dodges / landings / links).
     #[must_use]
     pub fn ticks(&self, c: usize) -> Vec<RgV2eSnap> {
         let Some(car) = self.cars.get(c) else { return Vec::new() };
-        let n = (car.seq as usize).min(8);
+        let n = (car.seq as usize).min(8).min(usize::from(crate::consts::TICK_SKIP));
         (0..n).map(|k| car.ring[(car.seq as usize - n + k) % 8]).collect()
     }
 }
@@ -183,7 +184,9 @@ mod tests {
         }
         let t = V2eStep { cars: vec![c] }.ticks(0);
         let hs: Vec<f32> = t.iter().map(|s| s.hspeed).collect();
-        assert_eq!(hs, (0..8).map(|k| k as f32).collect::<Vec<_>>());
+        // only this decision's ticks: the last min(8, TICK_SKIP) (V2j: ts6 / ts4 must not replay the previous decision)
+        let n = 8u32.min(u32::from(crate::consts::TICK_SKIP));
+        assert_eq!(hs, (8 - n..8).map(|k| k as f32).collect::<Vec<_>>());
     }
 
     #[test]
