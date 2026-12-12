@@ -217,8 +217,14 @@ the fork's `rgpu_backend.rs TICKS = 6` (`/opt/dlami/nvme/v2/ts6_bin/indococo-tra
   and tandem kept; new low-momentum ground chain start (`chain_dash` ground, 350-1400 uu/s, boost 0-20, weight 0.06); new 1v1 kickoff
   drill (`galactus_drill set = "kickoff"`, `assets/galactus_drill/kickoff_*.csv`: 5 kickoff spawns, Galactus blue attacking +y from the
   standard spawn, us on the point reflection, ball at rest on the centre spot; `attacker = "galactus"`, `handoff_s = 0`, spot `actual`,
-  no noise, no drill bonuses, `play_on`, 4 s timeout (8 s for the first 10 iterations); `opp_weights` 0.165 per opponent kind, `mode_weights` 2 / 3 = 0 = 11.9% of 1v1
+  no noise, no drill bonuses, 4 s timeout (8 s for the first 10 iterations); `opp_weights` 0.165 per opponent kind, `mode_weights` 2 / 3 = 0 = 11.9% of 1v1
   opponent rollouts).
+- Speedup (Emmett's plan, Gene's "yeah apply it now. just save current as checkpoint and start from there.", 2026-12-12): the kickoff drill runs
+  `play_on = false` (ends at the kickoff outcome: save / clear / goal, or 4 s), and the live-Galactus drills (kickoff, musty / double_tap
+  `attacker = "galactus"`) drop `past` from `opp_weights`, so past-version opponent rollouts run no Galactus CPU port (playback drills unchanged);
+  `save_every` 100M -> 50M. Before: ~87% of iterations ran the port (any port env holds the batch; 2 collector pools), ~4.7k SPS time-weighted.
+  Resume: the trainer saved `checkpoints/1797104621` (74,861.3M) at the end of the critic warm-up; its stdin quick-save thread had died at that
+  phase restart (SendError), and there is no signal save, so the speedup restart resumes from 74,861.3M.
 - Known limits: the frozen TS8 opponents (TM13, TM3_final, past V2d-era selves) and the Galactus port (trained at TS8, action delay 7)
   act on the TS6 cadence; possession's per-step retain is not scaled; the kickoff drill's `setter_scale.galactus_drill.chain_dash = 0`
   also zeroes dash pay in kickoff drills.

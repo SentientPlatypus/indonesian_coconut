@@ -1,3 +1,12 @@
+# Speedup (Emmett's plan, Gene "yeah apply it now. just save current as checkpoint and start from there.", 2026-12-12):
+#  - kickoff drill play_on true -> false: the episode ends at the kickoff outcome (first defender touch sent upfield = save,
+#    ball cleared past midfield, or a goal) instead of running the full 4 s.
+#  - the live-Galactus drills (kickoff, musty / double_tap attacker = "galactus") no longer run in past-version opponent
+#    rollouts (opp_weights past dropped -> weight 0 there); they stay on TM13 / TM3_final opponent rollouts. The playback
+#    musty / double_tap drills are unchanged. Why: the Galactus CPU port in any env holds the whole iteration (the batch
+#    waits for the slowest envs), and with 2 collector pools a rollout with one opponent pool counted as an opponent
+#    iteration, so ~87% of iterations ran the port at ~4.7k SPS time-weighted.
+#  - save_every 100M -> 50M.
 # V2j Step 1 (Gene "yeah launch it", Indonesian Coconut group chat 2026-12-12) = train_v2h.toml (exp_V2h/train_v2.toml) at TS6:
 #  - start V2d 74,841M (/opt/dlami/nvme/v2/v2g_init/v2d_74841M_c74750, 270 wide, same obs flags as V2h), ~600M steps
 #    (2000 x 300k) on indococo-train built with TICK_SKIP = 6 (v2j_ts6_launch.sh); critic-only warm-up the first 20M.
@@ -24,7 +33,7 @@ gamma = 0.99625
 lambda = 0.95
 policy_bf16 = false
 critic_bf16 = false
-save_every = 100_000_000
+save_every = 50_000_000
 keep_checkpoints = 3
 iterations = 2000
 critic_warmup_steps = 74861200000
@@ -194,14 +203,14 @@ set = "musty"
 attacker = "galactus"
 weight = 0.0
 carry_goal_side = 0.75
-opp_weights = { past = 0.035, TM13 = 0.035, TM3_final = 0.035 }
+opp_weights = { TM13 = 0.035, TM3_final = 0.035 }
 [[state_setters]]
 kind = "galactus_drill"
 set = "double_tap"
 attacker = "galactus"
 weight = 0.0
 carry_goal_side = 0.75
-opp_weights = { past = 0.035, TM13 = 0.035, TM3_final = 0.035 }
+opp_weights = { TM13 = 0.035, TM3_final = 0.035 }
 spots = { actual = 0.25, goal_line = 0.12, back_post = 0.10, shadow_back = 0.08, front_post = 0.0, backboard_read = 0.15, upfield = 0.20, late_side = 0.10 }
 rebound_jitter = 300.0
 # V2j: 1v1 kickoff drill vs the live Galactus port (5 kickoff spawns, assets/galactus_drill/kickoff_*.csv copied to
@@ -218,14 +227,14 @@ attacker = "galactus"
 handoff_s = 0.0
 weight = 0.0
 mode_weights = { "2" = 0.0, "3" = 0.0 }
-opp_weights = { past = 0.165, TM13 = 0.165, TM3_final = 0.165 }
+opp_weights = { TM13 = 0.165, TM3_final = 0.165 }
 spots = { actual = 1.0, goal_line = 0.0, back_post = 0.0, shadow_back = 0.0, front_post = 0.0, backboard_read = 0.0, upfield = 0.0, late_side = 0.0 }
 pos_noise = 0.0
 vel_noise = 0.0
 timeout_s = 4.0
 touch_bonus = 0.0
 goal_side_bonus = 0.0
-play_on = true
+play_on = false
 # V2e roles: 2v1 attack (weight 0.05), pairs with the double-commit penalty
 [[state_setters]]
 kind = "two_v_one"
