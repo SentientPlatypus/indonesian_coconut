@@ -109,6 +109,15 @@ On top of the policy it adds the search-driven chain dashes from training's offl
   tilted on two wheels, then the chain-link search takes over. If no candidate lands armed well enough, the policy's
   own jump runs unchanged. Check (120 s 1v1 `--chain-search-selftest` on `v2i_76064M.bpk`): chain links
   0.50 -> 7.50/min, floor dashes 1.50 -> 10.50/min, 0 late presses, plan p50 3.3 ms / p99 6.2 ms.
+* **Live-replay fixes + low-velocity acceleration trigger (2026-12-12)**: from the two live replays of the first-jump
+  trigger (live timing was fine; the failures were these): (1) boost is forced off during the tap hop (boost held through
+  the hop floated the car above `z 65` and the dodge became a tumble: 0/8 dashes boosting vs 8/11 not); (2) ground entries
+  are locked out on a stationary centre-ball kickoff (it had hijacked 6 of 11 kickoffs); (3) 0.5 s (60 ticks) lockout after
+  any dodge landing or while a chain window is open, so the entry no longer steals chain links; (4) the live press waits
+  up to 3 ticks until `z <= 28.5` while descending (no early no-boost pops). New proactive **low-velocity acceleration
+  trigger**: on flat floor at `350-1400 uu/s` forward speed, `throttle > 0.5`, `|steer| < 0.3`, `boost < 50`, policy not
+  pressing jump, same Titan gate, at most one plan per 90 ticks, it plans the same ground entry (chain dash as an
+  acceleration mechanic).
 
 How to test it live:
 

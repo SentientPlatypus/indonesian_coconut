@@ -372,6 +372,16 @@ The A-link watcher (`experiments/v2g_alinks_watch.sh`, tmux `v2g_alinks`) follow
   `chain_search::tests::ground_entry_lands_armed_from_flat_drive`, `deploy_search::tests::ground_entry_frame_fires_tap_then_dash`.
   120 s 1v1 `--chain-search-selftest` on `checkpoints_to_test/v2i_76064M.bpk`: chain links 0.50 -> 7.50/min (1 -> 29),
   floor dashes 1.50 -> 10.50/min, 0 late presses, plan p50 3.3 ms / p99 6.2 ms (< 30 ms budget).
+- *Live-replay fixes + low-velocity trigger* (deploy only, 2026-12-12, uncommitted; from replay-analysis/v2i_cs_ground_trigger/findings.md):
+  (1) `ground_entry_ctl` forces boost off for t <= press tick (boost through the hop floated the car above z 65 and the
+  dodge became a tumble: 0/8 dashes boosting vs 8/11 not); rollout and live share it, so both agree. (2) Ground entries
+  (policy jump or low-velocity trigger) are skipped when `is_kickoff(ball)` (centre ball, |x|,|y| < 10, speed < 50).
+  (3) `DeploySearch.last_land` (any dodge landing) + `ctl.want(t) != Policy`: no ground entry for 60 ticks after a landing or
+  while a chain window is open. (4) Live press guard: while descending with z > 28.5 the press waits up to 3 ticks past its
+  planned tick (pre-dash lean continues). (5) `low_vel_accel_intent`: grounded on flat floor, forward speed >= 350, speed <= 1400,
+  throttle > 0.5, |steer| < 0.3, pitch <= 0.1, CarState.boost < 50 (0..100 scale) and the policy not pressing jump, at most
+  one plan per 90 ticks (`last_low_vel_plan`), same Titan gate and kickoff / lockout checks, then the same
+  `plan_ground_entry`. Tests: `deploy_search::tests::{ground_entry_never_boosts_through_the_hop, kickoff_lockout_and_press_wait, low_vel_accel_gate}`.
 - *Planner scaffold, offline* (`src/planner.rs`, `indococo-train planner-bench`): PPO top-K + keep-current + Gumbel-tail candidates, 120-tick
   rollouts with PPO driving both sides at temperature 0.5 (common random numbers), leaf = critic + `ball_w` x `ball_term` (ball-physics
   goal-within-3 s, `tools/ball_mix.py` is the Python twin) or the goal terminal, override only above a 0.1 margin. Tests

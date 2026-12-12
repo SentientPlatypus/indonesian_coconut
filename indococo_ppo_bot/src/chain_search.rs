@@ -636,11 +636,13 @@ pub const GROUND_DIRS: usize = 5;
 pub const GROUND_MIN_SCORE: f32 = -20.0;
 
 /// Controls on tick t of a ground-jump entry candidate: 1-tick tap jump at t = 0, gentle nose-up during the hop,
-/// wavedash dodge at GROUND_DELAYS[c.delay], then policy drive.
+/// wavedash dodge at GROUND_DELAYS[c.delay], then policy drive. Boost is off through the hop and the dodge press
+/// (t <= at): boosting while pitched nose-up floats the car above DODGE_MAX_Z so the dodge fires as a mid-air tumble
+/// (live replays: 0/8 dashes with boost held vs 8/11 without); it resumes after the press.
 #[must_use]
 pub fn ground_entry_ctl(c: EntryCand, t: usize, base: &CarControls) -> CarControls {
-    let d = policy_drive(base);
     let at = GROUND_DELAYS[c.delay];
+    let d = CarControls { boost: base.boost && t > at, ..policy_drive(base) };
     let (pitch_dir, roll_dir) = DIRS[c.dir];
     if t == 0 {
         CarControls { jump: true, ..d }
