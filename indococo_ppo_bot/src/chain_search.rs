@@ -624,6 +624,115 @@ pub fn plan_entry(root: &Arena, car: usize, base: CarControls, held: bool, pool:
     best
 }
 
+/// Ground-jump interception delays (ticks after a 1-tick floor tap jump at t = 0). A 1-tick tap jump has
+/// ~292 uu/s upward impulse under -650 uu/s^2 gravity, peaking around tick 54 and returning near the floor
+/// around ticks 84..112.
+pub const GROUND_DELAYS: [usize; 10] = [78, 82, 86, 90, 94, 98, 102, 106, 110, 114];
+/// Rollout length for ground-jump entry search: latest press (114) + wavedash window (30) + settle.
+pub const GROUND_HORIZON: usize = 148;
+/// Only forward and side dodge directions (indices 0..5 of DIRS) are tried when intercepting a forward ground jump.
+pub const GROUND_DIRS: usize = 5;
+/// Minimum touchdown score required to replace the policy's ground jump with a hop-wavedash entry.
+pub const GROUND_MIN_SCORE: f32 = -20.0;
+
+/// Controls on tick t of a ground-jump entry candidate: 1-tick tap jump at t = 0, gentle nose-up during the hop,
+/// wavedash dodge at GROUND_DELAYS[c.delay], then policy drive.
+#[must_use]
+pub fn ground_entry_ctl(c: EntryCand, t: usize, base: &CarControls) -> CarControls {
+    let d = policy_drive(base);
+    let at = GROUND_DELAYS[c.delay];
+    let (pitch_dir, roll_dir) = DIRS[c.dir];
+    if t == 0 {
+        CarControls { jump: true, ..d }
+    } else if t == at {
+        CarControls { jump: true, pitch: pitch_dir, roll: roll_dir, ..d }
+    } else if t < at {
+        // Gentle nose-up in the first half of the hop and a slight roll lean into the dodge direction right before
+        // pressing so the wavedash lands tilted on two wheels (~15 deg roll) ready for immediate chain links.
+        let pitch = if t <= 40 { 0.3 } else { 0.0 };
+        let roll = if t >= at.saturating_sub(24) && roll_dir != 0.0 { roll_dir * 0.45 } else { 0.0 };
+        CarControls { pitch, roll, ..d }
+    } else {
+        d
+    }
+}
+
+/// Rolls one ground-jump entry candidate on a state-copied arena. Returns (score, armed landing).
+// shortcut: fixed 0.3 nose-up pitch for ticks 1..=40; upgrade by adding hop-tilt to the search grid if wall/ramp hops miss.
+fn ground_entry_rollout(a: &mut Arena, car: usize, c: EntryCand, base: &CarControls) -> (f32, bool) {
+    let mut truth = Truth::new(a.get_car_state(car), false);
+    let (mut start, mut land, mut vz, mut tq): (Option<usize>, Option<usize>, f32, f32) = (None, None, 0.0, 0.0);
+    let at = GROUND_DELAYS[c.delay];
+    for t in 0..GROUND_HORIZON {
+        if t == at {
+            let st = a.get_car_state(car);
+            if st.is_on_ground() || st.phys.pos.z > 65.0 || st.phys.vel.z > 0.0 {
+                return (-1000.0, false); // already landed, too high, or still rising
+            }
+        }
+        a.set_car_controls(car, ground_entry_ctl(c, t, base));
+        a.step_tick();
+        let st = a.get_car_state(car);
+        let (s, l) = truth.tick(st);
+        if s && start.is_none() {
+            (start, tq) = (Some(t), st.flip_rel_torque.x);
+        }
+        if l && start.is_some() && land.is_none() {
+            (land, vz) = (Some(t), st.phys.vel.z);
+        }
+        if let (Some(l0), Some(s0)) = (land, start)
+            && t == l0 + ENTRY_SETTLE
+        {
+            let armed = l0 - s0 <= WAVEDASH;
+            return (entry_score(st, vz, tq, armed), armed);
+        }
+    }
+    (-1000.0, false)
+}
+
+/// Searches a low 1-tick hop + wavedash entry when the policy starts a ground jump on open floor (e.g. a normal
+/// front flip). Only commits when a candidate lands armed with score >= GROUND_MIN_SCORE; otherwise returns cand None
+/// so the policy's own jump runs unchanged.
+#[must_use]
+pub fn plan_ground_entry(root: &Arena, car: usize, base: CarControls, pool: &rayon::ThreadPool, scratch: &mut Scratch) -> EntryPlan {
+    let cands: Vec<EntryCand> = (0..GROUND_DELAYS.len()).flat_map(|delay| (0..GROUND_DIRS).map(move |dir| EntryCand { delay, dir })).collect();
+    let per = cands.len().div_ceil(pool.current_num_threads().max(1) * 2);
+    let chunks: Vec<&[EntryCand]> = cands.chunks(per).collect();
+    scratch.fit(root, chunks.len());
+    let Scratch { tasks, .. } = scratch;
+    for (a, _) in tasks.iter_mut().take(chunks.len()) {
+        a.copy_state(root);
+    }
+    let scored: Vec<(EntryCand, f32, bool)> = pool.install(|| {
+        tasks[..chunks.len()]
+            .par_iter_mut()
+            .zip(chunks.par_iter())
+            .flat_map_iter(|((a, b), ch)| {
+                ch.iter()
+                    .map(|&c| {
+                        b.copy_state(a);
+                        let (sc, armed) = ground_entry_rollout(b, car, c, &base);
+                        (c, sc, armed)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    });
+    let mut best = EntryPlan {
+        cand: None,
+        score: GROUND_MIN_SCORE,
+        noop: GROUND_MIN_SCORE,
+        n_cands: scored.len(),
+        n_armed: scored.iter().filter(|x| x.2).count(),
+    };
+    for (c, sc, armed) in scored {
+        if armed && sc > best.score {
+            (best.cand, best.score) = (Some(c), sc);
+        }
+    }
+    best
+}
+
 /// Entry-search arming gate (Emmett 2026-12-10), CHAIN_SEARCH_GATE=1: the search arms only when the car is at least
 /// CHAIN_SEARCH_GATE_DIST (default 1500) uu from the ball and no opponent is within CHAIN_SEARCH_GATE_OPP (default
 /// 1000) uu of the ball while closing on it. Off = always armed (the 2026-12-10 baseline).
@@ -847,6 +956,32 @@ mod tests {
         let (p1, p4) = (plan_entry(&a, car, base, false, &pool(1), &mut s1), plan_entry(&a, car, base, false, &pool(4), &mut s4));
         assert_eq!(p1, p4);
         assert_eq!(p1.n_cands, ENTRY_DELAYS.len() * DIRS.len());
+    }
+
+    /// Ground-jump interception converts a flat floor drive jump into a low tap-hop + armed wavedash entry,
+    /// deterministically across 1 and 4 threads.
+    #[test]
+    fn ground_entry_lands_armed_from_flat_drive() {
+        let mut a = Arena::default_standard();
+        let car = a.add_car(Team::Blue, CarConfig::octane());
+        let mut st = *a.get_car_state(car);
+        st.phys.pos = Vec3A::new(0.0, -2000.0, 17.01);
+        st.phys.vel = Vec3A::new(0.0, 900.0, 0.0);
+        st.phys.rot_mat = Mat3A::from_cols(Vec3A::Y, Vec3A::NEG_X, Vec3A::Z);
+        a.set_car_state(car, st);
+        for _ in 0..8 {
+            a.set_car_controls(car, CarControls { throttle: 1.0, ..CarControls::DEFAULT });
+            a.step_tick();
+        }
+        let base = CarControls { jump: true, throttle: 1.0, ..CarControls::DEFAULT };
+        let pool = |n| rayon::ThreadPoolBuilder::new().num_threads(n).build().expect("pool");
+        let (mut s1, mut s4) = (Scratch::default(), Scratch::default());
+        let (p1, p4) = (plan_ground_entry(&a, car, base, &pool(1), &mut s1), plan_ground_entry(&a, car, base, &pool(4), &mut s4));
+        eprintln!("ground_entry: {p1:?}");
+        assert_eq!(p1, p4);
+        assert_eq!(p1.n_cands, GROUND_DELAYS.len() * GROUND_DIRS);
+        assert!(p1.n_armed > 0, "expected at least one armed hop-wavedash from flat drive: {p1:?}");
+        assert!(p1.cand.is_some(), "expected ground entry to beat GROUND_MIN_SCORE: {p1:?}");
     }
 
     /// `cargo test --release ... chain_search::tests::clone_and_tick_cost -- --ignored --nocapture`: µs per arena clone

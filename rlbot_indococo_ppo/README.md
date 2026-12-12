@@ -101,6 +101,14 @@ On top of the policy it adds the search-driven chain dashes from training's offl
   and the best entry is executed.
 * **Chain-link search**: after a dash lands, the next link (press tick, direction, wait roll) is planned the same
   way inside the 0.3 s link window.
+* **First-jump ground entry (new, 2026-12-12)**: before, the search only took over wavedash intents that were already
+  airborne, so a ground jump that turned into a plain front flip was left alone. Now, when the policy presses a fresh
+  jump on flat floor (on ground, `z < 25`, upright, forward speed >= 350 uu/s and speed < 2150 uu/s, not leaning back:
+  `policy.pitch <= 0.1`) and the Titan gate passes, the search plans a ground entry: it swaps the jump for a 1-tick tap
+  hop with a gentle nose-up, leans the roll into the dodge direction just before the press, and wavedashes on landing
+  tilted on two wheels, then the chain-link search takes over. If no candidate lands armed well enough, the policy's
+  own jump runs unchanged. Check (120 s 1v1 `--chain-search-selftest` on `v2i_76064M.bpk`): chain links
+  0.50 -> 7.50/min, floor dashes 1.50 -> 10.50/min, 0 late presses, plan p50 3.3 ms / p99 6.2 ms.
 
 How to test it live:
 

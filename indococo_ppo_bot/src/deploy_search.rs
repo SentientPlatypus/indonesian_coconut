@@ -18,7 +18,7 @@ use std::sync::{Mutex, OnceLock};
 
 use rlgymppo_utils::rocketsim::{Arena, CarControls};
 
-use crate::chain_search::{self as cs, Ctl, EntryCand, Scratch, Truth, Want, ENTRY_DELAYS, ENTRY_HORIZON, WAVEDASH};
+use crate::chain_search::{self as cs, Ctl, EntryCand, Scratch, Truth, Want, ENTRY_DELAYS, ENTRY_HORIZON, GROUND_DELAYS, GROUND_HORIZON, WAVEDASH};
 
 /// Default arming gate for the pack: (ball distance uu, opponent-near-ball uu (0 = off), max closing speed uu/s).
 /// Chosen from the Dec 11 offline A/B (replay-analysis/search_research/entry_search_ab_titan.md).
@@ -151,6 +151,36 @@ pub fn entry_frame(c: EntryCand, age: usize, base: &CarControls, pressed: bool) 
     }
 }
 
+/// The policy pressed a fresh ground jump while driving forward on flat floor (open-field / kickoff front-flip
+/// intent, not an aerial lean-back or already supersonic).
+#[must_use]
+fn ground_flip_intent(policy: &CarControls, prev_sent_jump: bool, st: &rlgymppo_utils::rocketsim::CarState) -> bool {
+    if !policy.jump || prev_sent_jump || policy.pitch > 0.1 {
+        return false;
+    }
+    if !st.is_on_ground() || st.is_demoed || st.phys.pos.z >= 25.0 || st.phys.rot_mat.z_axis.z <= 0.9 {
+        return false;
+    }
+    let fwd = st.phys.vel.dot(st.phys.rot_mat.x_axis);
+    fwd >= 350.0 && st.phys.vel.length() < 2150.0
+}
+
+/// Controls on tick `age` of a ground-jump entry plan: 1-tick tap jump at age 0, gentle nose-up hop, and wavedash
+/// press on the first frame at or after GROUND_DELAYS[c.delay] (`pressed` tracks the dodge press).
+#[must_use]
+pub fn ground_entry_frame(c: EntryCand, age: usize, base: &CarControls, pressed: bool) -> (CarControls, bool, bool) {
+    let at = GROUND_DELAYS[c.delay];
+    if age == 0 {
+        (cs::ground_entry_ctl(c, 0, base), false, false)
+    } else if !pressed && age >= at {
+        (cs::ground_entry_ctl(c, at, base), true, age > at)
+    } else if age < at {
+        (cs::ground_entry_ctl(c, age, base), false, false)
+    } else {
+        (cs::ground_entry_ctl(c, at + 1, base), false, false)
+    }
+}
+
 /// Per-agent search state ([`rlgymppo_rlbot::TickHook`]).
 #[derive(Default)]
 pub struct DeploySearch {
@@ -158,8 +188,8 @@ pub struct DeploySearch {
     truth: Option<Truth>,
     last_start: Option<usize>,
     ctl: Ctl,
-    /// Entry plan in force: (candidate or None = keep the policy's dash, decision frame, policy controls, pressed).
-    entry: Option<(Option<EntryCand>, usize, CarControls, bool)>,
+    /// Entry plan in force: (candidate or None = keep the policy's dash, decision frame, policy controls, pressed, ground).
+    entry: Option<(Option<EntryCand>, usize, CarControls, bool, bool)>,
     /// Chain commit bookkeeping: (decision frame, policy controls at the decision, press sent).
     chain: Option<(usize, CarControls, bool)>,
     prev_sent_jump: bool,
@@ -184,7 +214,7 @@ impl rlgymppo_rlbot::TickHook for DeploySearch {
                 let (s, l) = tr.tick(&st);
                 if s {
                     self.last_start = Some(t);
-                    let entry_in_control = self.entry.is_some_and(|(c, _, _, p)| c.is_some() && p);
+                    let entry_in_control = self.entry.is_some_and(|(c, _, _, p, _)| c.is_some() && p);
                     st_add.search_dodges += usize::from(entry_in_control || self.chain.is_some_and(|(_, _, p)| p));
                 }
                 let armed = l && self.last_start.is_some_and(|s0| t.saturating_sub(s0) <= WAVEDASH);
@@ -198,9 +228,11 @@ impl rlgymppo_rlbot::TickHook for DeploySearch {
             }
         }
         let mut out: Option<CarControls> = None;
-        // entry search on a dash intent at a decision
-        let entry_free = self.entry.is_none_or(|(_, t0, _, _)| t >= t0 + ENTRY_HORIZON);
-        if decided && entry_free && (released || fresh_dash(&policy, self.prev_sent_jump, &st)) {
+        // entry search on a dash intent (airborne wavedash or open-field ground jump) at a decision
+        let entry_free = self.entry.is_none_or(|(_, t0, _, _, g)| t >= t0 + if g { GROUND_HORIZON } else { ENTRY_HORIZON });
+        let air_intent = released || fresh_dash(&policy, self.prev_sent_jump, &st);
+        let ground_intent = !air_intent && self.ctl.commit.is_none() && ground_flip_intent(&policy, self.prev_sent_jump, &st);
+        if decided && entry_free && (air_intent || ground_intent) {
             st_add.entry_intents += 1;
             let a = arena.get_arena_state();
             let team = a.cars.iter().find(|(i, _)| i.idx == car).map_or(a.cars[car].0.team, |(i, _)| i.team);
@@ -208,21 +240,29 @@ impl rlgymppo_rlbot::TickHook for DeploySearch {
             let why = cs::gate_block(&cs::gate(), (st.phys.pos, st.phys.vel), (a.ball.phys.pos, a.ball.phys.vel), &opps);
             if why == 0 {
                 let c0 = std::time::Instant::now();
-                let ep = cs::plan_entry(arena, car, policy, released, pool(), &mut self.scratch);
+                let ep = if ground_intent {
+                    cs::plan_ground_entry(arena, car, policy, pool(), &mut self.scratch)
+                } else {
+                    cs::plan_entry(arena, car, policy, released, pool(), &mut self.scratch)
+                };
                 st_add.entry_ms.push(c0.elapsed().as_secs_f64() * 1e3);
                 st_add.entry_plans += 1;
                 st_add.entry_moved += usize::from(ep.cand.is_some());
-                self.entry = Some((ep.cand, t, policy, false));
+                self.entry = Some((ep.cand, t, policy, false, ground_intent));
             } else {
                 st_add.entry_blocked[usize::from(why).clamp(1, 3) - 1] += 1;
             }
         }
-        if let Some((Some(c), t0, base, pressed)) = self.entry
-            && t < t0 + ENTRY_HORIZON
+        if let Some((Some(c), t0, base, pressed, ground)) = self.entry
+            && t < t0 + if ground { GROUND_HORIZON } else { ENTRY_HORIZON }
         {
-            let (ctl, now, late) = entry_frame(c, t - t0, &base, pressed);
+            let (ctl, now, late) = if ground {
+                ground_entry_frame(c, t - t0, &base, pressed)
+            } else {
+                entry_frame(c, t - t0, &base, pressed)
+            };
             st_add.late_presses += usize::from(late);
-            self.entry = Some((Some(c), t0, base, pressed || now));
+            self.entry = Some((Some(c), t0, base, pressed || now, ground));
             out = Some(ctl);
         } else {
             // chain search in an armed window
@@ -294,5 +334,22 @@ mod tests {
         let (a, now, _) = entry_frame(c, 7, &base, true);
         assert!(!a.jump && !now); // after the press: drive only
         assert!((quantile(&[3.0, 1.0, 2.0], 0.5) - 2.0).abs() < 1e-9 && quantile(&[], 0.5).is_nan());
+    }
+
+    #[test]
+    fn ground_entry_frame_fires_tap_then_dash() {
+        let base = CarControls { jump: true, throttle: 1.0, ..CarControls::DEFAULT };
+        let c = EntryCand { delay: 1, dir: 2 }; // press at GROUND_DELAYS[1] = 82
+        let at = GROUND_DELAYS[1];
+        let (a0, now0, late0) = ground_entry_frame(c, 0, &base, false);
+        assert!(a0.jump && !now0 && !late0); // 1-tick tap jump
+        let (a1, now1, late1) = ground_entry_frame(c, 10, &base, false);
+        assert!(!a1.jump && a1.pitch > 0.0 && !now1 && !late1); // hop nose-up
+        let (a_at, now_at, late_at) = ground_entry_frame(c, at, &base, false);
+        assert!(a_at.jump && now_at && !late_at); // wavedash on time
+        let (a_late, now_late, late_late) = ground_entry_frame(c, at + 2, &base, false);
+        assert!(a_late.jump && now_late && late_late); // skipped frame still presses once
+        let (a_after, now_after, _) = ground_entry_frame(c, at + 3, &base, true);
+        assert!(!a_after.jump && !now_after); // after press: drive only
     }
 }

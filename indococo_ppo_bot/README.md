@@ -353,6 +353,25 @@ The A-link watcher (`experiments/v2g_alinks_watch.sh`, tmux `v2g_alinks`) follow
   `indococo-rlbot --chain-search --chain-search-selftest <s>` runs a 1v1 in RocketSim (car 0 plain policy, car 1 the real
   RLBot agent + search through generated packets), prints dodges / dashes / links per minute and the plan latency, and fails
   unless entry and chain plans fired and plan p99 < `INDOCOCO_CHAIN_SEARCH_BUDGET_MS` (30).
+- *First-jump ground-entry interception* (deploy only, 2026-12-12): before this, entry search only fired on an
+  airborne wavedash intent (`fresh_dash` / trigger release), so a normal ground jump that became a front flip was never
+  converted (Chiefs' V2i real-game replays: 33 of 38 non-kickoff gated open-field dodges were plain airborne flips).
+  Now `DeploySearch::tick` also checks `ground_flip_intent` when there is no air intent and no chain link is committed:
+  the policy presses jump fresh (`!prev_sent_jump`), `policy.pitch <= 0.1` (not leaning back for an aerial), the car is on
+  the ground, not demoed, `z < 25` and upright (`rot z_axis.z > 0.9`, flat floor), forward speed >= 350 uu/s and total
+  speed < 2150 uu/s (not supersonic). On a decision frame the same `gate_block` Titan gate runs, then
+  `chain_search::plan_ground_entry` instead of `plan_entry`: 50 candidates (`GROUND_DELAYS` = 10 dodge delays
+  78..114 ticks x `GROUND_DIRS` = 5 forward / side directions) rolled out `GROUND_HORIZON` = 148 ticks on shadow-arena
+  state copies. `ground_entry_ctl`: a 1-tick tap jump at t = 0, pitch 0.3 (gentle nose-up) on ticks 1..=40, roll
+  `roll_dir * 0.45` in the 24 ticks before the press (pre-dash lean so it lands tilted ~15 deg on two wheels), the
+  wavedash dodge at the chosen delay, then policy drive. A candidate is rejected if at the press the car is already
+  grounded, z > 65 or still rising. The plan is used only if the best candidate lands armed with score >=
+  `GROUND_MIN_SCORE` (-20); otherwise the policy's own jump runs unchanged. `ground_entry_frame` executes it (press on
+  the first frame at or after its delay, late presses counted); the ground plan holds the entry for `GROUND_HORIZON`,
+  and the armed landing hands to the normal `Ctl` chain-link search. Tests:
+  `chain_search::tests::ground_entry_lands_armed_from_flat_drive`, `deploy_search::tests::ground_entry_frame_fires_tap_then_dash`.
+  120 s 1v1 `--chain-search-selftest` on `checkpoints_to_test/v2i_76064M.bpk`: chain links 0.50 -> 7.50/min (1 -> 29),
+  floor dashes 1.50 -> 10.50/min, 0 late presses, plan p50 3.3 ms / p99 6.2 ms (< 30 ms budget).
 - *Planner scaffold, offline* (`src/planner.rs`, `indococo-train planner-bench`): PPO top-K + keep-current + Gumbel-tail candidates, 120-tick
   rollouts with PPO driving both sides at temperature 0.5 (common random numbers), leaf = critic + `ball_w` x `ball_term` (ball-physics
   goal-within-3 s, `tools/ball_mix.py` is the Python twin) or the goal terminal, override only above a 0.1 margin. Tests
