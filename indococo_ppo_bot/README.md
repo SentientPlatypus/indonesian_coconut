@@ -217,7 +217,7 @@ the fork's `rgpu_backend.rs TICKS = 6` (`/opt/dlami/nvme/v2/ts6_bin/indococo-tra
   and tandem kept; new low-momentum ground chain start (`chain_dash` ground, 350-1400 uu/s, boost 0-20, weight 0.06); new 1v1 kickoff
   drill (`galactus_drill set = "kickoff"`, `assets/galactus_drill/kickoff_*.csv`: 5 kickoff spawns, Galactus blue attacking +y from the
   standard spawn, us on the point reflection, ball at rest on the centre spot; `attacker = "galactus"`, `handoff_s = 0`, spot `actual`,
-  no noise, no drill bonuses, `play_on`, 8 s timeout; `opp_weights` 0.165 per opponent kind, `mode_weights` 2 / 3 = 0 = 11.9% of 1v1
+  no noise, no drill bonuses, `play_on`, 4 s timeout (8 s for the first 10 iterations); `opp_weights` 0.165 per opponent kind, `mode_weights` 2 / 3 = 0 = 11.9% of 1v1
   opponent rollouts).
 - Known limits: the frozen TS8 opponents (TM13, TM3_final, past V2d-era selves) and the Galactus port (trained at TS8, action delay 7)
   act on the TS6 cadence; possession's per-step retain is not scaled; the kickoff drill's `setter_scale.galactus_drill.chain_dash = 0`

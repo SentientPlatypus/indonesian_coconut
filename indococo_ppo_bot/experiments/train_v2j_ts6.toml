@@ -206,7 +206,8 @@ spots = { actual = 0.25, goal_line = 0.12, back_post = 0.10, shadow_back = 0.08,
 rebound_jitter = 300.0
 # V2j: 1v1 kickoff drill vs the live Galactus port (5 kickoff spawns, assets/galactus_drill/kickoff_*.csv copied to
 # __RUN__/drill_bank): Galactus drives the opponent car from tick 0 (handoff_s 0), we start on the mirrored spawn, play goes
-# on after the first touch (play_on) until a goal or 8 s. Frozen-opponent 1v1 rollouts only (mode_weights 2 / 3 = 0):
+# on after the first touch (play_on) until a goal or 4 s (8 s at launch; Emmett approved 4 s on 2026-12-12: Galactus
+# touches at 1.97-2.57 s and kickoff goals land within ~4 s, and the live port makes 8 s drill episodes slow the run). Frozen-opponent 1v1 rollouts only (mode_weights 2 / 3 = 0):
 # 0.165 per opponent kind = ~12% of 1v1 opponent rollouts. No touch / goal-side drill bonus; dash pay off as for every
 # galactus_drill (setter_scale.galactus_drill.chain_dash = 0 in the reward toml).
 [[state_setters]]
@@ -221,7 +222,7 @@ opp_weights = { past = 0.165, TM13 = 0.165, TM3_final = 0.165 }
 spots = { actual = 1.0, goal_line = 0.0, back_post = 0.0, shadow_back = 0.0, front_post = 0.0, backboard_read = 0.0, upfield = 0.0, late_side = 0.0 }
 pos_noise = 0.0
 vel_noise = 0.0
-timeout_s = 8.0
+timeout_s = 4.0
 touch_bonus = 0.0
 goal_side_bonus = 0.0
 play_on = true
