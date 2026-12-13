@@ -1,0 +1,21 @@
+# V2k-b (TS4; Emmett's spec, Gene "yeah do that. pay more.", Indonesian Coconut 2026-12-13) = v2k_ts4.toml with the Titan tilt /
+# alternating pay raised (V2k paid them ~0.1% of the step's |reward|; goal ~1-2%, never above 3%) and the tilt pose read over a
+# window. Guards unchanged: up.z > 0.7, z <= 40 per tick, dv_xy >= 200 or v_xy >= 2000, link gap >= 0.08 s, 28 deg roll ceiling,
+# touchdown |yaw slip| <= 25 deg.
+#  - tilt on links 0.4 -> 2.0 x the settled link's pay (v2k_tilt_bonus).
+#  - tilt on guarded chain entries (lone / entry wavedash) 1.0 x that touchdown's pay (new v2kb_entry_tilt_bonus; in V2k entries
+#    used the link bonus 0.4).
+#  - alternating tilt 0.3 -> 1.0 x the link's pay on dodge-only links after the entry (v2k_alt_bonus; sign read at the touchdown).
+#  - hop-interrupted links 0.25 -> 0.1 (v2k_hop_link_mult).
+#  - tilt pose over touchdown +-2 ticks (new v2kb_tilt_window_ticks): roll = the in-window tick with the largest |roll| still
+#    <= 28 deg (it must reach 10 deg), roll rate = the window's max |rate|; paid when the window closes (<= 2 ticks late).
+# Logged (V2h/ prefix): chain pay share tilt (links) / entry tilt / alt, tilted landing share, tilted entry share, alternating tilt
+# link share, hop link share.
+extends = "v2k_ts4.toml"
+
+[chain_dash]
+v2k_hop_link_mult = 0.1
+v2k_tilt_bonus = 2.0
+v2k_alt_bonus = 1.0
+v2kb_entry_tilt_bonus = 1.0
+v2kb_tilt_window_ticks = 2

@@ -10,7 +10,7 @@
 #  - alternating tilt: a dodge-only 2nd+ link whose touchdown roll flips side vs the previous touchdown of the chain (both
 #    |roll| >= 8 deg) pays +0.3 x that link's pay.
 # Logged (V2h/ prefix): chain pay share tilt / alt, tilted landing share, alternating tilt link share, hop link share.
-# shortcut: roll / rate / slip are sampled at the touchdown tick only; widen to +-2 ticks if the tilted-landing share stays near 0.
+# Roll / rate / slip are read at the touchdown tick here; V2k-b (v2kb_ts4.toml) reads roll / rate over touchdown +-2 ticks.
 extends = "v2j_ts4.toml"
 
 [chain_dash]

@@ -1683,4 +1683,24 @@ mod extends_tests {
         // the built reward runs and reports the V2k metrics
         let _ = c.build();
     }
+
+    /// V2k-b reward (TS4): v2k_ts4 with link tilt x2.0, entry tilt x1.0, alternating x1.0, hop links x0.1 and the +-2 tick tilt window;
+    /// every other chain_dash field (guards, pose gates) and the weights are v2k_ts4's; v2k_ts4 keeps the V2k-b params at 0 (= V2k).
+    #[test]
+    fn v2kb_ts4_reward_template() {
+        let c = RewardConfig::from_file(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/experiments/v2kb_ts4.toml"))).expect("v2kb_ts4.toml");
+        let k = RewardConfig::from_file(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/experiments/v2k_ts4.toml"))).expect("v2k_ts4.toml");
+        let (p, kp) = (&c.chain_dash, &k.chain_dash);
+        assert_eq!((p.v2k_hop_link_mult, p.v2k_tilt_bonus, p.v2k_alt_bonus, p.v2kb_entry_tilt_bonus, p.v2kb_tilt_window_ticks), (0.1, 2.0, 1.0, 1.0, 2));
+        assert_eq!((kp.v2kb_entry_tilt_bonus, kp.v2kb_tilt_window_ticks), (0.0, 0), "v2k_ts4 behaves as before");
+        let same = super::ChainDashParams { v2k_hop_link_mult: 0.25, v2k_tilt_bonus: 0.4, v2k_alt_bonus: 0.3, v2kb_entry_tilt_bonus: 0.0, v2kb_tilt_window_ticks: 0, ..p.clone() };
+        assert_eq!(&same, kp, "guards and pose gates unchanged");
+        assert_eq!((p.v2k_tilt_min_deg, p.v2k_tilt_max_deg, p.v2k_tilt_min_rate, p.v2k_tilt_max_slip_deg, p.v2k_alt_min_deg), (10.0, 28.0, 2.5, 25.0, 8.0));
+        assert_eq!((p.v2j_min_up_z, p.v2j_max_z, p.v2j_min_gain, p.v2j_escape_speed), (0.7, 40.0, 200.0, 2000.0));
+        let (w, kw) = (&c.weights, &k.weights);
+        for (a, b) in [(w.vel_ball_to_goal, kw.vel_ball_to_goal), (w.speed_to_ball, kw.speed_to_ball), (w.goal, kw.goal), (w.chain_dash, kw.chain_dash), (w.boost_waste, kw.boost_waste)] {
+            assert_eq!(a, b);
+        }
+        let _ = c.build();
+    }
 }

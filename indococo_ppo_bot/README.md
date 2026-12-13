@@ -209,8 +209,32 @@ Data flow: RocketGPU tick -> per-tick V2e ring (now also `right_z`, `roll_rate`,
   live-Galactus drills (~6k SPS vs ~45k) until the first 250M-step version is saved (a first start without them was stopped after 10 iterations and restarted with them).
 - **Tests**: `rewards::chain_dash v2k_*` (flat 2 deg / over-rolled 45 deg / slow roll / yaw slip 30 deg / inverted up.z get no tilt, 16 deg + 3.5 rad/s gets exactly 0.4 x pay, +15 -> -16 gets +30%, same side / |roll| < 8 / hop link do not,
   hop link = x0.25 incl. the flat bonus, defaults = V2j), `rewards::config v2k_ts4_reward_template`, `setters v2k_ts4_train_template_mix`.
-- Known limits: roll / roll rate / slip are sampled at the touchdown tick (widen to +-2 ticks if the tilted-landing share stays ~0); `is_jumping` marks a hop only once the jump is in progress (a jump + dodge in the same tick is a
+- Known limits: roll / roll rate / slip are sampled at the touchdown tick (V2k-b reads roll / rate over +-2 ticks, below); `is_jumping` marks a hop only once the jump is in progress (a jump + dodge in the same tick is a
   rock dodge); the alternating bonus needs the previous touchdown in the same chain; the tilt bonus rides on the (small) lone-wavedash / link pay, so its absolute size is modest by design.
+
+**V2k-b (tilt / alternating pay raised on top of V2k; Emmett's spec, Gene "yeah do that. pay more.", 2026-12-13, hot restart from v2k_ts4).**
+Rewards `experiments/v2kb_ts4.toml` (extends `v2k_ts4.toml`), train template `experiments/train_v2kb_ts4.toml` (= `train_v2k_ts4.toml` with only the reward file changed;
+no critic warm-up), launcher `experiments/v2kb_ts4_launch.sh` (run dir `/opt/dlami/nvme/v2/v2kb_ts4` symlinked at `~/ippo_runs/v2kb_ts4`, tmux `v2kb_ts4`, `START_CK` = newest
+`v2k_ts4` checkpoint, its `policy_versions` copied in, binary `/opt/dlami/nvme/v2/ts4_v2kb_bin/indococo-train` built from `v2kb_src` into `v2kb_tgt`). Goal: the tilt + alternating
+terms from ~0.1% of the step's |reward| to ~1-2% (never above 3%). Guards unchanged (`up_z` > 0.7, z <= 40 per tick, speed-gain gate, 28 deg roll ceiling, touchdown |slip| <= 25 deg).
+- **Numbers**: link tilt `v2k_tilt_bonus` 0.4 -> 2.0; entry tilt (new `v2kb_entry_tilt_bonus`) 1.0 x the lone / entry wavedash pay (V2k: entries used the link bonus 0.4; 0 = still the
+  link bonus); alternating `v2k_alt_bonus` 0.3 -> 1.0 (dodge-only links after the entry, sign read at the touchdown tick as in V2k); hop links `v2k_hop_link_mult` 0.25 -> 0.1.
+- **Tilt window** (new `v2kb_tilt_window_ticks` = 2; 0 = V2k's touchdown tick): no RocketGPU change, the tracker already sees every tick in order, so `CarDash` keeps the last two ticks'
+  (|roll|, |roll rate|) (`tilt_hist`) and a guarded touchdown opens a `TiltWindow` (`v2kb_open_tilt`) from them plus the touchdown; the next 2 ticks join it and it closes
+  (`v2kb_close_tilt`) 2 ticks after the touchdown, which can be in the next decision (the bonus is paid then; a demo / episode reset drops an open window). Roll = the in-window
+  tick with the largest |roll| still <= 28 deg (equivalently: some in-window tick has |roll| in [10, 28]); roll rate = the window's max |rate| (any tick); slip = the touchdown tick.
+  The pay base is fixed at the touchdown (entry wavedash pay or the settled link pay), so the window cannot pay without the guarded speed gain.
+- **V2ePay / metrics**: `entry_tilt` (new component, entries) and `tilt` (now links only; in V2k it held both, the reward sum is the same); counters `entry_landing_n` / `entry_tilt_n`
+  (also inside `landing_n` / `tilt_n`). New keys `V2h/chain pay share entry tilt` and `V2h/tilted entry share`; `V2h/chain pay share tilt` is now the link tilt only.
+- **Pay estimate** (v2k_ts4 last 50 iterations: entry 0.84%, link 0.0035%, tilt 0.103%, alt 0.0001% of |reward|; tilted 35%, hop links 50%): entry tilt ~0.26% at V2k's tilted rate
+  (~0.36% if the window lifts it to ~50%), link tilt ~0.002%, alt ~0.0004%, so ~0.3-0.4% total, below the 1-2% goal. Hard ceiling with these numbers ~0.85% (every entry tilted), so
+  it cannot pass 3%; the entry pay (0.84%) bounds it, and a ~1.5% share would need an entry multiplier of ~4-5 at a ~40-50% tilted rate.
+- **Tests**: `rewards::chain_dash v2kb_*` (entry tilt = 1.0 x entry pay and link tilt = 2.0 x link pay, entry bonus 0 falls back to the link bonus; a bank 1-2 ticks before / after a flat
+  touchdown pays with window 2 and not with 0, +-3 ticks does not, touchdown slip 30 deg still rejects, rate max over the window; the 28 deg ceiling rejects a 35 deg-only window and a
+  30 deg touchdown while 20 deg next to 35 deg pays; hop links x0.1, alternating +1.0 x link; defaults = V2k, window 2 moves a decision-end touchdown's pay to the next decision with
+  the same total), `rewards::config v2kb_ts4_reward_template`, `setters v2kb_ts4_train_template_mix`.
+- Known limits: the alternating sign is still read at the touchdown tick (not the window); the window counts ticks only with the RocketGPU trace (without it, decisions); the
+  tilt pay can land one decision after the touchdown.
 
 **V2j Step 2 (launched 2026-12-13 from v2j_ts6 75,441.2M at TS4; Emmett signed off, Gene "keep it training until I wake up").**
 Run dir `/opt/dlami/nvme/v2/v2j_ts4` (symlinked as `/home/ubuntu/ippo_runs/v2j_ts4`, so checkpoints land on the NVMe volume, not root `/`),

@@ -3275,4 +3275,15 @@ mod snapshot_format_tests {
         assert_eq!(sum(1, Some("past"), &live) + sum(3, Some("past"), &live), 0.0, "no live Galactus in past-version rollouts");
         let _mix = build_mix::<crate::env::SharedInfo>(&t.state_setters);
     }
+
+    /// V2k-b TS4 train template: train_v2k_ts4.toml with only the reward file changed (critic_warmup_steps 0, 1,200M steps).
+    #[test]
+    fn v2kb_ts4_train_template_mix() {
+        let text = |f: &str| f.replace("__RUN__/drill_bank", concat!(env!("CARGO_MANIFEST_DIR"), "/assets/galactus_drill")).replace("__RUN__", "/tmp/r");
+        let body = |f: &str| text(f).lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>().join("\n");
+        let b = body(include_str!("../experiments/train_v2kb_ts4.toml"));
+        let k = body(include_str!("../experiments/train_v2k_ts4.toml"));
+        assert_eq!(b.replace("rewards_v2kb_ts4.toml", "rewards_v2k_ts4.toml"), k, "identical but the reward file");
+        assert!(b.contains("reward_config = \"/tmp/r/rewards_v2kb_ts4.toml\"") && b.contains("critic_warmup_steps = 0"));
+    }
 }
