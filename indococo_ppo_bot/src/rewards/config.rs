@@ -1703,4 +1703,24 @@ mod extends_tests {
         }
         let _ = c.build();
     }
+
+    /// V2k-c reward (TS4): v2kb_ts4 with entry tilt x2.0, dodge-only link base x2, alternating x1.5 and the escape-clause hold; every other
+    /// chain_dash field (guards, pose gates, window, hop x0.1, link tilt x2.0) and the weights are v2kb_ts4's; v2kb_ts4 keeps the V2k-c params off.
+    #[test]
+    fn v2kc_ts4_reward_template() {
+        let c = RewardConfig::from_file(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/experiments/v2kc_ts4.toml"))).expect("v2kc_ts4.toml");
+        let b = RewardConfig::from_file(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/experiments/v2kb_ts4.toml"))).expect("v2kb_ts4.toml");
+        let (p, bp) = (&c.chain_dash, &b.chain_dash);
+        assert_eq!((p.v2kb_entry_tilt_bonus, p.v2kc_dodge_link_mult, p.v2k_alt_bonus, p.v2kc_escape_hold), (2.0, 2.0, 1.5, true));
+        assert_eq!((bp.v2kc_dodge_link_mult, bp.v2kc_escape_hold), (1.0, false), "v2kb_ts4 behaves as before");
+        let same = super::ChainDashParams { v2kb_entry_tilt_bonus: 1.0, v2kc_dodge_link_mult: 1.0, v2k_alt_bonus: 1.0, v2kc_escape_hold: false, ..p.clone() };
+        assert_eq!(&same, bp, "guards, pose gates, window and the other bonuses unchanged");
+        assert_eq!((p.v2j_min_up_z, p.v2j_max_z, p.v2j_min_gain, p.v2j_escape_speed, p.v2j_min_link_gap_s), (0.7, 40.0, 200.0, 2000.0, 0.08));
+        assert_eq!((p.v2k_tilt_max_deg, p.v2kb_tilt_window_ticks, p.v2k_hop_link_mult, p.v2k_tilt_bonus), (28.0, 2, 0.1, 2.0));
+        let (w, bw) = (&c.weights, &b.weights);
+        for (a, x) in [(w.vel_ball_to_goal, bw.vel_ball_to_goal), (w.speed_to_ball, bw.speed_to_ball), (w.goal, bw.goal), (w.chain_dash, bw.chain_dash), (w.boost_waste, bw.boost_waste)] {
+            assert_eq!(a, x);
+        }
+        let _ = c.build();
+    }
 }

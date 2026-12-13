@@ -1,0 +1,282 @@
+# V2k-c (TS4, from the newest v2kb_ts4 checkpoint incl. optimizer states; Emmett's spec, Gene approved the swap, 2026-12-13) = train_v2kb_ts4.toml with:
+#  - rewards v2kc_ts4.toml (V2k-b + entry tilt x2.0, dodge-only link base x2, alternating x1.5, escape-clause speed-hold guard).
+#  - everything else identical (no critic warm-up, 4000 x 300k steps from the resume point, gamma 0.9975, entropy 0.008, LR / schedule, save_every 50M).
+# V2k-b (TS4, from the newest v2k_ts4 checkpoint; Gene "yeah do that. pay more.", Emmett's spec, 2026-12-13) = train_v2k_ts4.toml with:
+#  - rewards v2kb_ts4.toml (V2k + link tilt x2.0, entry tilt x1.0, alternating x1.0, hop links x0.1, tilt pose over +-2 ticks).
+#  - no critic warm-up (critic_warmup_steps = 0); everything else identical (1,200M steps, gamma 0.9975, entropy 0.008, LR / schedule,
+#    save_every 50M, speedup settings). The binary needs rocketgpu-v2k-roll.patch (as V2k; no new trace fields).
+# V2k (TS4, from the newest v2j_ts4 checkpoint; Gene / Emmett / Chiefs "Agreed lets do it", 2026-12-13) = train_v2j_ts4.toml with:
+#  - rewards v2k_ts4.toml (V2j + dodge-only links x1 / hop links x0.25, Titan roll-tilt touchdown +0.4, alternating tilt +0.3).
+#  - no critic warm-up (critic_warmup_steps = 0): gamma 0.9975 and TICK_SKIP 4 are identical to v2j_ts4's, only the reward adds terms.
+#  - 4000 x 300k = 1,200M steps from the seed checkpoint; gamma, entropy 0.008, LR, lr_schedule (absolute, hold to 78,841.2M),
+#    save_every 50M and the V2j speedup settings (kickoff drill play_on off, live-Galactus drills on TM13 / TM3_final rollouts only)
+#    all unchanged. The binary must carry rocketgpu-v2k-roll.patch (the tilt terms read 0 without it).
+# V2j Step 2 (TS6 -> TS4 from v2j_ts6 75,441.2M ck 1797143865; Emmett signed off, Gene "keep it training until I wake up",
+# Indonesian Coconut 2026-12-13) = train_v2j_ts6.toml at TS4 (indococo-train built with TICK_SKIP = 4, 30 Hz decisions):
+#  - gamma 0.99625 -> 0.99625^(4/6) = 0.9975 (same horizon in seconds; = 0.995^(4/8) from TS8).
+#  - the drills' carry_goal_side (per step) 0.75 -> 0.5 (x2/3; rewards: v2j_ts4.toml). Entropy 0.008, LR 5e-5, lambda 0.95,
+#    lr_schedule (absolute hold to 78,841.2M) unchanged; speedup settings (kickoff drill play_on = false, live-Galactus drills
+#    on TM13 / TM3_final rollouts only, save_every 50M) kept.
+#  - critic-only warm-up the first 20M steps (75,441.2M -> 75,461.2M) to re-fit the critic to gamma 0.9975 / TS4.
+#  - 1,200M steps (4000 x 300k) so it does not run out overnight.
+#  shortcut: lambda stays 0.95 per step (shorter GAE horizon in seconds at TS4), revisit if advantages look noisy.
+# Speedup (Emmett's plan, Gene "yeah apply it now. just save current as checkpoint and start from there.", 2026-12-12):
+#  - kickoff drill play_on true -> false: the episode ends at the kickoff outcome (first defender touch sent upfield = save,
+#    ball cleared past midfield, or a goal) instead of running the full 4 s.
+#  - the live-Galactus drills (kickoff, musty / double_tap attacker = "galactus") no longer run in past-version opponent
+#    rollouts (opp_weights past dropped -> weight 0 there); they stay on TM13 / TM3_final opponent rollouts. The playback
+#    musty / double_tap drills are unchanged. Why: the Galactus CPU port in any env holds the whole iteration (the batch
+#    waits for the slowest envs), and with 2 collector pools a rollout with one opponent pool counted as an opponent
+#    iteration, so ~87% of iterations ran the port at ~4.7k SPS time-weighted.
+#  - save_every 100M -> 50M.
+# V2j Step 1 (Gene "yeah launch it", Indonesian Coconut group chat 2026-12-12) = train_v2h.toml (exp_V2h/train_v2.toml) at TS6:
+#  - start V2d 74,841M (/opt/dlami/nvme/v2/v2g_init/v2d_74841M_c74750, 270 wide, same obs flags as V2h), ~600M steps
+#    (2000 x 300k) on indococo-train built with TICK_SKIP = 6 (v2j_ts6_launch.sh); critic-only warm-up the first 20M.
+#  - gamma 0.995 -> 0.995^(6/8) = 0.99625 (same horizon in seconds); per-step continuous rewards x0.75 (rewards: v2j_ts6.toml;
+#    here the drills' carry_goal_side 1.0 -> 0.75); event rewards, entropy 0.008 and LR 5e-5 unchanged; no KL anchor / CARL /
+#    ripple side buffer.
+#  - V2h live-Galactus musty / double-tap drills and the tandem term kept.
+#  - new: low-momentum grounded chain start (0.06) and the 1v1 kickoff drill vs live Galactus (~12% of 1v1 opponent rollouts).
+#  - chain_seed stays 0.164 (self-play share 16.0% -> 15.1% in 1v1 / 3v3 with the new 0.06 entry).
+
+reward_config = "__RUN__/rewards_v2kc_ts4.toml"
+checkpoints = "__RUN__/checkpoints"
+backend = "torch"
+threads = 24
+pools = 2
+games = 384
+timesteps_per_iteration = 300_000
+mini_batch_size = 100_000
+epochs = 1
+policy_lr = 5e-5
+critic_lr = 5e-5
+entropy = 0.008
+gamma = 0.9975
+lambda = 0.95
+policy_bf16 = false
+critic_bf16 = false
+save_every = 50_000_000
+keep_checkpoints = 3
+iterations = 4000
+critic_warmup_steps = 0
+dash_macro = true
+obs_wheels = true
+self_play_old_versions = true
+skill_tracker = false
+# L1 + L2 (defaults in the library are i64 / false). L3 critic_layers unset.
+mask_upload = "auto"
+pinned_upload = true
+async_collect = true
+
+nf_intra_threads = 2
+[lr_schedule]
+kind = "cosine"
+hold_steps = 78841200000
+decay_steps = 1_000_000_000
+min_scale = 0.4
+
+[team]
+mode_mix = { "1" = 0.20, "2" = 0.35, "3" = 0.45 }
+obs_shuffle = true
+
+# Opponent team = ONE sampled version per rollout (teammates are always the current policy): 50% vs a frozen
+# team = past V2 selves, TM13 (the phase-1 anchor) and TM3_final.
+[opponents]
+chance = 0.50
+past_versions_weight = 1.0
+
+# V2c setter mix (sum 1.0). Cars 2.. of 2-car setters go to support spots.
+[[state_setters]]
+kind = "kickoff"
+weight = 0.14
+mode_weights = { "3" = 0.20 }
+[[state_setters]]
+kind = "angled_slow_start"
+weight = 0.02
+[[state_setters]]
+kind = "recovery"
+weight = 0.03
+[[state_setters]]
+kind = "demo_chase"
+weight = 0.04
+[[state_setters]]
+kind = "demo_threat"
+weight = 0.06
+distance = [1800.0, 3000.0]
+[[state_setters]]
+kind = "chain_dash"
+weight = 0.01
+[[state_setters]]
+kind = "random"
+weight = 0.01
+ball_speed = true
+cars_on_ground = true
+[[state_setters]]
+kind = "team_play"
+weight = 0.05
+[[state_setters]]
+kind = "replay"
+weight = 0.06
+mode_weights = { "2" = 0.0, "3" = 0.0 }
+path = "/home/ubuntu/ippo_runs/fr7_snap/train.f32"
+# Lever 4 (pre-goal team replay), as V2b.
+[[state_setters]]
+kind = "replay"
+weight = 0.10
+paths = { "2" = "/home/ubuntu/ippo_runs/exp_TM13/pregoal_2v2.f32", "3" = "/home/ubuntu/ippo_runs/exp_TM13/pregoal_3v3.f32" }
+[[state_setters]]
+kind = "defend_carry"
+weight = 0.04
+[[state_setters]]
+kind = "aerial_defense"
+weight = 0.05
+[[state_setters]]
+kind = "breakaway"
+weight = 0.025
+[[state_setters]]
+kind = "goalie_shot"
+weight = 0.025
+# mechanics kept small (0.07) to avoid forgetting
+[[state_setters]]
+kind = "reset_shot"
+weight = 0.02
+[[state_setters]]
+kind = "backboard_double_tap"
+weight = 0.015
+[[state_setters]]
+kind = "musty_setup"
+weight = 0.01
+[[state_setters]]
+kind = "air_reset"
+weight = 0.01
+[[state_setters]]
+kind = "aerial_pass"
+weight = 0.01
+[[state_setters]]
+kind = "air_near_ball"
+weight = 0.005
+
+# V2e chain setters (~0.15 total with the airborne chain_dash 0.02, low_boost_live 0.05 race and demo_chase 0.04):
+# grounded 400-1600 uu/s, 0-50 boost, both drawn centred (triangular) around 1000 uu/s / 35 boost.
+[[state_setters]]
+kind = "chain_dash"
+variant = "ground"
+weight = 0.015
+height = [17.0, 17.0]
+speed = [400.0, 1600.0]
+zero_boost = 0.0
+boost = [0.0, 50.0]
+# V2j: low-momentum / low-boost grounded start (Gene: chain when we have no momentum and need to accelerate), 350-1400 uu/s,
+# boost 0-20, both drawn centred (triangular) around 875 uu/s / 10 boost.
+[[state_setters]]
+kind = "chain_dash"
+variant = "ground"
+weight = 0.06
+height = [17.0, 17.0]
+speed = [350.0, 1400.0]
+zero_boost = 0.0
+boost = [0.0, 20.0]
+# half grounded, half the V2 falling start; speed centred 700-800 uu/s
+[[state_setters]]
+kind = "chain_dash"
+variant = "mixed"
+weight = 0.005
+speed = [700.0, 800.0]
+zero_boost = 0.0
+boost = [0.0, 50.0]
+# mid-chain: low (15-45 uu), rolled onto 2 wheels, flip re-armed (has_jumped = false)
+[[state_setters]]
+kind = "chain_dash"
+variant = "mid_chain"
+weight = 0.02
+speed = [800.0, 1800.0]
+boost = [0.0, 50.0]
+# V2g chain_seed (Emmett's split, 0.10): cars 0 / 1 spawn in a Titan link pose (Chiefs' link `land` rows: rocked onto
+# two wheels after a dash, jump / flip unused), aimed at the ball from 1500-3500 uu, boost 0-50.
+[[state_setters]]
+kind = "chain_seed"
+weight = 0.164
+ball_dist = [1500.0, 3500.0]
+boost = [0.0, 50.0]
+press_roll = [12.0, 26.0]
+roll_shift_deg = 8.0
+# V2g Galactus defence drills (frozen-opponent rollouts only). musty: Chiefs' -1.0 / -1.5 s seeds (V2e#5 excluded),
+# spots 30 / 40 / 30 actual / ready / failure (defaults). double_tap: true double taps half the draws, reads off our
+# backboard the other half; the backboard_read spot +-300 uu.
+[[state_setters]]
+kind = "galactus_drill"
+set = "musty"
+attacker = "playback"
+weight = 0.0
+carry_goal_side = 0.5
+opp_weights = { past = 0.035, TM13 = 0.035, TM3_final = 0.035 }
+[[state_setters]]
+kind = "galactus_drill"
+set = "double_tap"
+attacker = "playback"
+weight = 0.0
+carry_goal_side = 0.5
+opp_weights = { past = 0.035, TM13 = 0.035, TM3_final = 0.035 }
+spots = { actual = 0.25, goal_line = 0.12, back_post = 0.10, shadow_back = 0.08, front_post = 0.0, backboard_read = 0.15, upfield = 0.20, late_side = 0.10 }
+rebound_jitter = 300.0
+[[state_setters]]
+kind = "galactus_drill"
+set = "musty"
+attacker = "galactus"
+weight = 0.0
+carry_goal_side = 0.5
+opp_weights = { TM13 = 0.035, TM3_final = 0.035 }
+[[state_setters]]
+kind = "galactus_drill"
+set = "double_tap"
+attacker = "galactus"
+weight = 0.0
+carry_goal_side = 0.5
+opp_weights = { TM13 = 0.035, TM3_final = 0.035 }
+spots = { actual = 0.25, goal_line = 0.12, back_post = 0.10, shadow_back = 0.08, front_post = 0.0, backboard_read = 0.15, upfield = 0.20, late_side = 0.10 }
+rebound_jitter = 300.0
+# V2j: 1v1 kickoff drill vs the live Galactus port (5 kickoff spawns, assets/galactus_drill/kickoff_*.csv copied to
+# __RUN__/drill_bank): Galactus drives the opponent car from tick 0 (handoff_s 0), we start on the mirrored spawn, play goes
+# on after the first touch (play_on) until a goal or 4 s (8 s at launch; Emmett approved 4 s on 2026-12-12: Galactus
+# touches at 1.97-2.57 s and kickoff goals land within ~4 s, and the live port makes 8 s drill episodes slow the run). Frozen-opponent 1v1 rollouts only (mode_weights 2 / 3 = 0):
+# 0.165 per opponent kind = ~12% of 1v1 opponent rollouts. No touch / goal-side drill bonus; dash pay off as for every
+# galactus_drill (setter_scale.galactus_drill.chain_dash = 0 in the reward toml).
+[[state_setters]]
+kind = "galactus_drill"
+set = "kickoff"
+dir = "__RUN__/drill_bank"
+attacker = "galactus"
+handoff_s = 0.0
+weight = 0.0
+mode_weights = { "2" = 0.0, "3" = 0.0 }
+opp_weights = { TM13 = 0.165, TM3_final = 0.165 }
+spots = { actual = 1.0, goal_line = 0.0, back_post = 0.0, shadow_back = 0.0, front_post = 0.0, backboard_read = 0.0, upfield = 0.0, late_side = 0.0 }
+pos_noise = 0.0
+vel_noise = 0.0
+timeout_s = 4.0
+touch_bonus = 0.0
+goal_side_bonus = 0.0
+play_on = false
+# V2e roles: 2v1 attack (weight 0.05), pairs with the double-commit penalty
+[[state_setters]]
+kind = "two_v_one"
+weight = 0.05
+
+# V2e + air dribble (Gene t482u / t484u): roof air-dribble start, 0.04, taken from angled_slow_start (0.06 -> 0.02).
+[[state_setters]]
+kind = "air_dribble_roof"
+weight = 0.04
+
+# No TM12 critic extras (start is the TM10 270-wide team/pred checkpoint).
+[critic]
+extra_inputs = []
+
+[[opponents.fixed]]
+name = "TM3_final"
+checkpoint = "__RUN__/opponents/TM3_final"
+weight = 0.20
+
+[[opponents.fixed]]
+name = "TM13"
+checkpoint = "__RUN__/opponents/TM13"
+weight = 0.30

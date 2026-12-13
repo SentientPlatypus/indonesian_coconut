@@ -212,6 +212,29 @@ Data flow: RocketGPU tick -> per-tick V2e ring (now also `right_z`, `roll_rate`,
 - Known limits: roll / roll rate / slip are sampled at the touchdown tick (V2k-b reads roll / rate over +-2 ticks, below); `is_jumping` marks a hop only once the jump is in progress (a jump + dodge in the same tick is a
   rock dodge); the alternating bonus needs the previous touchdown in the same chain; the tilt bonus rides on the (small) lone-wavedash / link pay, so its absolute size is modest by design.
 
+**V2k-c (entry tilt x2, dodge-only links x2, alternating x1.5, escape-clause hold guard; Emmett's spec after the V2k-b pay-share audit, Gene approved the swap, 2026-12-13, hot restart from v2kb_ts4).**
+Rewards `experiments/v2kc_ts4.toml` (extends `v2kb_ts4.toml`), train template `experiments/train_v2kc_ts4.toml` (= `train_v2kb_ts4.toml` with only the reward file changed),
+launcher `experiments/v2kc_ts4_launch.sh` (run dir `/opt/dlami/nvme/v2/v2kc_ts4` symlinked at `~/ippo_runs/v2kc_ts4`, tmux `v2kc_ts4`, `START_CK` = newest numeric
+`v2kb_ts4` checkpoint with its actor, critic AND optimizer states (Adam kept across a reward-only change), its `policy_versions` copied in, binary
+`/opt/dlami/nvme/v2/ts4_v2kc_bin/indococo-train` built from `v2kc_src` into `v2kc_tgt`). Rollback stays `v2kb_seed/1797194517` (76,313.0M). Guards unchanged (`up_z` > 0.7, z <= 40 per
+tick, dv_xy >= 200 or v_xy >= 2000, link gap 0.08-0.60 s, 28 deg roll ceiling, touchdown |slip| <= 25 deg, +-2 tick tilt window) plus the new hold guard.
+- **Numbers**: `v2kb_entry_tilt_bonus` 1.0 -> 2.0; new `v2kc_dodge_link_mult` = 2.0 multiplies a dodge-only link's net-gain base pay in `step_v2e` (`base_mult`; the link tilt
+  x2.0 and alternating multiply that base). Hop links keep `v2k_hop_link_mult` 0.1 x the unscaled base (exactly their V2k-b pay); the flat V2f 2nd+ link bonus and the V2h
+  landing bonus keep the old `hop_mult` and are not doubled. `v2k_alt_bonus` 1.0 -> 1.5.
+- **Escape-clause hold** (new `v2kc_escape_hold`, `ChainDashParams::v2kc_hold_ok`): `V2eChain.last_land_speed` records v_xy at each clean floor touchdown (cleared on a dirty
+  one, carried into a new chain like `last_floor_land`). A link touchdown (its floor landing, or the floor-pose dodge that settles it) whose gain since its dodge is < 200
+  (so it passed only via v_xy >= 2000) must land at >= that previous touchdown speed - `V2KC_HOLD_TOL` (1 uu/s, float noise at the 2300 cap). A failed hold is a failed
+  V2j guard: the link pays nothing (no base, tilt, alt, flat or landing bonus) and the chain ends. Gain-clause links and lone / entry wavedashes are untouched. The
+  `Events/* (tick)` metric detector and `ReplayProxyDash` do NOT apply it (`tick_metric_params` copies only the V2j guards), so chain / dash counts stay comparable across V2j..V2k-c.
+- **Pay estimate** (v2kb_ts4 last 50 iterations, 76,36x-76,38xM: entry 0.84%, entry tilt 0.37%, link 0.006%, link tilt 0.006%, alt 0.000% of |reward|; tilted entries 49%,
+  hop links 46%): entry tilt x2 -> ~0.73% now, ~1.2% at a 70% tilted rate; link + link tilt x2 and alt x1.5 x2 add ~0.03%; so ~0.75% at launch rising toward ~1.2%. Hard ceiling
+  with every entry tilted ~1.7% + ~0.05% link terms, below the 3% cap (the hold guard only removes pay).
+- **Tests**: `rewards::chain_dash v2kc_*` (dodge-only link = 2x V2k-b, its tilt 2.0x and alt 1.5x the doubled link pay, entry tilt 2.0x the unchanged entry pay, hop link = its
+  V2k-b pay = 0.1x the unscaled base; a supersonic link that bleeds 2100 -> 2050 pays in V2k-b and nothing with the hold, a held 2020 -> 2050 escape link and a +210 gain-clause
+  link that lands below the previous touchdown pay as before, the 1 uu/s tolerance; defaults = V2k-b), `rewards::config v2kc_ts4_reward_template`, `setters v2kc_ts4_train_template_mix`.
+- Known limits: the hold reference is the previous floor touchdown (not the dodge start); the tolerance is a constant; hop links are not doubled (read Emmett's "keep hop links
+  at x0.1" as their absolute pay).
+
 **V2k-b (tilt / alternating pay raised on top of V2k; Emmett's spec, Gene "yeah do that. pay more.", 2026-12-13, hot restart from v2k_ts4).**
 Rewards `experiments/v2kb_ts4.toml` (extends `v2k_ts4.toml`), train template `experiments/train_v2kb_ts4.toml` (= `train_v2k_ts4.toml` with only the reward file changed;
 no critic warm-up), launcher `experiments/v2kb_ts4_launch.sh` (run dir `/opt/dlami/nvme/v2/v2kb_ts4` symlinked at `~/ippo_runs/v2kb_ts4`, tmux `v2kb_ts4`, `START_CK` = newest

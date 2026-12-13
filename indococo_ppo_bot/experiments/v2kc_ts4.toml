@@ -1,0 +1,17 @@
+# V2k-c (TS4; Emmett's spec after the V2k-b pay-share audit, Indonesian Coconut 2026-12-13; gated on the +100M ReplayProxyDash check) =
+# v2kb_ts4.toml with the chain pay raised where the tilt / alternating terms scale from. V2k-b measured tilt + entry tilt + alt at ~0.37% of the
+# step's |reward| (entry pay 0.84%, tilted entries ~48%, link pay ~0.006%); goal ~1-1.5%, never above 3%. All guards unchanged: up.z > 0.7, z <= 40
+# per tick, dv_xy >= 200 or v_xy >= 2000, link gap 0.08-0.60 s, 28 deg roll ceiling, touchdown |yaw slip| <= 25 deg, tilt pose over +-2 ticks.
+#  - entry tilt 1.0 -> 2.0 x the lone / entry wavedash pay (v2kb_entry_tilt_bonus).
+#  - dodge-only links: net-gain base pay x2 (new v2kc_dodge_link_mult; link tilt x2.0 and alternating multiply this base). Hop links keep
+#    v2k_hop_link_mult 0.1 x the unscaled base (their V2k-b pay); the flat V2f 2nd+ link bonus and the V2h landing bonus are not scaled.
+#  - alternating 1.0 -> 1.5 x the link's pay (v2k_alt_bonus).
+#  - new guard (v2kc_escape_hold): a link touchdown that passes the speed guard only via v_xy >= 2000 (gained < 200 since its dodge) must
+#    land at >= the chain's previous floor touchdown speed - 1 uu/s, else it fails the V2j guards (no pay, chain ends).
+extends = "v2kb_ts4.toml"
+
+[chain_dash]
+v2kb_entry_tilt_bonus = 2.0
+v2kc_dodge_link_mult = 2.0
+v2k_alt_bonus = 1.5
+v2kc_escape_hold = true

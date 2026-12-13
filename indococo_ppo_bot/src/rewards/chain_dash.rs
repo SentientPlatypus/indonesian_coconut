@@ -137,7 +137,21 @@ pub struct ChainDashParams {
     /// rate = the window's max |rate|. Slip and the V2j guards stay at the touchdown tick. The bonus is paid when the window
     /// closes (up to this many ticks later, maybe the next decision). 0 = the touchdown tick only, paid at once (V2k).
     pub v2kb_tilt_window_ticks: u32,
+    /// V2k-c (Emmett 2026-12-13, after the V2k-b pay-share audit): a dodge-only link's net-gain base pay x this (the
+    /// settled link pay the link tilt and alternating bonuses multiply). Hop-interrupted links keep `v2k_hop_link_mult` x the
+    /// unscaled base (V2k-b's absolute hop pay); the flat V2f 2nd+ link bonus and the V2h landing bonus are not scaled.
+    /// 1.0 = off (V2k-b).
+    pub v2kc_dodge_link_mult: f64,
+    /// V2k-c: a link touchdown that passes the V2j speed guard only through the `v2j_escape_speed` clause (gain since its
+    /// dodge < `v2j_min_gain`) must also hold horizontal speed: v_xy at the link's touchdown >= v_xy at the chain's previous
+    /// clean floor touchdown - [`V2KC_HOLD_TOL`]. A failed hold is a failed V2j guard (no pay, the chain ends), so supersonic
+    /// dash spam that bleeds speed cannot farm the bigger link pay. Gain-clause links are untouched. false = off (V2k-b).
+    pub v2kc_escape_hold: bool,
 }
+
+/// V2k-c: speed slack (uu/s) of the escape-clause hold guard (float noise at the 2300 uu/s cap).
+/// shortcut: fixed 1 uu/s, make it a param if Chiefs' replays show legit supersonic links shedding a few uu/s on touchdown.
+pub const V2KC_HOLD_TOL: f64 = 1.0;
 
 impl ChainDashParams {
     /// V2k: tilt bonus for an entry / link touchdown (V2k-b: entries may have their own; 0 = the link bonus).
@@ -161,6 +175,15 @@ impl ChainDashParams {
     fn v2k_alternates(&self, prev: Option<f64>, cur: f64) -> bool {
         self.v2k_alt_bonus > 0.0
             && prev.is_some_and(|p| p.abs() >= self.v2k_alt_min_deg && cur.abs() >= self.v2k_alt_min_deg && p.signum() != cur.signum())
+    }
+
+    /// V2k-c: the escape-clause hold guard of a link touchdown at `speed` that gained `gain` since its dodge, against the
+    /// previous floor touchdown's speed `prev` (None = unknown: passes). True when off or the gain clause passes.
+    fn v2kc_hold_ok(&self, gain: f64, speed: f64, prev: Option<f64>) -> bool {
+        !self.v2kc_escape_hold
+            || self.v2j_min_gain <= 0.0
+            || gain >= self.v2j_min_gain
+            || prev.is_none_or(|v| speed + V2KC_HOLD_TOL >= v)
     }
 
     /// V2j: any hack-proof guard on.
@@ -293,6 +316,8 @@ impl Default for ChainDashParams {
             v2k_alt_min_deg: 8.0,
             v2kb_entry_tilt_bonus: 0.0,
             v2kb_tilt_window_ticks: 0,
+            v2kc_dodge_link_mult: 1.0,
+            v2kc_escape_hold: false,
         }
     }
 }
@@ -388,6 +413,8 @@ struct V2eChain {
     credited: f64,
     /// Tick of the last floor landing (any landing on the floor).
     last_floor_land: Option<u64>,
+    /// V2k-c: horizontal speed at that clean floor landing (the escape-clause hold guard's reference).
+    last_land_speed: Option<f64>,
     /// Links in this chain.
     links: u32,
     /// Taper / direction factor of the latest link.
@@ -1046,20 +1073,32 @@ impl ChainDashTracker {
                 let settle_before = d.pending_link && (landed || dodged);
                 let (pend_start, pend_idx, pend_two, pend_hop) = (d.v2e.link_start, d.v2e.link_idx, d.v2e.link_two, d.v2e.link_hop);
                 let hop_mult = if pend_hop { p.v2k_hop_link_mult } else { 1.0 };
+                // V2k-c: the settled link's net-gain base pay (tilt / alt multiply it); hops keep their V2k-b absolute pay
+                let base_mult = if pend_hop { p.v2k_hop_link_mult } else { p.v2kc_dodge_link_mult };
                 // V2j: touchdown guards of the pending dodge (z max through this tick). A floor landing is clean only after
                 // a live dodge that passes them; a dirty one opens no link window, pays nothing and ends the chain.
                 let pend_max_z = d.dodge_max_z.max(s.pos_z);
                 let clean = landed
                     && (!guards
                         || d.dodge.is_some_and(|(t0, st)| {
-                            tick.saturating_sub(t0) <= max_age && p.v2j_touchdown_ok(s, pend_max_z, s.hspeed - st)
+                            tick.saturating_sub(t0) <= max_age
+                                && p.v2j_touchdown_ok(s, pend_max_z, s.hspeed - st)
+                                && (!d.dodge_is_link || p.v2kc_hold_ok(s.hspeed - st, s.hspeed, d.v2e.last_land_speed))
                         }));
                 let dirty = landed && !clean;
-                let settle_ok = if landed { clean } else { !guards || p.v2j_touchdown_ok(s, pend_max_z, s.hspeed - pend_start) };
+                let settle_ok = if landed {
+                    clean
+                } else {
+                    !guards
+                        || (p.v2j_touchdown_ok(s, pend_max_z, s.hspeed - pend_start)
+                            && p.v2kc_hold_ok(s.hspeed - pend_start, s.hspeed, d.v2e.last_land_speed))
+                };
                 if clean {
                     d.v2e.last_floor_land = Some(tick);
+                    d.v2e.last_land_speed = Some(s.hspeed);
                 } else if dirty {
                     d.v2e.last_floor_land = None;
+                    d.v2e.last_land_speed = None;
                 }
                 if dodged {
                     let v = &d.v2e;
@@ -1097,13 +1136,14 @@ impl ChainDashTracker {
                         d.dodge_is_link = false;
                         // a new (non-link) dodge ends the current chain
                         pay.links -= v2f_clawback(&d.v2e, d.prev_hspeed, &p);
-                        let last = d.v2e.last_floor_land;
+                        let (last, last_speed) = (d.v2e.last_floor_land, d.v2e.last_land_speed);
                         if d.prev_hspeed < p.v2e_chain_start_max {
                             d.v2e = V2eChain {
                                 active: true,
                                 start_speed: d.prev_hspeed,
                                 hwm: d.prev_hspeed,
                                 last_floor_land: last,
+                                last_land_speed: last_speed,
                                 ..V2eChain::default()
                             };
                         } else {
@@ -1125,7 +1165,7 @@ impl ChainDashTracker {
                     let net = (v.hwm - v.start_speed).max(0.0);
                     let inc = (net - v.credited).max(0.0);
                     v.credited += inc;
-                    let base = (inc / CAR_MAX_SPEED).min(1.0) * v.taper * v.dir * p.v2e_link_scale * hop_mult;
+                    let base = (inc / CAR_MAX_SPEED).min(1.0) * v.taper * v.dir * p.v2e_link_scale * base_mult;
                     pay.links += base;
                     if landed {
                         // V2k: Titan roll-tilt touchdown (x this link's pay) and alternating tilt (dodge-only 2nd+ links)
@@ -2196,5 +2236,63 @@ mod tests {
         assert!((k2[td + 1].entry_tilt - k0[td].entry_tilt).abs() < 1e-12, "paid when the window closes");
         let s2 = v2k_sum(&k2);
         assert!((s2.tilt - s.tilt).abs() < 1e-12 && (s2.entry_tilt - s.entry_tilt).abs() < 1e-12 && s2.tilt_n == s.tilt_n);
+    }
+    /// V2k-c params (v2kc_ts4.toml): V2k-b + entry tilt x2.0, dodge-only link base x2, alternating x1.5, escape-clause hold.
+    fn v2kc_params() -> ChainDashParams {
+        ChainDashParams { v2kb_entry_tilt_bonus: 2.0, v2k_alt_bonus: 1.5, v2kc_dodge_link_mult: 2.0, v2kc_escape_hold: true, ..v2kb_params() }
+    }
+
+    /// V2k-c: a dodge-only link pays 2x V2k-b's link pay and its tilt (x2.0) / alternating (x1.5) scale off that doubled base;
+    /// a hop link pays exactly V2k-b's (0.1 x the unscaled base); the entry wavedash pay is unchanged, its tilt x2.0.
+    #[test]
+    fn v2kc_dodge_links_double_hops_unchanged() {
+        let chain = [(15.0, 3.5, 0.0, false), (-16.0, 3.5, 0.0, false)];
+        let b = v2k_run(&v2kb_params(), &chain);
+        let c = v2k_run(&v2kc_params(), &chain);
+        assert!(b.links > 0.0 && (c.links - 2.0 * b.links).abs() < 1e-12, "{b:?} {c:?}");
+        assert!((c.wavedash - b.wavedash).abs() < 1e-12, "entry pay unchanged");
+        assert_eq!((c.alt_n, c.tilt_n, c.entry_tilt_n), (1, 2, 1), "{c:?}");
+        assert!((c.alt - 1.5 * c.links).abs() < 1e-12 && (c.tilt - 2.0 * c.links).abs() < 1e-12, "{c:?}");
+        assert!((c.entry_tilt - 2.0 * c.wavedash).abs() < 1e-12, "{c:?}");
+        let hop = [(15.0, 3.5, 0.0, false), (-16.0, 3.5, 0.0, true)];
+        let (bh, ch) = (v2k_run(&v2kb_params(), &hop), v2k_run(&v2kc_params(), &hop));
+        assert!(bh.links > 0.0 && (ch.links - bh.links).abs() < 1e-12 && (ch.links - 0.1 * b.links).abs() < 1e-12, "{bh:?} {ch:?}");
+        assert_eq!((ch.alt, ch.alt_elig), (0.0, 0), "hop link: no alt");
+    }
+
+    /// V2k-c hold guard: a supersonic link that bleeds speed (entry lands 2100, link lands 2050: escape clause only) pays in
+    /// V2k-b and nothing with the hold on; a held escape link (2020 -> 2050) and a gain-clause link that lands below the
+    /// previous touchdown (+210 since its dodge from 1850) still pay.
+    #[test]
+    fn v2kc_escape_hold_guard() {
+        let hold = ChainDashParams { v2kc_escape_hold: true, ..v2kb_params() };
+        let run = |p: &ChainDashParams, e: (f64, f64), l: (f64, f64)| {
+            let mut t = v2j_cycle(1, e.0, e.1, 30.0, 17.0, 0.95);
+            t.extend(v2j_cycle(13, l.0, l.1, 30.0, 17.0, 0.95));
+            v2k_sum(&v2k_steps(p, &t, 6))
+        };
+        let bleed = ((1550.0, 2100.0), (2100.0, 2050.0));
+        let off = run(&v2kb_params(), bleed.0, bleed.1);
+        assert!(off.links > 0.0 && off.link_n == 1, "V2k-b pays the escape link: {off:?}");
+        let on = run(&hold, bleed.0, bleed.1);
+        assert_eq!((on.links, on.tilt, on.alt, on.link_n), (0.0, 0.0, 0.0, 1), "{on:?}");
+        assert!((on.wavedash - off.wavedash).abs() < 1e-12, "the entry still pays");
+        let held = run(&hold, (1550.0, 2020.0), (2020.0, 2050.0));
+        assert!(held.links > 0.0 && (held.links - run(&v2kb_params(), (1550.0, 2020.0), (2020.0, 2050.0)).links).abs() < 1e-12, "{held:?}");
+        let gain = run(&hold, (1550.0, 2100.0), (1850.0, 2060.0));
+        assert!(gain.links > 0.0 && (gain.links - run(&v2kb_params(), (1550.0, 2100.0), (1850.0, 2060.0)).links).abs() < 1e-12, "{gain:?}");
+        // the tolerance: 1 uu/s below the previous touchdown still holds, 2 does not
+        assert!(hold.v2kc_hold_ok(0.0, 2099.0, Some(2100.0)) && !hold.v2kc_hold_ok(0.0, 2098.0, Some(2100.0)));
+        assert!(hold.v2kc_hold_ok(0.0, 2000.0, None) && hold.v2kc_hold_ok(250.0, 1500.0, Some(2100.0)));
+        assert!(v2kb_params().v2kc_hold_ok(0.0, 1.0, Some(2100.0)), "off by default");
+    }
+
+    /// V2k-c defaults are V2k-b: link mult 1, hold off.
+    #[test]
+    fn v2kc_defaults_reproduce_v2kb() {
+        let d = ChainDashParams::default();
+        assert_eq!((d.v2kc_dodge_link_mult, d.v2kc_escape_hold), (1.0, false));
+        let t = v2k_ticks(&[(16.0, 3.5, 10.0, false), (-16.0, 3.5, 10.0, false), (16.0, 3.5, 10.0, true)]);
+        assert_eq!(v2k_steps(&v2kb_params(), &t, 6), v2k_steps(&ChainDashParams { v2kc_dodge_link_mult: 1.0, v2kc_escape_hold: false, ..v2kb_params() }, &t, 6));
     }
 }
