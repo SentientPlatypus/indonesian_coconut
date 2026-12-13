@@ -425,8 +425,6 @@ fn v2kb_open_tilt(
         // cannot happen at the V2j link gap (>= 10 ticks between touchdowns) with a 2-tick window; close it, never drop it
         v2kb_close_tilt(p, &w, pay);
     }
-    pay.landing_n += 1;
-    pay.entry_landing_n += u32::from(entry);
     let mut w = TiltWindow { left: p.v2kb_tilt_window_ticks, roll: None, rate: 0.0, slip: s.yaw_slip_deg.abs(), base, entry };
     let k = (p.v2kb_tilt_window_ticks as usize).min(usize::from(hist_n)).min(2);
     for &(r, q) in &hist[2 - k..] {
@@ -440,8 +438,12 @@ fn v2kb_open_tilt(
     }
 }
 
-/// V2k / V2k-b: pays a closed tilt window if its pose is Titan's (entry -> `entry_tilt`, link -> `tilt`).
+/// V2k / V2k-b: pays a closed tilt window if its pose is Titan's (entry -> `entry_tilt`, link -> `tilt`). The touchdown is
+/// counted as scored here, not at the touchdown, so a window closing in the next decision keeps its scored / qualified counts
+/// in the same step (the per-step tilted shares would otherwise drop the deferred qualifiers).
 fn v2kb_close_tilt(p: &ChainDashParams, w: &TiltWindow, pay: &mut V2ePay) {
+    pay.landing_n += 1;
+    pay.entry_landing_n += u32::from(w.entry);
     let mult = p.v2k_tilt_mult(w.entry);
     if mult > 0.0 && p.v2k_tilt_pose(w.roll, w.rate, w.slip) {
         pay.tilt_n += 1;
@@ -2190,6 +2192,7 @@ mod tests {
         let w2 = ChainDashParams { v2kb_tilt_window_ticks: 2, ..v2k_params() };
         let k2 = v2k_steps(&w2, &t, 3);
         assert_eq!(k2[td].entry_tilt, 0.0, "window 2: not yet");
+        assert_eq!((k2[td].landing_n, k2[td + 1].landing_n, k2[td + 1].tilt_n, k2[td + 1].entry_landing_n), (0, 1, 1, 1), "scored and qualified in the same step");
         assert!((k2[td + 1].entry_tilt - k0[td].entry_tilt).abs() < 1e-12, "paid when the window closes");
         let s2 = v2k_sum(&k2);
         assert!((s2.tilt - s.tilt).abs() < 1e-12 && (s2.entry_tilt - s.entry_tilt).abs() < 1e-12 && s2.tilt_n == s.tilt_n);

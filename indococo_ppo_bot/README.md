@@ -226,6 +226,8 @@ terms from ~0.1% of the step's |reward| to ~1-2% (never above 3%). Guards unchan
   The pay base is fixed at the touchdown (entry wavedash pay or the settled link pay), so the window cannot pay without the guarded speed gain.
 - **V2ePay / metrics**: `entry_tilt` (new component, entries) and `tilt` (now links only; in V2k it held both, the reward sum is the same); counters `entry_landing_n` / `entry_tilt_n`
   (also inside `landing_n` / `tilt_n`). New keys `V2h/chain pay share entry tilt` and `V2h/tilted entry share`; `V2h/chain pay share tilt` is now the link tilt only.
+  A touchdown is counted as scored (`landing_n`) when its window closes, in the same step as its qualifier count, so the per-step tilted shares are not halved by
+  windows that close in the next decision (the first v2kb_ts4 binary counted it at the touchdown and logged ~23% instead of the pay-weighted ~43%).
 - **Pay estimate** (v2k_ts4 last 50 iterations: entry 0.84%, link 0.0035%, tilt 0.103%, alt 0.0001% of |reward|; tilted 35%, hop links 50%): entry tilt ~0.26% at V2k's tilted rate
   (~0.36% if the window lifts it to ~50%), link tilt ~0.002%, alt ~0.0004%, so ~0.3-0.4% total, below the 1-2% goal. Hard ceiling with these numbers ~0.85% (every entry tilted), so
   it cannot pass 3%; the entry pay (0.84%) bounds it, and a ~1.5% share would need an entry multiplier of ~4-5 at a ~40-50% tilted rate.
