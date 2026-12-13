@@ -36,6 +36,9 @@ if [[ -z $(ls -A "$RUN/checkpoints") ]]; then
   mkdir -p "$RUN/checkpoints/$INIT"; cp "$START_CK/actor.bpk" "$START_CK/critic.bpk" "$RUN/checkpoints/$INIT/"
   sed -E "s/^cumulative_timesteps = .*/cumulative_timesteps = $START/" "$START_CK/stats.toml" > "$RUN/checkpoints/$INIT/stats.toml"
   cp "$OPP_SRC/TM13/actor.bpk" "$RUN/opponents/TM13/"; cp "$OPP_SRC/TM3_final/actor.bpk" "$RUN/opponents/TM3_final/"
+  # past-version opponents: without them every opponent rollout is TM13 / TM3_final (live-Galactus drills, ~6k SPS) until the first
+  # 250M-step version is saved; the predecessor's versions (<= START) are loaded at start (self_play.rs load_versions).
+  [[ -d $PREV/checkpoints/policy_versions ]] && cp -r "$PREV/checkpoints/policy_versions" "$RUN/checkpoints/"
   cp "$BIN" "$RUN/indococo-train"
   echo "$START_CK $START" > "$RUN/START"
 fi
@@ -51,7 +54,9 @@ export RLGYMPPO_DASH_MACRO=1 TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=1
 export INDOCOCO_METRICS="$RUN/logs/metrics.jsonl"
 unset RIPPLE_WEIGHT RLGYMPPO_CARL RLGYMPPO_KL_ANCHOR RLGYMPPO_KL_ANCHOR_COEF
 
-echo "$(date "+%F %T %Z") launching v2k_ts4 (TS4 from $START_CK at $START, 1200M steps)" | tee -a "$RUN/logs/train.log"
+# resume: START_CK / START of the first launch are in $RUN/START
+read -r START_CK START < "$RUN/START" 2>/dev/null || true
+echo "$(date "+%F %T %Z") launching v2k_ts4 (TS4 from ${START_CK:-?} at ${START:-?}, 1200M steps)" | tee -a "$RUN/logs/train.log"
 cd "$MESH_REPO"
 rc=0
 nice -n 19 "$RUN/indococo-train" train "$RUN/train_v2k_ts4.toml" >> "$RUN/logs/train.log" 2>&1 || rc=$?

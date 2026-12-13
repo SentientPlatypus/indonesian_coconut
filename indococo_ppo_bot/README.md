@@ -203,8 +203,10 @@ Data flow: RocketGPU tick -> per-tick V2e ring (now also `right_z`, `roll_rate`,
   - `v2k_tilt_bonus` 0.4: a guarded touchdown with `|roll|` in [10, 28] deg, `|roll rate|` >= 2.5 rad/s and `yaw slip` <= 25 deg pays +0.4 x that touchdown's own pay (lone / entry wavedash pay
     or the settled link pay), so it is never paid without a real speed gain. No handbrake gate (Titan holds it on ~50% of chain entries / ~35% of mid-links); the slip gate rejects flat sideways skids.
   - `v2k_alt_bonus` 0.3: a dodge-only 2nd+ link whose touchdown roll has the opposite sign of the chain's previous touchdown roll, both `|roll|` >= 8 deg (`v2k_alt_min_deg`), pays +0.3 x that link's pay.
-- **Metrics** (chain_dash `extra_metrics`, next to `pay link`): `pay tilt`, `pay alt`, `tilted landing share` (qualifying / scored touchdowns), `alternating tilt link share` (alternating / eligible dodge-only 2nd+ links),
-  `hop link share` (hop-interrupted / links).
+- **Metrics** (chain_dash `extra_metrics`, logged under the `V2h/` prefix next to `V2h/chain pay share link`): `V2h/chain pay share tilt` / `alt`, `V2h/tilted landing share` (qualifying / scored touchdowns),
+  `V2h/alternating tilt link share` (alternating / eligible dodge-only 2nd+ links), `V2h/hop link share` (hop-interrupted / links). At the v2k_ts4 start (seed v2j_ts4 ck 1797181740, 76,062.5M): tilted ~33%, hop ~55%, alt ~20%.
+- **Launch**: the launcher copies the predecessor's `policy_versions` (past-self opponents, <= START) into the new run; without them every opponent rollout is TM13 / TM3_final with
+  live-Galactus drills (~6k SPS vs ~45k) until the first 250M-step version is saved (a first start without them was stopped after 10 iterations and restarted with them).
 - **Tests**: `rewards::chain_dash v2k_*` (flat 2 deg / over-rolled 45 deg / slow roll / yaw slip 30 deg / inverted up.z get no tilt, 16 deg + 3.5 rad/s gets exactly 0.4 x pay, +15 -> -16 gets +30%, same side / |roll| < 8 / hop link do not,
   hop link = x0.25 incl. the flat bonus, defaults = V2j), `rewards::config v2k_ts4_reward_template`, `setters v2k_ts4_train_template_mix`.
 - Known limits: roll / roll rate / slip are sampled at the touchdown tick (widen to +-2 ticks if the tilted-landing share stays ~0); `is_jumping` marks a hop only once the jump is in progress (a jump + dodge in the same tick is a
