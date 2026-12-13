@@ -3255,4 +3255,24 @@ mod snapshot_format_tests {
         }
         let _mix = build_mix::<crate::env::SharedInfo>(&t.state_setters);
     }
+
+    /// V2k TS4 train template: v2j_ts4's (gamma 0.9975, entropy 0.008, save_every 50M, speedup mix) with the V2k reward file, no
+    /// critic warm-up and 1,200M steps (4000 x 300k).
+    #[test]
+    fn v2k_ts4_train_template_mix() {
+        #[derive(Deserialize)]
+        struct T { gamma: f64, entropy: f64, critic_warmup_steps: u64, iterations: u64, timesteps_per_iteration: u64, save_every: u64, reward_config: String, state_setters: Vec<WeightedSetter> }
+        let text = |f: &str| f.replace("__RUN__/drill_bank", concat!(env!("CARGO_MANIFEST_DIR"), "/assets/galactus_drill")).replace("__RUN__", "/tmp/v2k_ts4");
+        let t: T = toml::from_str(&text(include_str!("../experiments/train_v2k_ts4.toml"))).expect("train_v2k_ts4.toml");
+        let j: T = toml::from_str(&text(include_str!("../experiments/train_v2j_ts4.toml"))).expect("train_v2j_ts4.toml");
+        assert!((t.gamma - 0.99625f64.powf(4.0 / 6.0)).abs() < 1e-5 && t.gamma == j.gamma, "{}", t.gamma);
+        assert_eq!((t.entropy, t.critic_warmup_steps, t.iterations, t.timesteps_per_iteration, t.save_every), (0.008, 0, 4000, 300_000, 50_000_000));
+        assert_eq!(t.iterations * t.timesteps_per_iteration, 1_200_000_000);
+        assert_eq!(t.reward_config, "/tmp/v2k_ts4/rewards_v2k_ts4.toml");
+        assert_eq!(t.state_setters.len(), j.state_setters.len(), "same setter mix as v2j_ts4");
+        let live = |s: &WeightedSetter| matches!(&s.kind, SetterKind::GalactusDrill(d) if d.attacker == crate::galactus_drill::Attacker::Galactus);
+        let sum = |m: usize, o: Option<&str>, f: &dyn Fn(&WeightedSetter) -> bool| t.state_setters.iter().filter(|s| f(s)).map(|s| s.effective_weight(m, o)).sum::<f32>();
+        assert_eq!(sum(1, Some("past"), &live) + sum(3, Some("past"), &live), 0.0, "no live Galactus in past-version rollouts");
+        let _mix = build_mix::<crate::env::SharedInfo>(&t.state_setters);
+    }
 }

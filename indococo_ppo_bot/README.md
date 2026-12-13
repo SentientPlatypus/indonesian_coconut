@@ -186,6 +186,30 @@ wheel normals, the world contact normal and RocketGPU's internal V2e/V2f link-wi
 V2i runs with the link trigger off); planner rollouts past the root use the teacher's own obs builder; the snapshot arena is the env's CPU arena after the RocketGPU write-back;
 armed landings are detected at step (8-tick) resolution; the ring is in memory and refills after each chunk restart.
 
+**V2k (Titan chain-dash mechanics on top of V2j TS4; Emmett's spec from Chiefs' Titan replay stats, Gene / Emmett / Chiefs "Agreed lets do it", 2026-12-13).**
+Rewards `experiments/v2k_ts4.toml` (extends `v2j_ts4.toml`), train template `experiments/train_v2k_ts4.toml` (= `train_v2j_ts4.toml` with the V2k reward file and
+no critic warm-up: gamma 0.9975 and TICK_SKIP 4 are identical), launcher `experiments/v2k_ts4_launch.sh` (run dir `/opt/dlami/nvme/v2/v2k_ts4` symlinked at
+`~/ippo_runs/v2k_ts4`, tmux `v2k_ts4`, `START_CK` = newest `v2j_ts4` checkpoint, `START` read from its `stats.toml`, 4000 x 300k = 1,200M steps, `save_every` 50M).
+Data flow: RocketGPU tick -> per-tick V2e ring (now also `right_z`, `roll_rate`, `yaw_slip_deg`, `is_jumping`) -> `samples_from_trace` ->
+`TickSample` -> `ChainDashTracker::step_v2e` (V2j guards first) -> `V2ePay` (new `tilt`, `alt` components + counters) -> `ChainDash` reward and its `extra_metrics`.
+- **Trace patch** `v2/patches/rocketgpu-v2k-roll.patch` (applied by `v2/setup_third_party.sh` after the V2j pose patch, `V2K_ROLL_PATCH=0` skips it; `rocketgpu-v2j-pose.patch` is untouched):
+  `V2eTickSnap` / `RgV2eSnap` / shim / ISPC mirror gain `right_z` (= `basis_right.z`), `roll_rate` (= `ang_vel . basis_forward`, rad/s), `yaw_slip_deg` (XY angle forward vs
+  velocity, 0 below 100 uu/s) and `is_jumping` (the game's jump-in-progress flag). Roll = `atan2(-right_z, up_z)` degrees (the `dodge_split` convention). The deploy
+  stub (`v2e_rlbot_stub.rs StubSnap`) carries the same fields zero-filled, so the `rlbot` build is unchanged; the handbrake is deliberately not traced.
+  Without the patch (V2K_ROLL_PATCH=0) the new fields read 0: no tilt / alt pay, hops are never detected (all links x1).
+- **Terms** (`ChainDashParams v2k_*`, defaults = V2j: hop x1, bonuses 0), all inside the V2j guards (a failed touchdown pays and tilts nothing):
+  - `v2k_hop_link_mult` 0.25: a link whose dodge came after a jump (`is_jumping` rose) since the previous floor touchdown pays x0.25 (net-gain pay and the flat 2nd+ link bonus); a dodge-only link
+    (rock dodge off two wheels, no jump) x1.
+  - `v2k_tilt_bonus` 0.4: a guarded touchdown with `|roll|` in [10, 28] deg, `|roll rate|` >= 2.5 rad/s and `yaw slip` <= 25 deg pays +0.4 x that touchdown's own pay (lone / entry wavedash pay
+    or the settled link pay), so it is never paid without a real speed gain. No handbrake gate (Titan holds it on ~50% of chain entries / ~35% of mid-links); the slip gate rejects flat sideways skids.
+  - `v2k_alt_bonus` 0.3: a dodge-only 2nd+ link whose touchdown roll has the opposite sign of the chain's previous touchdown roll, both `|roll|` >= 8 deg (`v2k_alt_min_deg`), pays +0.3 x that link's pay.
+- **Metrics** (chain_dash `extra_metrics`, next to `pay link`): `pay tilt`, `pay alt`, `tilted landing share` (qualifying / scored touchdowns), `alternating tilt link share` (alternating / eligible dodge-only 2nd+ links),
+  `hop link share` (hop-interrupted / links).
+- **Tests**: `rewards::chain_dash v2k_*` (flat 2 deg / over-rolled 45 deg / slow roll / yaw slip 30 deg / inverted up.z get no tilt, 16 deg + 3.5 rad/s gets exactly 0.4 x pay, +15 -> -16 gets +30%, same side / |roll| < 8 / hop link do not,
+  hop link = x0.25 incl. the flat bonus, defaults = V2j), `rewards::config v2k_ts4_reward_template`, `setters v2k_ts4_train_template_mix`.
+- Known limits: roll / roll rate / slip are sampled at the touchdown tick (widen to +-2 ticks if the tilted-landing share stays ~0); `is_jumping` marks a hop only once the jump is in progress (a jump + dodge in the same tick is a
+  rock dodge); the alternating bonus needs the previous touchdown in the same chain; the tilt bonus rides on the (small) lone-wavedash / link pay, so its absolute size is modest by design.
+
 **V2j Step 2 (launched 2026-12-13 from v2j_ts6 75,441.2M at TS4; Emmett signed off, Gene "keep it training until I wake up").**
 Run dir `/opt/dlami/nvme/v2/v2j_ts4` (symlinked as `/home/ubuntu/ippo_runs/v2j_ts4`, so checkpoints land on the NVMe volume, not root `/`),
 tmux `v2j_ts4`, launcher `experiments/v2j_ts4_launch.sh` (= `v2j_ts6_launch.sh` with `START_CK` = `v2j_ts6/checkpoints/1797143865`

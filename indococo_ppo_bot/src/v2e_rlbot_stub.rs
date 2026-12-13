@@ -112,6 +112,11 @@ pub struct StubSnap {
     /// V2j guard inputs (the deploy path leaves the guards off, so 0 is never read).
     pub pos_z: f32,
     pub up_z: f32,
+    /// V2k reward inputs (rocketgpu-v2k-roll.patch on the trainer side); the deploy path never reads them.
+    pub right_z: f32,
+    pub roll_rate: f32,
+    pub yaw_slip_deg: f32,
+    pub is_jumping: u8,
 }
 
 /// The shadow-sim wheel data stored by the RLBot agent (arena car order).

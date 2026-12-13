@@ -1657,4 +1657,30 @@ mod extends_tests {
         assert_eq!((c.team.roles.as_ref().map(|r| r.hold), c.team.commit_order.as_ref().map(|r| r.hold)), (Some(16), Some(16)));
         assert_eq!(c.team.roles.as_ref().map(|r| r.margin), s.team.roles.as_ref().map(|r| r.margin), "deep merge keeps the other role fields");
     }
+
+    /// V2k reward (TS4, Titan chain mechanics): the V2j TS4 reward unchanged (weights, guards, holds, per-step terms) plus the three
+    /// V2k chain_dash terms at Emmett's numbers; the parent configs stay at the V2j defaults (hop x1, tilt / alt off).
+    #[test]
+    fn v2k_ts4_reward_template() {
+        let c = RewardConfig::from_file(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/experiments/v2k_ts4.toml"))).expect("v2k_ts4.toml");
+        let j = RewardConfig::from_file(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/experiments/v2j_ts4.toml"))).expect("v2j_ts4.toml");
+        let (p, jp) = (&c.chain_dash, &j.chain_dash);
+        assert_eq!((p.v2k_hop_link_mult, p.v2k_tilt_bonus, p.v2k_alt_bonus), (0.25, 0.4, 0.3));
+        assert_eq!((p.v2k_tilt_min_deg, p.v2k_tilt_max_deg, p.v2k_tilt_min_rate, p.v2k_tilt_max_slip_deg, p.v2k_alt_min_deg), (10.0, 28.0, 2.5, 25.0, 8.0));
+        assert_eq!((jp.v2k_hop_link_mult, jp.v2k_tilt_bonus, jp.v2k_alt_bonus), (1.0, 0.0, 0.0), "v2j_ts4 behaves as before");
+        // everything else of chain_dash is v2j_ts4's
+        let same = super::ChainDashParams { v2k_hop_link_mult: 1.0, v2k_tilt_bonus: 0.0, v2k_alt_bonus: 0.0, ..p.clone() };
+        assert_eq!(&same, jp);
+        assert_eq!((p.v2j_min_up_z, p.v2j_max_z, p.v2j_min_gain, p.v2j_escape_speed, p.v2j_min_link_gap_s), (0.7, 40.0, 200.0, 2000.0, 0.08));
+        assert!(p.v2g2_tick_flip_rise_only);
+        let (w, jw) = (&c.weights, &j.weights);
+        for (a, b) in [(w.vel_ball_to_goal, jw.vel_ball_to_goal), (w.speed_to_ball, jw.speed_to_ball), (w.double_commit, jw.double_commit), (w.tandem, jw.tandem), (w.goal, jw.goal), (w.chain_dash, jw.chain_dash), (w.boost_waste, jw.boost_waste)] {
+            assert_eq!(a, b);
+        }
+        assert_eq!((c.team.roles.as_ref().map(|r| r.hold), c.team.commit_order.as_ref().map(|r| r.hold)), (Some(16), Some(16)));
+        // sanity: the bonuses are modest next to the pay they ride on (tilt + alt <= 0.7 x), thresholds are ordered
+        assert!(p.v2k_tilt_bonus + p.v2k_alt_bonus < 1.0 && p.v2k_tilt_min_deg < p.v2k_tilt_max_deg && p.v2k_alt_min_deg < p.v2k_tilt_min_deg);
+        // the built reward runs and reports the V2k metrics
+        let _ = c.build();
+    }
 }

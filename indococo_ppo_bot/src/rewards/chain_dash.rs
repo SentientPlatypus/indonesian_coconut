@@ -109,9 +109,44 @@ pub struct ChainDashParams {
     /// V2j: a dodge that starts less than this (s) after the previous dodge start is never a chain link (V2j 0.08 = 10
     /// ticks; Titan's link-to-link p10 is 0.10 s). Kills multi-tick chatter without clipping Titan-speed chains. 0 = off.
     pub v2j_min_link_gap_s: f64,
+    /// V2k (Emmett / Chiefs 2026-12-13, Titan chain mechanics). A link whose dodge came after a jump since the previous
+    /// touchdown (a hop: `is_jumping` rose between the landing and the flip) pays this x its net-gain / flat link pay;
+    /// a dodge-only link (rock dodge off two wheels, no jump) pays x1. 1.0 = off (V2j).
+    pub v2k_hop_link_mult: f64,
+    /// V2k: a guarded touchdown (the V2j guards, so it gained speed) with |roll| in [`v2k_tilt_min_deg`, `v2k_tilt_max_deg`],
+    /// |roll rate about forward| >= `v2k_tilt_min_rate` (rad/s) and XY yaw slip (forward vs velocity) <= `v2k_tilt_max_slip_deg`
+    /// pays this x the touchdown's own pay (the lone wavedash pay or the settled link pay; so it never pays without a real
+    /// speed gain). Titan's two-wheel roll tilt, not a powerslide: the handbrake is NOT gated (Titan holds it on ~50% of
+    /// chain entries); a flat sideways skid fails the slip gate. 0 = off. The four gates default to Titan's numbers and
+    /// only matter once the bonus is on.
+    pub v2k_tilt_bonus: f64,
+    pub v2k_tilt_min_deg: f64,
+    pub v2k_tilt_max_deg: f64,
+    pub v2k_tilt_min_rate: f64,
+    pub v2k_tilt_max_slip_deg: f64,
+    /// V2k: a dodge-only link (not hop-interrupted, 2nd+ dash) whose touchdown roll has the opposite sign of the previous
+    /// touchdown's roll in the chain, both |roll| >= `v2k_alt_min_deg`, pays this x the link's pay on top. 0 = off.
+    pub v2k_alt_bonus: f64,
+    pub v2k_alt_min_deg: f64,
 }
 
 impl ChainDashParams {
+    /// V2k: Titan's two-wheel roll-tilt touchdown at tick `s` (see `v2k_tilt_bonus`). False when the bonus is off.
+    fn v2k_tilted(&self, s: &TickSample) -> bool {
+        let roll = s.roll_deg().abs();
+        self.v2k_tilt_bonus > 0.0
+            && roll >= self.v2k_tilt_min_deg
+            && roll <= self.v2k_tilt_max_deg
+            && s.roll_rate.abs() >= self.v2k_tilt_min_rate
+            && s.yaw_slip_deg.abs() <= self.v2k_tilt_max_slip_deg
+    }
+
+    /// V2k: the touchdown roll `cur` (deg) flips side against the chain's previous touchdown roll `prev`, both steep enough.
+    fn v2k_alternates(&self, prev: Option<f64>, cur: f64) -> bool {
+        self.v2k_alt_bonus > 0.0
+            && prev.is_some_and(|p| p.abs() >= self.v2k_alt_min_deg && cur.abs() >= self.v2k_alt_min_deg && p.signum() != cur.signum())
+    }
+
     /// V2j: any hack-proof guard on.
     fn v2j_on(&self) -> bool {
         self.v2j_min_up_z > 0.0 || self.v2j_max_z > 0.0 || self.v2j_min_gain > 0.0 || self.v2j_min_link_gap_s > 0.0
@@ -232,6 +267,14 @@ impl Default for ChainDashParams {
             v2j_min_gain: 0.0,
             v2j_escape_speed: 0.0,
             v2j_min_link_gap_s: 0.0,
+            v2k_hop_link_mult: 1.0,
+            v2k_tilt_bonus: 0.0,
+            v2k_tilt_min_deg: 10.0,
+            v2k_tilt_max_deg: 28.0,
+            v2k_tilt_min_rate: 2.5,
+            v2k_tilt_max_slip_deg: 25.0,
+            v2k_alt_bonus: 0.0,
+            v2k_alt_min_deg: 8.0,
         }
     }
 }
@@ -280,6 +323,9 @@ struct CarDash {
     /// V2j: highest per-tick z since the last dodge start, and that dodge's tick.
     dodge_max_z: f64,
     last_dodge: Option<u64>,
+    /// V2k: `is_jumping` on the previous tick, and a jump (a rise of it) since the last floor touchdown (a hop).
+    prev_is_jumping: bool,
+    hop_since_land: bool,
 }
 
 /// V2e: one chain = an entry dodge (speed before it < `v2e_chain_start_max`, checked once) and the links after it.
@@ -309,6 +355,10 @@ struct V2eChain {
     /// V2h: the pending link's dodge started on exactly two floor wheels; the chain's landing bonus paid so far.
     link_two: bool,
     landing_paid: f64,
+    /// V2k: the pending link's dodge followed a jump since the last touchdown, and the roll (deg) of the chain's last
+    /// clean touchdown.
+    link_hop: bool,
+    last_roll: Option<f64>,
 }
 
 /// V2f: the chain's flat bonus to claw back when it ends at `end_speed` (0 if it ended within `v2f_clawback_drop`).
@@ -543,6 +593,15 @@ struct ChainLog {
     /// Dodge-step cars, and those whose queued controls carried roll.
     press_cars: u32,
     roll_cars: u32,
+    /// V2k: summed |scaled pay| of the tilt / alternating bonuses and the counters behind their shares.
+    tilt: f64,
+    alt: f64,
+    landing_n: u32,
+    tilt_n: u32,
+    alt_elig: u32,
+    alt_n: u32,
+    link_n: u32,
+    hop_links: u32,
 }
 
 impl ChainDash {
@@ -592,6 +651,29 @@ pub struct TickSample {
     /// V2j: car z (uu) and up.z of this tick (rocketgpu-v2j-pose.patch; the decision-end state without a trace).
     pub pos_z: f64,
     pub up_z: f64,
+    /// V2k (rocketgpu-v2k-roll.patch; the decision-end state without a trace): right.z, roll rate about the forward axis
+    /// (rad/s), XY yaw slip of forward vs velocity (deg, 0 below 100 uu/s) and the game's `is_jumping`.
+    pub right_z: f64,
+    pub roll_rate: f64,
+    pub yaw_slip_deg: f64,
+    pub is_jumping: bool,
+}
+
+impl TickSample {
+    /// Roll about the forward axis in degrees, 0 upright (the `dodge_split` convention: atan2(-right.z, up.z)).
+    #[must_use]
+    pub fn roll_deg(&self) -> f64 {
+        (-self.right_z).atan2(self.up_z).to_degrees()
+    }
+}
+
+/// XY angle (deg) between the car's forward and its velocity; 0 below 100 uu/s, like the trace.
+fn yaw_slip_deg(c: &CarView) -> f64 {
+    let (f, v) = (c.forward.truncate(), c.vel.truncate());
+    if f.length() < 1e-4 || v.length() <= 100.0 {
+        return 0.0;
+    }
+    (f.dot(v) / (f.length() * v.length())).clamp(-1.0, 1.0).acos().to_degrees()
 }
 
 /// One car's V2e chain result for a decision.
@@ -608,6 +690,17 @@ pub struct V2ePay {
     /// V2h logging: dodge starts in this decision, and those within 0.60 s of the last floor landing (re-presses).
     pub dodge_n: u32,
     pub repress: u32,
+    /// V2k: roll-tilt touchdown bonus and alternating-tilt link bonus (see `v2k_tilt_bonus` / `v2k_alt_bonus`).
+    pub tilt: f64,
+    pub alt: f64,
+    /// V2k logging: guarded touchdowns scored for tilt, those that qualified; settled dodge-only 2nd+ links and those that
+    /// alternated; link dodges and the hop-interrupted ones.
+    pub landing_n: u32,
+    pub tilt_n: u32,
+    pub alt_elig: u32,
+    pub alt_n: u32,
+    pub link_n: u32,
+    pub hop_links: u32,
 }
 
 fn popcount(m: u8) -> usize {
@@ -636,6 +729,10 @@ pub fn samples_from_trace(v2e: &crate::v2e::V2eStep, c: usize, end_tick: u64) ->
             floor_wheels: popcount(s.wheel_floor) as u8,
             pos_z: f64::from(s.pos_z),
             up_z: f64::from(s.up_z),
+            right_z: f64::from(s.right_z),
+            roll_rate: f64::from(s.roll_rate),
+            yaw_slip_deg: f64::from(s.yaw_slip_deg),
+            is_jumping: s.is_jumping != 0,
         })
         .collect()
 }
@@ -673,6 +770,10 @@ impl ChainDashTracker {
                     floor_wheels: 0,
                     pos_z: c.pos.z,
                     up_z: c.up.z,
+                    right_z: c.right.z,
+                    roll_rate: c.ang_vel.dot(c.forward),
+                    yaw_slip_deg: yaw_slip_deg(c),
+                    is_jumping: false,
                 }];
                 Self::car_ticks(d, c, state, &one, &p, max_age, window)
             } else {
@@ -798,6 +899,10 @@ impl ChainDashTracker {
                     floor_wheels: 0,
                     pos_z: c.pos.z,
                     up_z: c.up.z,
+                    right_z: c.right.z,
+                    roll_rate: c.ang_vel.dot(c.forward),
+                    yaw_slip_deg: yaw_slip_deg(c),
+                    is_jumping: false,
                 }];
                 &one
             } else {
@@ -814,6 +919,10 @@ impl ChainDashTracker {
                     continue;
                 }
                 let tick = s.tick;
+                // V2k: a jump that starts after the last touchdown makes the next dodge a hop-dash (a rock dodge has no jump)
+                if s.is_jumping && !d.prev_is_jumping {
+                    d.hop_since_land = true;
+                }
                 let dodged = !d.prev_has_flipped
                     && (s.has_flipped || (!p.v2g2_tick_flip_rise_only && s.flip_time + 1e-6 < d.prev_flip_time));
                 pay.dodged |= dodged;
@@ -822,7 +931,8 @@ impl ChainDashTracker {
                 let dir = if s.forward_speed > 0.0 || toward_ball { 1.0 } else { p.v2e_away_scale };
                 // an earlier link is settled when its floor landing comes, or when the next dodge starts
                 let settle_before = d.pending_link && (landed || dodged);
-                let (pend_start, pend_idx, pend_two) = (d.v2e.link_start, d.v2e.link_idx, d.v2e.link_two);
+                let (pend_start, pend_idx, pend_two, pend_hop) = (d.v2e.link_start, d.v2e.link_idx, d.v2e.link_two, d.v2e.link_hop);
+                let hop_mult = if pend_hop { p.v2k_hop_link_mult } else { 1.0 };
                 // V2j: touchdown guards of the pending dodge (z max through this tick). A floor landing is clean only after
                 // a live dodge that passes them; a dirty one opens no link window, pays nothing and ends the chain.
                 let pend_max_z = d.dodge_max_z.max(s.pos_z);
@@ -863,6 +973,9 @@ impl ChainDashTracker {
                         v.link_start = d.prev_hspeed;
                         v.link_idx = v.links;
                         v.link_two = two_wheel;
+                        v.link_hop = d.hop_since_land;
+                        pay.link_n += 1;
+                        pay.hop_links += u32::from(d.hop_since_land);
                         d.pending_link = true;
                         d.dodge_is_link = true;
                         d.link_max_z = c.pos.z;
@@ -899,8 +1012,27 @@ impl ChainDashTracker {
                     let net = (v.hwm - v.start_speed).max(0.0);
                     let inc = (net - v.credited).max(0.0);
                     v.credited += inc;
-                    pay.links += (inc / CAR_MAX_SPEED).min(1.0) * v.taper * v.dir * p.v2e_link_scale;
+                    let base = (inc / CAR_MAX_SPEED).min(1.0) * v.taper * v.dir * p.v2e_link_scale * hop_mult;
+                    pay.links += base;
+                    if landed {
+                        // V2k: Titan roll-tilt touchdown (x this link's pay) and alternating tilt (dodge-only 2nd+ links)
+                        pay.landing_n += 1;
+                        if p.v2k_tilted(s) {
+                            pay.tilt += p.v2k_tilt_bonus * base;
+                            pay.tilt_n += 1;
+                        }
+                        let roll = s.roll_deg();
+                        if !pend_hop && v.last_roll.is_some() {
+                            pay.alt_elig += 1;
+                            if p.v2k_alternates(v.last_roll, roll) {
+                                pay.alt += p.v2k_alt_bonus * base;
+                                pay.alt_n += 1;
+                            }
+                        }
+                        v.last_roll = Some(roll);
+                    }
                     // V2f flat bonus for a 2nd+ link (guards: started below max speed, gained >= min gain; capped)
+                    let v2f_bonus = p.v2f_link_bonus * hop_mult;
                     if p.v2f_link_bonus > 0.0
                         && pend_idx >= 2
                         && pend_idx <= v.links
@@ -908,7 +1040,7 @@ impl ChainDashTracker {
                         && s.hspeed - pend_start >= p.v2f_link_min_gain
                         && (p.v2g2_bonus_max_z <= 0.0 || ((landed || s.floor_pose) && d.link_max_z <= p.v2g2_bonus_max_z))
                     {
-                        let b = p.v2f_link_bonus.min((p.v2f_link_bonus_cap - v.bonus_paid).max(0.0));
+                        let b = v2f_bonus.min((p.v2f_link_bonus_cap - v.bonus_paid).max(0.0));
                         v.bonus_paid += b;
                         pay.links += b;
                     }
@@ -940,7 +1072,15 @@ impl ChainDashTracker {
                         if clean && tick > t0 && tick.saturating_sub(t0) <= max_age && !d.dodge_is_link {
                             let gain_uu = (s.hspeed - start).max(0.0);
                             let low = if s.boost < p.low_boost_below { p.low_boost_mult } else { 1.0 };
-                            pay.wavedash += (gain_uu / CAR_MAX_SPEED).min(1.0) * low * dir * p.v2e_wavedash_scale;
+                            let w = (gain_uu / CAR_MAX_SPEED).min(1.0) * low * dir * p.v2e_wavedash_scale;
+                            pay.wavedash += w;
+                            // V2k: roll-tilt touchdown of a lone / chain-entry wavedash, x its pay
+                            pay.landing_n += 1;
+                            if p.v2k_tilted(s) {
+                                pay.tilt += p.v2k_tilt_bonus * w;
+                                pay.tilt_n += 1;
+                            }
+                            v.last_roll = Some(s.roll_deg());
                         }
                         d.dodge = None;
                     }
@@ -959,6 +1099,10 @@ impl ChainDashTracker {
                 d.prev_floor_wheels = s.floor_wheels;
                 d.prev_has_flipped = s.has_flipped;
                 d.prev_flip_time = s.flip_time;
+                d.prev_is_jumping = s.is_jumping;
+                if landed {
+                    d.hop_since_land = false;
+                }
             }
             out.push(pay);
         }
@@ -985,6 +1129,11 @@ impl StepReward for ChainDash {
             ("pay landing", l.landing, true),
             ("re-press within 0.60s share", f64::from(l.repress) / f64::from(l.dodge_n.max(1)), l.dodge_n > 0),
             ("press roll rate", f64::from(l.roll_cars) / f64::from(l.press_cars.max(1)), l.press_cars > 0),
+            ("pay tilt", l.tilt, true),
+            ("pay alt", l.alt, true),
+            ("tilted landing share", f64::from(l.tilt_n) / f64::from(l.landing_n.max(1)), l.landing_n > 0),
+            ("alternating tilt link share", f64::from(l.alt_n) / f64::from(l.alt_elig.max(1)), l.alt_elig > 0),
+            ("hop link share", f64::from(l.hop_links) / f64::from(l.link_n.max(1)), l.link_n > 0),
         ]
     }
 
@@ -1005,6 +1154,14 @@ impl StepReward for ChainDash {
                 l.entry += (x.wavedash * scale).abs();
                 l.link += (x.links * scale).abs();
                 l.landing += (x.landing * scale).abs();
+                l.tilt += (x.tilt * scale).abs();
+                l.alt += (x.alt * scale).abs();
+                l.landing_n += x.landing_n;
+                l.tilt_n += x.tilt_n;
+                l.alt_elig += x.alt_elig;
+                l.alt_n += x.alt_n;
+                l.link_n += x.link_n;
+                l.hop_links += x.hop_links;
                 l.dodge_n += x.dodge_n;
                 l.repress += x.repress;
                 if x.dodged {
@@ -1022,7 +1179,7 @@ impl StepReward for ChainDash {
                     // V2f2: only an armed press that also failed raw (no jump / dodge / link edge reached the physics).
                     let armed = !p.v2f_no_dodge_armed_only || self.v2e.as_ref().is_some_and(|v| v.armed_press_failed(i));
                     let cost = if c.jump_dir_choice && !dodged && armed { p.v2e_no_dodge_cost } else { 0.0 };
-                    (x.wavedash + x.links + x.landing) * scale - cost
+                    (x.wavedash + x.links + x.landing + x.tilt + x.alt) * scale - cost
                 })
                 .collect();
         }
@@ -1211,6 +1368,10 @@ mod tests {
             floor_wheels: if floor { 4 } else { 0 },
             pos_z: 17.0,
             up_z: 1.0,
+            right_z: 0.0,
+            roll_rate: 0.0,
+            yaw_slip_deg: 0.0,
+            is_jumping: false,
         }
     }
 
@@ -1640,5 +1801,152 @@ mod tests {
             assert!(m.v2g2_tick_flip_rise_only && m.v2j_min_up_z == 0.7 && m.v2j_min_gain == 200.0 && m.v2j_escape_speed == 2000.0 && m.v2j_min_link_gap_s == 0.08);
         }
         assert!(v2j_params().v2j_gap_ok(Some(0), 10) && !v2j_params().v2j_gap_ok(Some(0), 9), "0.08 s = 10 ticks");
+    }
+
+    /// V2k params as launched (v2k_ts4.toml): V2j guards plus hop links x0.25, tilt touchdown x0.4, alternating x0.3.
+    fn v2k_params() -> ChainDashParams {
+        ChainDashParams { v2k_hop_link_mult: 0.25, v2k_tilt_bonus: 0.4, v2k_alt_bonus: 0.3, ..v2j_params() }
+    }
+
+    /// One v2j dash cycle whose touchdown tick has roll "roll" deg (+ = right.z negative), roll rate "rate" rad/s, yaw
+    /// slip "slip" deg and up.z cos(roll); "hop" puts a jump in progress on the cycle's first tick (before its dodge).
+    fn v2k_cycle(k: u64, a: f64, b: f64, roll: f64, rate: f64, slip: f64, hop: bool) -> Vec<TickSample> {
+        let mut v = v2j_cycle(k, a, b, 30.0, 17.0, 0.95);
+        let r = roll.to_radians();
+        v[8] = TickSample { right_z: -r.sin(), up_z: r.cos(), roll_rate: rate, yaw_slip_deg: slip, ..v[8] };
+        v[0].is_jumping = hop;
+        v
+    }
+
+    /// Chain of dashes (+250 uu/s each from 600): (roll, rate, slip, hop) per dash. Returns the summed reward components.
+    fn v2k_run(p: &ChainDashParams, dashes: &[(f64, f64, f64, bool)]) -> V2ePay {
+        let mut ticks = Vec::new();
+        for (n, &(roll, rate, slip, hop)) in dashes.iter().enumerate() {
+            let sp = 600.0 + 250.0 * n as f64;
+            ticks.extend(v2k_cycle(1 + 12 * n as u64, sp, sp + 250.0, roll, rate, slip, hop));
+        }
+        let mut rw = ChainDashTracker::new(p.clone());
+        rw.reset(&st(0, car(17.0, 600.0, true, false, 1.0)));
+        let mut sum = V2ePay::default();
+        for d in ticks.chunks(6) {
+            let state = st(d.last().unwrap().tick, car(17.0, 0.0, true, false, 1.0));
+            for x in rw.step_v2e(&state, &[d.to_vec()]) {
+                sum.wavedash += x.wavedash;
+                sum.links += x.links;
+                sum.tilt += x.tilt;
+                sum.alt += x.alt;
+                sum.landing_n += x.landing_n;
+                sum.tilt_n += x.tilt_n;
+                sum.alt_elig += x.alt_elig;
+                sum.alt_n += x.alt_n;
+                sum.link_n += x.link_n;
+                sum.hop_links += x.hop_links;
+            }
+        }
+        sum
+    }
+
+    /// V2k tilt: a flat landing (2 deg), an over-rolled one (45 deg), too little roll rate, a yaw skid (slip 30 deg > 25) or
+    /// the bonus off pay no tilt; an inverted touchdown (up.z < 0.7) fails the V2j guard so nothing is paid at all; Titan's
+    /// 16 deg / 3.5 rad/s / 10 deg slip pays exactly 0.4 x the touchdown's own pay (entry wavedash + links). The handbrake is
+    /// not modelled: never gated.
+    #[test]
+    fn v2k_tilt_touchdown_bonus_needs_titan_pose_and_a_real_gain() {
+        let chain = |roll: f64, rate: f64, slip: f64| vec![(roll, rate, slip, false); 3];
+        let base = v2k_run(&v2k_params(), &chain(2.0, 3.5, 0.0));
+        assert!(base.wavedash > 0.0 && base.links > 0.0 && base.landing_n == 3, "{base:?}");
+        for (what, roll, rate, slip) in [("flat 2 deg", 2.0, 3.5, 0.0), ("over-rolled 45 deg", 45.0, 3.5, 0.0), ("slow roll", 16.0, 1.0, 0.0), ("yaw skid 30 deg", 16.0, 3.5, 30.0)] {
+            let r = v2k_run(&v2k_params(), &chain(roll, rate, slip));
+            assert_eq!((r.tilt, r.tilt_n), (0.0, 0), "{what}");
+            assert!((r.wavedash - base.wavedash).abs() < 1e-12 && (r.links - base.links).abs() < 1e-12, "{what}: base pay unchanged");
+        }
+        let titan = v2k_run(&v2k_params(), &chain(16.0, 3.5, 10.0));
+        assert_eq!(titan.tilt_n, 3);
+        assert!((titan.tilt - 0.4 * (titan.wavedash + titan.links)).abs() < 1e-12, "{titan:?}");
+        // bounds: 10 .. 28 deg and slip <= 25 pass, just outside does not
+        assert_eq!(v2k_run(&v2k_params(), &chain(27.9, 3.5, 24.9)).tilt_n, 3);
+        assert_eq!(v2k_run(&v2k_params(), &chain(9.9, 3.5, 0.0)).tilt_n, 0);
+        assert_eq!(v2k_run(&v2k_params(), &chain(28.1, 3.5, 0.0)).tilt_n, 0);
+        assert_eq!(v2k_run(&v2k_params(), &chain(16.0, 3.5, 25.1)).tilt_n, 0);
+        // inverted touchdown: up.z -0.9 fails the V2j guard, so there is nothing to bonus
+        let mut inv = Vec::new();
+        for n in 0..3u64 {
+            let mut c = v2k_cycle(1 + 12 * n, 600.0 + 250.0 * n as f64, 850.0 + 250.0 * n as f64, 16.0, 3.5, 0.0, false);
+            c[8].up_z = -0.9;
+            inv.extend(c);
+        }
+        let mut rw = ChainDashTracker::new(v2k_params());
+        rw.reset(&st(0, car(17.0, 600.0, true, false, 1.0)));
+        let (mut tilt, mut paid) = (0.0, 0.0);
+        for d in inv.chunks(6) {
+            for x in rw.step_v2e(&st(d.last().unwrap().tick, car(17.0, 0.0, true, false, 1.0)), &[d.to_vec()]) {
+                tilt += x.tilt;
+                paid += x.wavedash + x.links;
+            }
+        }
+        assert_eq!((tilt, paid), (0.0, 0.0), "inverted touchdown pays nothing");
+        // off by default: the V2j config pays the same base and no tilt / alt
+        let off = v2k_run(&v2j_params(), &chain(16.0, 3.5, 10.0));
+        assert_eq!((off.tilt, off.alt, off.tilt_n), (0.0, 0.0, 0));
+        assert!((off.wavedash - titan.wavedash).abs() < 1e-12 && (off.links - titan.links).abs() < 1e-12);
+    }
+
+    /// V2k alternating tilt: +15 -> -16 deg on a dodge-only link pays 0.3 x that link; same side (+16 -> +15), a roll below 8
+    /// deg, or a hop-interrupted link pays no alt.
+    #[test]
+    fn v2k_alternating_tilt_link_bonus() {
+        let alt = |a: f64, b: f64, hop: bool| v2k_run(&v2k_params(), &[(a, 3.5, 0.0, false), (b, 3.5, 0.0, hop)]);
+        let r = alt(15.0, -16.0, false);
+        assert_eq!((r.alt_elig, r.alt_n), (1, 1), "{r:?}");
+        assert!(r.links > 0.0 && (r.alt - 0.3 * r.links).abs() < 1e-12, "alt = 0.3 x link pay: {r:?}");
+        let same = alt(16.0, 15.0, false);
+        assert_eq!((same.alt, same.alt_n, same.alt_elig), (0.0, 0, 1), "same side");
+        assert_eq!(alt(-16.0, 17.0, false).alt_n, 1, "- to + alternates too");
+        let flat = alt(5.0, -6.0, false);
+        assert_eq!((flat.alt, flat.alt_n), (0.0, 0), "|roll| < 8 does not qualify");
+        assert_eq!(alt(7.9, -16.0, false).alt_n, 0, "previous roll below 8");
+        assert_eq!(alt(8.0, -8.0, false).alt_n, 1, "8 deg qualifies");
+        let hop = alt(15.0, -16.0, true);
+        assert_eq!((hop.alt, hop.alt_elig, hop.hop_links), (0.0, 0, 1), "hop link: no alt");
+        assert_eq!(v2k_run(&v2j_params(), &[(15.0, 3.5, 0.0, false), (-16.0, 3.5, 0.0, false)]).alt, 0.0, "off by default");
+    }
+
+    /// V2k hop link: a jump between touchdown and flip makes the link pay x0.25 (v2k_hop_link_mult); a dodge-only link x1
+    /// (identical to the V2j pay); the flat 2nd+ link bonus scales too.
+    #[test]
+    fn v2k_hop_interrupted_link_pays_a_quarter() {
+        let run = |p: &ChainDashParams, hop: bool| v2k_run(p, &[(2.0, 0.0, 0.0, false), (2.0, 0.0, 0.0, hop)]);
+        let only = run(&v2k_params(), false);
+        let hopped = run(&v2k_params(), true);
+        assert_eq!((only.link_n, only.hop_links, hopped.link_n, hopped.hop_links), (1, 0, 1, 1));
+        assert!(only.links > 0.0 && (hopped.links - 0.25 * only.links).abs() < 1e-12, "{only:?} {hopped:?}");
+        assert!((hopped.wavedash - only.wavedash).abs() < 1e-12, "entry pay unchanged");
+        // default mult 1.0 (V2j): a hop link pays the same as a dodge-only one
+        let j = run(&v2j_params(), true);
+        assert!((j.links - only.links).abs() < 1e-12 && j.hop_links == 1);
+        // flat 2nd+ link bonus (v2f_link_bonus 1.0) is x0.25 on the hop link too
+        let fb = |hop: bool| {
+            let p = ChainDashParams { v2f_link_bonus: 1.0, v2g2_bonus_max_z: 40.0, ..v2k_params() };
+            v2k_run(&p, &[(2.0, 0.0, 0.0, false), (2.0, 0.0, 0.0, false), (2.0, 0.0, 0.0, hop)]).links
+        };
+        assert!(fb(false) - fb(true) > 0.5, "hop link loses most of its flat bonus: {} vs {}", fb(false), fb(true));
+        // a rock dodge (no jump flag) is never a hop
+        assert_eq!(v2k_run(&v2k_params(), &[(2.0, 0.0, 0.0, false); 3]).hop_links, 0);
+    }
+
+    /// V2k: roll sign / yaw slip conventions of the helpers, and the defaults are V2j.
+    #[test]
+    fn v2k_roll_and_slip_conventions() {
+        let s = TickSample { right_z: -0.2756, up_z: 0.9613, ..TickSample::default() };
+        assert!((s.roll_deg() - 16.0).abs() < 0.01, "{}", s.roll_deg());
+        assert!((TickSample { right_z: 0.2756, ..s }.roll_deg() + 16.0).abs() < 0.01);
+        let mut c = car(17.0, 1000.0, true, false, 1.0);
+        assert!(yaw_slip_deg(&c).abs() < 1e-9, "driving straight");
+        c.forward = DVec3::new(0.5f64.sqrt(), 0.5f64.sqrt(), 0.0);
+        assert!((yaw_slip_deg(&c) - 45.0).abs() < 1e-9);
+        c.vel = DVec3::new(0.0, 50.0, 0.0);
+        assert_eq!(yaw_slip_deg(&c), 0.0, "below 100 uu/s");
+        let p = ChainDashParams::default();
+        assert_eq!((p.v2k_hop_link_mult, p.v2k_tilt_bonus, p.v2k_alt_bonus), (1.0, 0.0, 0.0), "off = V2j");
     }
 }

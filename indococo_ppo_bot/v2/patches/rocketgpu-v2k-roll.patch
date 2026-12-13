@@ -1,0 +1,103 @@
+diff --git a/include/rocketgpu/detail/step/arena_geometry.hpp b/include/rocketgpu/detail/step/arena_geometry.hpp
+index ee76483..084162f 100644
+--- a/include/rocketgpu/detail/step/arena_geometry.hpp
++++ b/include/rocketgpu/detail/step/arena_geometry.hpp
+@@ -1556,6 +1556,13 @@ struct V2eTickSnap {
+     // V2j (appended): car z (uu) and up.z of this tick, for the chain reward's upright / low-ceiling guards.
+     float pos_z = 0.0f;
+     float up_z = 0.0f;
++    // V2k (appended): right.z, roll rate (ang_vel . forward, rad/s) and the XY yaw slip between forward and velocity
++    // (deg, 0 below 100 uu/s), for the chain reward's Titan roll-tilt touchdown / alternating-tilt link terms.
++    float right_z = 0.0f;
++    float roll_rate = 0.0f;
++    float yaw_slip_deg = 0.0f;
++    // V2k: the game's is_jumping flag (a jump in progress: separates a hop-then-dodge from a rock dodge with no jump).
++    uint8_t is_jumping = 0;
+ };
+ constexpr int kV2eRing = 8;
+ // V2f: the link trigger is armed for this many ticks after a dash landing (0.3 s at 120 Hz), the chain reward's
+diff --git a/include/rocketgpu/detail/step/env_step.hpp b/include/rocketgpu/detail/step/env_step.hpp
+index 8e3dd22..98812dd 100644
+--- a/include/rocketgpu/detail/step/env_step.hpp
++++ b/include/rocketgpu/detail/step/env_step.hpp
+@@ -7041,6 +7041,20 @@ ROCKETGPU_HD void V2eRecordTick(CarRefT car, WheelRuntimeState& w) {
+         car.vel.x * car.basis_forward.x + car.vel.y * car.basis_forward.y + car.vel.z * car.basis_forward.z;
+     s.pos_z = car.pos.z;
+     s.up_z = car.basis_up.z;
++    // V2k: roll pose / rate and yaw slip (the handbrake is deliberately not recorded: Titan holds it on ~50% of chain entries).
++    s.is_jumping = car.is_jumping ? 1 : 0;
++    s.right_z = car.basis_right.z;
++    s.roll_rate = car.ang_vel.x * car.basis_forward.x + car.ang_vel.y * car.basis_forward.y + car.ang_vel.z * car.basis_forward.z;
++    {
++        const float fxy = sqrtf(car.basis_forward.x * car.basis_forward.x + car.basis_forward.y * car.basis_forward.y);
++        float slip = 0.0f;
++        if (fxy > 1e-4f && s.hspeed > 100.0f) {
++            float c = (car.vel.x * car.basis_forward.x + car.vel.y * car.basis_forward.y) / (fxy * s.hspeed);
++            c = c > 1.0f ? 1.0f : (c < -1.0f ? -1.0f : c);
++            slip = acosf(c) * 57.29578f;
++        }
++        s.yaw_slip_deg = slip;
++    }
+     ++w.v2e_seq;
+     if (nworld == 0 && car.world_contact.has_contact) {
+         nsum = car.world_contact.contact_normal;
+diff --git a/rust/shim/shim.cpp b/rust/shim/shim.cpp
+index b782bc5..07b7ae1 100644
+--- a/rust/shim/shim.cpp
++++ b/rust/shim/shim.cpp
+@@ -1069,6 +1069,10 @@ int rg_v2e_cars(RgArena* arena, RgV2eCar* out, uint32_t n) {
+                 o.ring[t].forward_speed = w.v2e_ring[t].forward_speed;
+                 o.ring[t].pos_z = w.v2e_ring[t].pos_z;
+                 o.ring[t].up_z = w.v2e_ring[t].up_z;
++                o.ring[t].right_z = w.v2e_ring[t].right_z;
++                o.ring[t].roll_rate = w.v2e_ring[t].roll_rate;
++                o.ring[t].yaw_slip_deg = w.v2e_ring[t].yaw_slip_deg;
++                o.ring[t].is_jumping = w.v2e_ring[t].is_jumping;
+             }
+         }
+         result = static_cast<int>(m);
+diff --git a/rust/shim/shim.h b/rust/shim/shim.h
+index 93f4402..6c2a189 100644
+--- a/rust/shim/shim.h
++++ b/rust/shim/shim.h
+@@ -103,6 +103,8 @@ struct RgV2eSnap {
+     float flip_time, hspeed, boost;
+     float forward_speed;
+     float pos_z, up_z;  // V2j: car z (uu), up.z
++    float right_z, roll_rate, yaw_slip_deg;  // V2k: right.z, roll rate (rad/s), XY yaw slip (deg)
++    uint8_t is_jumping;                      // V2k: jump in progress
+ };
+ struct RgV2eCar {
+     float susp_comp_uu[4];
+diff --git a/rust/src/ffi.rs b/rust/src/ffi.rs
+index e683885..4384747 100644
+--- a/rust/src/ffi.rs
++++ b/rust/src/ffi.rs
+@@ -239,6 +239,12 @@ pub struct RgV2eSnap {
+     /// V2j: car z (uu) and up.z of the tick.
+     pub pos_z: f32,
+     pub up_z: f32,
++    /// V2k: right.z, roll rate about forward (rad/s) and XY yaw slip of forward vs velocity (deg).
++    pub right_z: f32,
++    pub roll_rate: f32,
++    pub yaw_slip_deg: f32,
++    /// V2k: the game's is_jumping flag (a jump in progress).
++    pub is_jumping: u8,
+ }
+ 
+ /// V2e: per-car suspension compression (uu, 0 without contact), contact normal and the last 8 ticks.
+diff --git a/src/cpu_ispc/rg_types.isph b/src/cpu_ispc/rg_types.isph
+index e49dae5..077cef2 100644
+--- a/src/cpu_ispc/rg_types.isph
++++ b/src/cpu_ispc/rg_types.isph
+@@ -247,6 +247,10 @@ struct V2eTickSnap {
+     float forward_speed;
+     float pos_z;
+     float up_z;
++    float right_z;
++    float roll_rate;
++    float yaw_slip_deg;
++    uint8 is_jumping;
+ };
+ 
+ struct WheelRuntimeState {

@@ -1,0 +1,24 @@
+# V2k (TS4, Titan chain-dash mechanics; Emmett's spec + Chiefs' Titan replay stats, Gene "Agreed lets do it", Indonesian Coconut
+# 2026-12-13) = v2j_ts4.toml (V2j guards, TS4 x2/3 per-step terms, holds 16) + three zero-default chain_dash terms, all strictly
+# inside the V2j guards (up.z > 0.7, z <= 40 per tick, dv_xy >= 200 or v_xy >= 2000, link gap >= 0.08 s):
+#  - dodge-only links: a link whose dodge came after a jump since the previous touchdown (a hop) pays x0.25 (v2k_hop_link_mult), a
+#    rock dodge off two wheels (no jump) x1; the flat 2nd+ link bonus scales the same.
+#  - Titan roll-tilt touchdown: a guarded touchdown with |roll| 10-28 deg, |roll rate about forward| >= 2.5 rad/s and XY yaw slip
+#    <= 25 deg pays +0.4 x that touchdown's own pay (lone / entry wavedash pay or the settled link pay), so it can never pay without
+#    a real speed gain. Yaw slip (not the handbrake) separates it from a flat powerslide: Titan holds the handbrake on ~50% of chain
+#    entries, so the handbrake is not gated.
+#  - alternating tilt: a dodge-only 2nd+ link whose touchdown roll flips side vs the previous touchdown of the chain (both
+#    |roll| >= 8 deg) pays +0.3 x that link's pay.
+# Logged (Events / chain_dash extra metrics): pay tilt, pay alt, tilted landing share, alternating tilt link share, hop link share.
+# shortcut: roll / rate / slip are sampled at the touchdown tick only; widen to +-2 ticks if the tilted-landing share stays near 0.
+extends = "v2j_ts4.toml"
+
+[chain_dash]
+v2k_hop_link_mult = 0.25
+v2k_tilt_bonus = 0.4
+v2k_tilt_min_deg = 10.0
+v2k_tilt_max_deg = 28.0
+v2k_tilt_min_rate = 2.5
+v2k_tilt_max_slip_deg = 25.0
+v2k_alt_bonus = 0.3
+v2k_alt_min_deg = 8.0

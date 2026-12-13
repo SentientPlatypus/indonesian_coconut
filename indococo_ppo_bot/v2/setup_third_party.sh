@@ -112,6 +112,14 @@ if [[ ${V2E_PATCH:-1} == 1 && ${V2J_POSE_PATCH:-1} == 1 && ! -e $T/RocketGPU/.v2
   echo "rocketgpu-v2j-pose.patch $(sha256sum "$P/rocketgpu-v2j-pose.patch" | cut -c1-12)" > "$T/RocketGPU/.v2j_pose_patched"
   echo "applied rocketgpu-v2j-pose.patch"
 fi
+# V2k: right.z, roll rate about forward, XY yaw slip and is_jumping appended to the V2e per-tick trace (V2eTickSnap / RgV2eSnap), for the
+# chain reward's Titan roll-tilt touchdown, alternating-tilt link and hop-link terms ([chain_dash] v2k_*). On top of the V2j pose patch;
+# V2K_ROLL_PATCH=0 skips it (the new trace fields then read 0: leave the v2k terms off on such a tree).
+if [[ ${V2E_PATCH:-1} == 1 && ${V2J_POSE_PATCH:-1} == 1 && ${V2K_ROLL_PATCH:-1} == 1 && ! -e $T/RocketGPU/.v2k_roll_patched ]]; then
+  ( cd "$T/RocketGPU" && patch -p1 --no-backup-if-mismatch < "$P/rocketgpu-v2k-roll.patch" ) || exit 1
+  echo "rocketgpu-v2k-roll.patch $(sha256sum "$P/rocketgpu-v2k-roll.patch" | cut -c1-12)" > "$T/RocketGPU/.v2k_roll_patched"
+  echo "applied rocketgpu-v2k-roll.patch"
+fi
 if [[ ! -e $T/rocketsim_cpu/Cargo.toml ]]; then
   cp -r "$B/vendor/rocketsim" "$T/rocketsim_cpu"
   python3 - "$T/rocketsim_cpu/Cargo.toml" <<'PY'
