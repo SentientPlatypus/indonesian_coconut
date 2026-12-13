@@ -18,6 +18,14 @@ Headless evals use seed 424242, the air-time clamp on (as deployed), a fresh eng
 
 
 
+### v2j_ts4_75912M.bpk
+
+| | |
+|---|---|
+| Lineage | V2j Step 2 live mid-run checkpoint (`v2j_ts4/checkpoints/1797174365`, 75,912.2M steps, +471.0M into TS4 from the TS6 final 75,441.2M; 270-wide obs, dash macro + wheel obs on). **TS4 (30 Hz) only**: play it with [`rlbot_indococo_ppo_ts4/`](../rlbot_indococo_ppo_ts4/), not the TS8 pack. **Not promoted**: team_best stays TM13 62386.1M. Testing notes: [`v2j_ts4_75912M.md`](v2j_ts4_75912M.md). |
+| H2H | None yet for this mid-run checkpoint. |
+| md5 / sha256 | `a999757a849cf704a8466e30cb731a49` / `142683a7aa98b0cd7570a3f3086be6bc52566c3b3c8a020d36c184d7a70a6fac` |
+
 ### v2i_76064M.bpk
 
 | | |

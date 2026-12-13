@@ -20,8 +20,12 @@ pub const FLIP_TORQUE_TIME: f64 = 0.65;
 
 /// Physics ticks per second.
 pub const TICKS_PER_SECOND: f64 = 120.0;
-/// Physics ticks per environment step (`RepeatAction(repeats=8)`).
+/// Physics ticks per environment step (`RepeatAction(repeats=8)`). The `ts4` feature builds the 30 Hz (V2j Step 2)
+/// binaries; `v2j_work/build4.sh` still rewrites every `TICK_SKIP` line, so both branches stay in this form.
+#[cfg(not(feature = "ts4"))]
 pub const TICK_SKIP: u8 = 8;
+#[cfg(feature = "ts4")]
+pub const TICK_SKIP: u8 = 4;
 /// Environment steps per second. Rewards are evaluated once per step, so a
 /// reward that divides by [`TICKS_PER_SECOND`] pays 1/8 of its nominal
 /// per-second rate. That dilution is what the policy was trained on and is
@@ -30,3 +34,10 @@ pub const STEPS_PER_SECOND: f64 = TICKS_PER_SECOND / TICK_SKIP as f64;
 
 pub const BLUE_TEAM: u8 = 0;
 pub const ORANGE_TEAM: u8 = 1;
+
+#[cfg(all(test, feature = "ts4"))]
+#[test]
+fn ts4_feature_sets_30hz_decisions() {
+    assert_eq!(TICK_SKIP, 4);
+    assert_eq!(STEPS_PER_SECOND, 30.0);
+}

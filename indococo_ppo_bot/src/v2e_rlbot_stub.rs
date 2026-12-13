@@ -109,6 +109,9 @@ pub struct StubSnap {
     pub forward_speed: f32,
     pub boost: f32,
     pub demoed: u8,
+    /// V2j guard inputs (the deploy path leaves the guards off, so 0 is never read).
+    pub pos_z: f32,
+    pub up_z: f32,
 }
 
 /// The shadow-sim wheel data stored by the RLBot agent (arena car order).

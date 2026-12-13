@@ -44,6 +44,7 @@ ST25's side-view height profile vs Galactus and Ripple v1.1, with time spent in 
 |---|---|
 | [`indococo_ppo_bot/`](indococo_ppo_bot/README.md) | The Rust bot: rewards (one module each, with parity tests against Python), obs/actions, the trainer (`train`, `import`, `export`, `record`) and the RLBot client. **Start here.** |
 | `rlbot_indococo_ppo/` | RLBot v5 package: `bot.toml`, Linux and Windows binaries, `weights/` (paste a `.bpk` here; bundled default is `weights/v2b/actor.bpk`). |
+| `rlbot_indococo_ppo_ts4/` | RLBot v5 test pack for the TS4 (30 Hz) V2j Step 2 policies: own `bot.toml`, `indococo-rlbot-ts4(.exe)` built with `--features ts4`, and `weights/`. The TS8 pack above cannot play a TS4 policy. |
 | [`checkpoints_to_test/`](checkpoints_to_test/README.md) | Candidate policies as `<name>.bpk` (`adb_832M.bpk`, `430M.bpk`) with results. To test one, copy the `.bpk` into `rlbot_indococo_ppo/weights/` and restart the bot (no flags; the newest file in that folder is the one that runs). |
 | [`docs/experiments/`](docs/experiments/REPORT.md) | Research report of every training experiment (R0–R3), with figures, data extracts and `make_figures.py`. |
 | [`SPS.md`](SPS.md), [`tools/bench_sps/`](tools/bench_sps/README.md) | One-command trainer speed bench (steps/s) for any Linux/WSL2 machine: builds `indococo-train`, runs the TM14 team config in self-play, appends a row to `results.csv` so machines compare. |

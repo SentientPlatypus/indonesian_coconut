@@ -78,6 +78,8 @@ serde_json = "1"
 [features]
 kwi45_cpu_pred = ["dep:rocketsim_cpu"]
 default = []
+# 30 Hz decisions (TICK_SKIP = 4): the V2j Step 2 policies. Off = TS8, the V2d..V2i deploy default.
+ts4 = []
 train = ["dep:rlgymppo", "dep:burn", "dep:burn-store", "dep:serde_json", "dep:rayon", "burn/autodiff", "burn/flex"]
 cuda = ["train", "rlgymppo/cuda"]
 fusion = ["train", "rlgymppo/fusion"]
