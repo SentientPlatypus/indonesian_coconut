@@ -1635,4 +1635,26 @@ mod extends_tests {
         assert_eq!((c.team.roles.as_ref().map(|r| r.hold), c.team.commit_order.as_ref().map(|r| r.hold)), (Some(11), Some(11)));
         assert_eq!(c.team.roles.as_ref().map(|r| r.margin), h.team.roles.as_ref().map(|r| r.margin), "deep merge keeps the other role fields");
     }
+
+    /// V2j TS4 reward (Step 2): per-step continuous terms x2/3 of TS6 (= x0.5 of V2h at TS8), events unchanged, V2j guards
+    /// kept, role / commit holds 11 -> 16 steps.
+    #[test]
+    fn v2j_ts4_reward_template() {
+        let c = RewardConfig::from_file(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/experiments/v2j_ts4.toml"))).expect("v2j_ts4.toml");
+        let s = RewardConfig::from_file(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/experiments/v2j_ts6.toml"))).expect("v2j_ts6.toml");
+        let (w, sw) = (&c.weights, &s.weights);
+        for (a, b) in [(w.vel_ball_to_goal, sw.vel_ball_to_goal), (w.speed_to_ball, sw.speed_to_ball), (w.last_man_goalside, sw.last_man_goalside), (w.double_commit, sw.double_commit), (w.teammate_spacing, sw.teammate_spacing), (w.support_role, sw.support_role), (w.tandem, sw.tandem)] {
+            assert!((a - b * 4.0 / 6.0).abs() < 1e-9, "{a} vs 2/3 x {b}");
+        }
+        for (a, b) in [(w.goal, sw.goal), (w.touch, sw.touch), (w.demo, sw.demo), (w.chain_dash, sw.chain_dash), (w.boost_waste, sw.boost_waste), (w.possession, sw.possession), (w.playmaking_demo, sw.playmaking_demo), (w.playmaking_bump, sw.playmaking_bump), (w.air_dribble_carry, sw.air_dribble_carry)] {
+            assert_eq!(a, b);
+        }
+        let (p, sp) = (&c.chain_dash, &s.chain_dash);
+        assert_eq!((p.v2j_min_up_z, p.v2j_max_z, p.v2j_min_gain, p.v2j_escape_speed, p.v2j_min_link_gap_s), (0.7, 40.0, 200.0, 2000.0, 0.08));
+        assert!(p.v2g2_tick_flip_rise_only && (p.v2e_no_dodge_cost - sp.v2e_no_dodge_cost * 4.0 / 6.0).abs() < 1e-12);
+        assert_eq!((p.v2e_wavedash_scale, p.v2h_landing_bonus, p.v2f_link_bonus), (sp.v2e_wavedash_scale, sp.v2h_landing_bonus, sp.v2f_link_bonus), "event pay kept");
+        assert_eq!((c.team.kickoff_exempt.clone(), c.team.kickoff_grace_s), (vec!["boost_waste".to_string()], 2.5));
+        assert_eq!((c.team.roles.as_ref().map(|r| r.hold), c.team.commit_order.as_ref().map(|r| r.hold)), (Some(16), Some(16)));
+        assert_eq!(c.team.roles.as_ref().map(|r| r.margin), s.team.roles.as_ref().map(|r| r.margin), "deep merge keeps the other role fields");
+    }
 }

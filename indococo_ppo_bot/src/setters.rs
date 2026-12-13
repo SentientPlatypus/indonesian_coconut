@@ -3219,7 +3219,7 @@ mod snapshot_format_tests {
             .replace("__RUN__", "/tmp/v2j_ts6");
         let t: T = toml::from_str(&text).expect("train_v2j_ts6.toml");
         assert!((t.gamma - 0.995f64.powf(0.75)).abs() < 1e-5, "{}", t.gamma);
-        let is_kick = |s: &WeightedSetter| matches!(&s.kind, SetterKind::GalactusDrill(d) if d.set == "kickoff" && d.play_on);
+        let is_kick = |s: &WeightedSetter| matches!(&s.kind, SetterKind::GalactusDrill(d) if d.set == "kickoff" && !d.play_on);
         let sum = |m: usize, o: Option<&str>, f: &dyn Fn(&WeightedSetter) -> bool| t.state_setters.iter().filter(|s| f(s)).map(|s| s.effective_weight(m, o)).sum::<f32>();
         let share = sum(1, Some("TM13"), &is_kick) / sum(1, Some("TM13"), &|_| true);
         assert!((0.10..=0.15).contains(&share), "kickoff drill share {share}");
@@ -3227,6 +3227,32 @@ mod snapshot_format_tests {
             assert_eq!(sum(m, o, &is_kick), 0.0, "mode {m} opp {o:?}");
         }
         assert!(t.state_setters.iter().any(|s| matches!(&s.kind, SetterKind::ChainDash(c) if c.speed == [350.0, 1400.0] && c.boost == [0.0, 20.0]) && s.weight > 0.0));
+        let _mix = build_mix::<crate::env::SharedInfo>(&t.state_setters);
+    }
+
+    /// V2j TS4 train template (Step 2): gamma 0.99625^(4/6) = 0.9975, 20M critic warm-up from 75,441.2M, 4000 iterations,
+    /// the drills' per-step carry_goal_side x2/3, speedup kept (kickoff drill play_on off, live-Galactus drills never in
+    /// past-version rollouts), and the mix builds.
+    #[test]
+    fn v2j_ts4_train_template_mix() {
+        #[derive(Deserialize)]
+        struct T { gamma: f64, entropy: f64, critic_warmup_steps: u64, iterations: u64, save_every: u64, state_setters: Vec<WeightedSetter> }
+        let text = include_str!("../experiments/train_v2j_ts4.toml")
+            .replace("__RUN__/drill_bank", concat!(env!("CARGO_MANIFEST_DIR"), "/assets/galactus_drill"))
+            .replace("__RUN__", "/tmp/v2j_ts4");
+        let t: T = toml::from_str(&text).expect("train_v2j_ts4.toml");
+        assert!((t.gamma - 0.99625f64.powf(4.0 / 6.0)).abs() < 1e-5, "{}", t.gamma);
+        assert_eq!((t.entropy, t.critic_warmup_steps, t.iterations, t.save_every), (0.008, 75_461_200_000, 4000, 50_000_000));
+        let is_kick = |s: &WeightedSetter| matches!(&s.kind, SetterKind::GalactusDrill(d) if d.set == "kickoff" && !d.play_on);
+        let sum = |m: usize, o: Option<&str>, f: &dyn Fn(&WeightedSetter) -> bool| t.state_setters.iter().filter(|s| f(s)).map(|s| s.effective_weight(m, o)).sum::<f32>();
+        assert!(sum(1, Some("TM13"), &is_kick) > 0.0);
+        let live = |s: &WeightedSetter| matches!(&s.kind, SetterKind::GalactusDrill(d) if d.attacker == crate::galactus_drill::Attacker::Galactus);
+        assert_eq!(sum(1, Some("past"), &live) + sum(3, Some("past"), &live), 0.0, "no live Galactus in past-version rollouts");
+        for s in &t.state_setters {
+            if let SetterKind::GalactusDrill(d) = &s.kind {
+                if d.set != "kickoff" { assert!((d.carry_goal_side - 0.5).abs() < 1e-9, "{}", d.carry_goal_side); }
+            }
+        }
         let _mix = build_mix::<crate::env::SharedInfo>(&t.state_setters);
     }
 }

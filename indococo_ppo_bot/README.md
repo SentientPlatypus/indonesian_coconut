@@ -186,6 +186,29 @@ wheel normals, the world contact normal and RocketGPU's internal V2e/V2f link-wi
 V2i runs with the link trigger off); planner rollouts past the root use the teacher's own obs builder; the snapshot arena is the env's CPU arena after the RocketGPU write-back;
 armed landings are detected at step (8-tick) resolution; the ring is in memory and refills after each chunk restart.
 
+**V2j Step 2 (launched 2026-12-13 from v2j_ts6 75,441.2M at TS4; Emmett signed off, Gene "keep it training until I wake up").**
+Run dir `/opt/dlami/nvme/v2/v2j_ts4` (symlinked as `/home/ubuntu/ippo_runs/v2j_ts4`, so checkpoints land on the NVMe volume, not root `/`),
+tmux `v2j_ts4`, launcher `experiments/v2j_ts4_launch.sh` (= `v2j_ts6_launch.sh` with `START_CK` = `v2j_ts6/checkpoints/1797143865`
+(actor + critic, fresh optimizers), `START = 75441200000`, `train_v2j_ts4.toml` / `rewards_v2j_ts4.toml`, gamma guard 0.9975).
+Binary `/opt/dlami/nvme/v2/ts4_bin/indococo-train`: `v2j_work/build4.sh` sets `consts.rs TICK_SKIP = 4` and the fork's
+`rgpu_backend.rs TICKS = 4` in the `v2j_src` tree and builds into `v2j_tgt` (the older Dec 12 TS4 binary is kept as
+`ts4_bin/indococo-train.pre_v2j_20261212`). Data flow is Step 1's: setters -> RocketGPU (4 ticks per step, 30 Hz decisions) -> obs (270 wide)
+-> PPO; V2j guards, Events (tick) metrics and the ring replay fix (`min(seq, 8, TICK_SKIP)`) apply unchanged at TS4.
+- **Config** (`experiments/v2j_ts4.toml` extends `v2j_ts6.toml`; `experiments/train_v2j_ts4.toml` = `train_v2j_ts6.toml` with): gamma
+  0.99625^(4/6) = 0.9975; per-step continuous weights x2/3 of TS6 (= x0.5 of TS8): vel_ball_to_goal 3.0, speed_to_ball 0.25,
+  last_man_goalside 0.15, double_commit 1.0, teammate_spacing 0.5, support_role 0.15, tandem 0.5, v2e_no_dodge_cost 0.0005, drill
+  carry_goal_side 0.5; events (goal, touch, demo, chain_dash incl. wavedash / landing / link pay, playmaking, air_dribble_carry per retouch,
+  double_tap), boost_waste (per boost used), possession (mixed, unscaled as at TS6), the chain regulator ratio, entropy 0.008, LR 5e-5,
+  lambda 0.95 unchanged; role / commit-order holds 11 -> 16 steps (0.53 s); critic-only warm-up 20M (to 75,461.2M); 4000 iterations x
+  300k = 1,200M; speedup kept (kickoff drill `play_on = false`, live-Galactus drills on TM13 / TM3_final rollouts only, `save_every` 50M).
+- **Tests**: `rewards::config v2j_ts4_reward_template` (x2/3 terms, events equal, guards, holds 16) and `setters v2j_ts4_train_template_mix`
+  (gamma, warm-up, iterations, entropy, no live Galactus in past rollouts, carry_goal_side 0.5); `v2j_ts6_train_template_mix` now matches the
+  speedup's `play_on = false` kickoff drill.
+- **Step 1 result** (`v2j_ts6`, 600M steps, final checkpoint `1797143865` at 75,441.2M, rc 0): see `/opt/dlami/nvme/v2/v2j_work/eval_ts6/`
+  (`h2h` at TS6 for both sides, since `h2h` steps both teams at the binary's compiled `TICK_SKIP`).
+- Known limits: as Step 1, frozen TS8 opponents (TM13, TM3_final) and the Galactus port act on the TS4 cadence; past-version selves start
+  from the TS4 run's own saves; lambda is per step (GAE horizon in seconds shrinks by 2/3).
+
 **V2j Step 1 (launched 2026-12-12 from V2d 74841.2M at TS6; Gene's "yeah launch it" in the Indonesian Coconut group chat).**
 Run dir `/home/ubuntu/ippo_runs/v2j_ts6`, tmux `v2j_ts6`, launcher `experiments/v2j_ts6_launch.sh` (copied to the run dir as
 `launch_v2j_ts6.sh`; single process, no chunk loop / mid-eval; first run seeds `checkpoints/<now-60>` from

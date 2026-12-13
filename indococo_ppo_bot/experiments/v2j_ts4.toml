@@ -1,0 +1,29 @@
+# V2j Step 2 (TS6 -> TS4 from v2j_ts6 75,441.2M; Emmett signed off 2026-12-13) = v2j_ts6.toml with:
+#  - TS4 (indococo-train built with TICK_SKIP = 4, 30 Hz decisions): every per-step continuous term x2/3 (0.667) of the TS6
+#    value (= x0.5 of TS8) so reward per second matches: vel_ball_to_goal, speed_to_ball, last_man_goalside, double_commit,
+#    teammate_spacing, support_role, tandem, the no-dodge cost (drills' carry_goal_side in train_v2j_ts4.toml).
+#    Event terms (goal, touch, demo, chain_dash incl. wavedash / landing / link pay, playmaking, air_dribble_carry
+#    per retouch, double_tap) unchanged; boost_waste pays per boost used (TS-invariant); kickoff / grace windows are in
+#    seconds (converted with STEPS_PER_SECOND). v2e_reg_target / hard (chain pay share regulator) is a ratio, unchanged.
+#    shortcut: possession (68) mixes a per-step retain with capture events and stays unscaled (as at TS6), split it if V2j over-holds.
+#    The team role / commit-order holds are in steps: 11 -> 16 (0.53 s at TS4 vs 0.55 s at TS6 / 0.53 s at TS8).
+#  - V2j chain guards unchanged (up_z > 0.7, z <= 40, dv_xy >= 200 or v_xy >= 2000, link gap >= 0.08 s, rise-only dodges).
+extends = "v2j_ts6.toml"
+
+[chain_dash]
+v2e_no_dodge_cost = 0.0005
+
+[weights]
+vel_ball_to_goal = 3.0
+speed_to_ball = 0.25
+last_man_goalside = 0.15
+double_commit = 1.0
+teammate_spacing = 0.5
+support_role = 0.15
+tandem = 0.5
+
+[team.commit_order]
+hold = 16
+
+[team.roles]
+hold = 16
