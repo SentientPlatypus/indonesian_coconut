@@ -303,7 +303,7 @@ NVMe volume, tmux `v2ke_ts4`, `START_CK` pinned to `v2kc_ts4/checkpoints/1797221
   `RewardShare/chain_dash` stayed ~2%: it ignores `setter_scale` (likely the Galactus drills, where chain pay is zeroed). Read `RewardShare/chain_dash` for the real share.
 - **Step-up** (every mode >= 45% vs 1797194517 at +100M and +200M), config only: base 3.0 (`v2kc_dodge_link_mult = 3.0`), then the hold tier at 0.25 (`v2ke_hold_link_mult = 0.25`; gate ball or own net within 60 deg).
 - **Checkpoints**: one save is 182M on EC2 (actor 31M, critic 31M, policy / value Adam 61M each); 10 kept = ~1.8G vs 34G free on `/opt/dlami/nvme` (2026-12-14).
-- **H2H gate**: 3v3, then 1v1, then 2v2, 216 games, 8 threads vs `v2kb_seed/1797194517`, `win_rate_decisive`, stops at the first mode below 45%; exit 0 pass, 1 below, 2 error.
+- **H2H gate** (rev 4 / rev 5; rev 6 below replaces it): 3v3, then 1v1, then 2v2, 216 games, 8 threads vs `v2kb_seed/1797194517`, `win_rate_decisive`, stops at the first mode below 45%; exit 0 pass, 1 below, 2 error.
   It only reads; nothing is wired to stop training.
 - **Tests**: `rewards::chain_dash v2ke_*` (defaults off; base 2.5 / ramp 0.25 cap 2 vs V2k-c; fast-clause links pay 0 but are logged; an unpaid link takes no ramp step and no flat
   bonus; hold predicate and tracker: 0.25x toward the ball or (ball behind) toward the own net, 0 by default, away from both, on speed loss or as a hop;
@@ -389,6 +389,41 @@ plus every drill episode ending at the 72-tick stall).** Same files; adds `v2ke_
 - **Tests**: `rewards::chain_dash v2ke5_entry_30_now_70_on_first_paid_link`, `v2ke5_start_without_link_pays_exactly_30`, `v2ke5_frac0_is_rev4_and_ignored_without_defer`
   (the rev 4 `v2ke_defer_*` tests still pin rev 4 at the default 0.0); `chain_seed link_drill_end_rules` (+ 2-car case: car 1 parked, car 0 dodged at 50, episode ends only at
   car 0's own stall, tick 153-156); `rewards::config v2ke_ts4_reward_template` (frac 0.3, v2kd_ts4 0.0).
+
+**V2k-e rev 6 (STAGED, not launched; Emmett 2026-12-14 after rev 5 was stopped by its 45% gate at its first save: 1v1 44.4%, while the drill's non-stall share only moved
+1.9% -> 2.3%).** Same files plus the gate scripts; adds `v2ke_drill_link_mult = 2.0` to `v2ke_ts4.toml`. Run dir `/opt/dlami/nvme/v2/v2ke6_ts4` (`~/ippo_runs/v2ke6_ts4`),
+tmux `v2ke6_ts4` + `v2ke6_gate`, binary `/opt/dlami/nvme/v2/ts4_v2ke6_bin/indococo-train`, seed chosen by `START=v2ke5|v2kc` in `~/ippo_runs/launch_rev6.sh` on EC2
+(default `v2ke5`: rev 5's 50M save `/opt/dlami/nvme/v2/v2ke5_ts4/checkpoints/1797269846`, 76,814.0M, with v2ke5_ts4's `policy_versions` and `opponents/`; `v2kc`: the V2k-c save
+`v2kc_ts4/checkpoints/1797221072` with V2k-c `policy_versions`), actor + critic + Adam states either way; `DRY_RUN=1` = checks only (both seed sets are checked every time).
+- **2x link pay inside the Titan link drill only** (`[chain_dash] v2ke_drill_link_mult`, default 1.0 = rev 5 bit for bit; finite and >= 0, asserted where chain_dash is built in
+  `rewards/config.rs`). Data path: the drill setter (`chain_seed.rs`, `kind = "chain_link_drill"`) starts the episode -> `CombinedReward::reset` sees
+  `setter_kind() == LINK_DRILL` and calls `arm_chain_seed` -> `ChainDashTracker::arm_seed` arms the seeded cars and sets `ChainDashTracker.drill` (only the drill
+  arms seeds; `reset` clears it at the next episode). In `step_v2e`, `drill_mult = v2ke_drill_link_mult` if `drill` else 1, and a settled paid link's net-gain base
+  (`inc / max speed x taper x dir x v2e_link_scale x base_mult (dodge base x ramp x quick, or the hop base) x link_mult (gain / hold)`) is x `drill_mult`. The link tilt
+  window and the alternating-tilt bonus are computed from that base, so they double too; entry pay, the V2f flat / V2h landing bonuses, the clawback and the no-dodge cost do
+  not. In a drill episode every other weighted term is already x0 (`[setter_scale.chain_link_drill]`), and drill steps stay out of the V2e regulator and the 2% share
+  limiter (`combined.rs`: `setter == LINK_DRILL` skips both), so the 2x cannot scale normal-play chain pay down. Normal play is unchanged (same 2% cap).
+  shortcut: the multiplier applies to every car's paid links on drill steps (only seeded cars 0 / 1 can link there in practice).
+- **Learner-only drill metric** (`env.rs`): `SharedInfo::start_link_drill` stores `link_drill_learners = drill_learners(cars, opponent team)` from
+  `setters::with_current_opponent` (the trainer's pick hook sets `(name, old_team)` once per rollout; `None` = self-play). Seeded car `i` is on team `i` (cars are
+  Blue, Orange, ... in `create_env_sized`): self-play -> both learn; against a frozen opponent (past / TM13 / TM3_final / Galactus) -> only the car NOT on `old_team`
+  (`old_team` is random per rollout, so this is car 0 or car 1, not always car 0). At the next `record_setter` the drill's per-car stops feed
+  `LinkDrill/learner stall share` (learning cars whose own stop was the 72-tick stall / learning cars) and `LinkDrill/learner nonstall share` (1 - that; re-jump or
+  timeout), beside the all-car `LinkDrill/car stall share`. shortcut: assumes the two seeded cars are 0 = blue / 1 = orange; read the cars' teams if the drill ever seeds more.
+- **H2H gate, rev 6 rule** (`experiments/v2ke_gate_watch.sh` + `experiments/v2ke_h2h_gate.sh`, now versioned here; Emmett, relative to the V2k-c start save's own score
+  vs `1797194517`: 3v3 46.3%, 1v1 48.1%, 2v2 49.1%, +-6.7 pts at 216 games). `v2ke_h2h_gate.sh <ckpt>` only measures: every mode (3v3, 1v1, 2v2; no early stop), 216
+  games, 8 threads, nice 19, one `RESULT <ckpt> <n>v<n> wins=W losses=L draws=D wr=<win_rate_decisive>` line per mode; exit 0 all modes reported, 2 an h2h failed (the other
+  modes still run). `v2ke_gate_watch.sh` (tmux `v2ke6_gate`, `TRAIN_PID` = the trainer's exact PID, re-verified by exact cmdline before any kill, never a pattern kill)
+  gates the newest settled save every 50M and STOPS the trainer (SIGTERM to that PID) if any mode is < 38% on that save, or < 42% on that save AND on the same mode's
+  previous gated result; otherwise it logs PASS per mode with W-L (a single 38-42% is logged "low 1/2"). The last gated result per mode is kept in
+  `$RUN/h2h/gate_state.txt` (`<mode> <wr> <ckpt> <step>`, written before any kill) so a watcher restart keeps the two-in-a-row memory. Errors (exit 2 / a mode without
+  a result) are logged and never kill; the modes that did report are still judged, and a missing mode keeps its previous state line. Test hooks: `DRY_RUN=1`,
+  `ONE_CK`, `FAKE_RESULTS="3v3=W-L 1v1=W-L 2v2=W-L"`, `TRAIN_WANT`, `KILL_WAIT`. shortcut: "previous" = the previous gated result (an errored / SKIPPED save in
+  between does not reset it); a full 3-mode gate takes ~35 min, so only the newest pending save is gated.
+- **Tests**: `rewards::chain_dash v2ke_drill_link_mult_only_in_drill` (armed drill seed: links, link tilt, alt exactly 2x rev 5, entry unchanged; explicit 1.0 = default =
+  rev 5; a normal-play 4-dash chain is identical at 2.0; reset clears the flag); `env learner_drill_stall_share_skips_frozen_opponent`; `rewards::config
+  v2ke_ts4_reward_template` (drill mult 2.0, v2kd_ts4 1.0). Gate: `experiments/v2ke_gate_dry_test.sh` scenarios (single 37% -> stop with 1v1 / 2v2 still evaluated; 41 then 41 same mode
+  -> stop across a watcher restart; 41 then 44 -> no stop; 41 in 1v1 then 41 in 3v3 -> no stop; an errored mode -> no kill; DRY_RUN; wrong-cmdline PID refused).
 
 **V2k-c (entry tilt x2, dodge-only links x2, alternating x1.5, escape-clause hold guard; Emmett's spec after the V2k-b pay-share audit, Gene approved the swap, 2026-12-13, hot restart from v2kb_ts4).**
 Rewards `experiments/v2kc_ts4.toml` (extends `v2kb_ts4.toml`), train template `experiments/train_v2kc_ts4.toml` (= `train_v2kb_ts4.toml` with only the reward file changed),

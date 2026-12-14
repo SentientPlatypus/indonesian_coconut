@@ -34,6 +34,11 @@
 #    measures the held part (|dropped| / (|dropped| + |released|)). Guardrail: if V2h/chain starts per car-min climbs vs V2k-c while
 #    V2h/links per chain stays flat, set it back to 0.0 (= rev 4).
 #  - per-car link-drill stops (src/chain_seed.rs): code only, no config.
+# Rev 6 (Emmett 2026-12-14 after rev 5's first 50M: drill non-stall share only 1.9% -> 2.3%; STAGED, not launched):
+#  - v2ke_drill_link_mult 2.0: a paid link's base pay (and its link tilt / alternating parts) is x2 on chain_link_drill steps ONLY; normal
+#    play unchanged. Drill steps stay out of the share limiter (2% cap, normal play) and the V2e regulator. 1.0 = rev 5.
+#  - LinkDrill/learner stall share / learner nonstall share: drill stall share over the learning cars only (code only, no config).
+#  - H2H gate (experiments/v2ke_gate_watch.sh): stop on any mode < 38% on one save or < 42% on two consecutive saves (all modes run).
 extends = "v2kd_ts4.toml"
 
 [chain_dash]
@@ -49,6 +54,7 @@ v2ke_cancel_guard = true
 v2ke_quick_mult = 1.5
 v2ke_quick_full_ticks = 20.0
 v2ke_quick_zero_ticks = 40.0
+v2ke_drill_link_mult = 2.0  # rev 6: 2x link pay inside the Titan link drill only (1.0 = rev 5)
 
 # Titan link drill (rev 4): chain_dash only (links, link tilt, alternating, V2h landing / V2f flat bonuses, no-dodge cost, later entries).
 # The drill's steps are also left out of the V2e regulator and the share limiter (src/rewards/combined.rs).

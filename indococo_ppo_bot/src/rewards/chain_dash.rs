@@ -207,6 +207,12 @@ pub struct ChainDashParams {
     pub v2ke_quick_mult: f64,
     pub v2ke_quick_full_ticks: f64,
     pub v2ke_quick_zero_ticks: f64,
+    /// V2k-e rev 6 (Emmett 2026-12-14: rev 5's drill link rate stayed ~2% through its first 50M): on `chain_link_drill` steps only
+    /// (the tracker was armed by [`ChainDashTracker::arm_seed`] this episode), a paid link's net-gain base pay (base x ramp x quick x
+    /// gain / hold mult) is x this. Link tilt and alternating tilt are x that base, so they follow; entry pay, the V2f flat / V2h landing
+    /// bonuses and the no-dodge cost do not. Normal play is never affected. Drill steps stay out of the share limiter / V2e regulator
+    /// (combined.rs). 1.0 = rev 5 exactly. Must be finite and >= 0.
+    pub v2ke_drill_link_mult: f64,
 }
 
 /// V2k-e rev 4: the decision's queued pitch `pitch` reverses a dodge pressed with pitch `dodge_pitch` (flip cancel). Both must be
@@ -576,6 +582,7 @@ impl Default for ChainDashParams {
             v2ke_quick_mult: 1.0,
             v2ke_quick_full_ticks: 20.0,
             v2ke_quick_zero_ticks: 40.0,
+            v2ke_drill_link_mult: 1.0,
         }
     }
 }
@@ -800,6 +807,8 @@ pub struct ChainDashTracker {
     cars: Vec<CarDash>,
     /// V2k-d logging of the current step (chain ends, settled link indices); copied by `ChainDash::get_rewards`.
     log: ChainLog,
+    /// V2k-e rev 6: this episode is a `chain_link_drill` (set by [`Self::arm_seed`], cleared by [`Self::reset`]).
+    drill: bool,
 }
 
 impl Default for ChainDashTracker {
@@ -811,7 +820,7 @@ impl Default for ChainDashTracker {
 impl ChainDashTracker {
     #[must_use]
     pub fn new(params: ChainDashParams) -> Self {
-        Self { params, cars: Vec::new(), log: ChainLog::default() }
+        Self { params, cars: Vec::new(), log: ChainLog::default(), drill: false }
     }
 
     /// V2e links in car `car`'s current chain (0 when no chain / a new chain just started); eval read-out.
@@ -821,6 +830,7 @@ impl ChainDashTracker {
     }
 
     pub fn reset(&mut self, initial: &StateView) {
+        self.drill = false;
         self.cars = initial
             .cars
             .iter()
@@ -1366,6 +1376,8 @@ impl ChainDashTracker {
             ..V2eChain::default()
         };
         d.seeded = true;
+        // V2k-e rev 6: only the drill setter arms seeds (combined.rs), so an armed tracker = a drill episode
+        self.drill = true;
     }
 
     pub fn step_v2e(&mut self, state: &StateView, samples: &[Vec<TickSample>]) -> Vec<V2ePay> {
@@ -1376,6 +1388,8 @@ impl ChainDashTracker {
             return vec![V2ePay::default(); state.cars.len()];
         }
         let p = self.params.clone();
+        // V2k-e rev 6: drill-only link pay multiplier (1 in normal play)
+        let drill_mult = if self.drill { p.v2ke_drill_link_mult } else { 1.0 };
         let tps = TICKS_PER_SECOND;
         let max_age = (p.max_dodge_to_land_s * tps) as u64;
         let link_window = (p.v2e_link_window_s * tps) as u64;
@@ -1591,7 +1605,7 @@ impl ChainDashTracker {
                         v.ramp_k = v.ramp_k.saturating_sub(1);
                     }
                     let base = if link_mult > 0.0 {
-                        (inc / CAR_MAX_SPEED).min(1.0) * v.taper * v.dir * p.v2e_link_scale * base_mult * link_mult
+                        (inc / CAR_MAX_SPEED).min(1.0) * v.taper * v.dir * p.v2e_link_scale * base_mult * link_mult * drill_mult
                     } else {
                         0.0
                     };
@@ -3318,6 +3332,45 @@ mod tests {
         assert!(small.links == 0.0 && small.link_n == 1, "{small:?}");
         let (unarmed, _) = run(false, 250.0);
         assert!(unarmed.links == 0.0 && unarmed.link_n == 0, "{unarmed:?}");
+    }
+
+    /// V2k-e rev 6: the armed drill seed's link 1 (+250, x1.5 quick) with `v2ke_drill_link_mult` 2.0 pays exactly 2x rev 5's link base,
+    /// link tilt and alternating pay (entry pay unchanged); the same param leaves a normal-play chain (no arming) exactly as rev 5; the
+    /// default is 1.0 and an explicit 1.0 is rev 5 bit for bit; a reset after the drill clears it.
+    #[test]
+    fn v2ke_drill_link_mult_only_in_drill() {
+        let rev5 = v2ke4_params();
+        let x2 = ChainDashParams { v2ke_drill_link_mult: 2.0, ..rev5.clone() };
+        assert_eq!(ChainDashParams::default().v2ke_drill_link_mult, 1.0);
+        let drill = |p: &ChainDashParams| -> Vec<V2ePay> {
+            let mut rw = ChainDashTracker::new(p.clone());
+            let s0 = st(0, car(17.0, 1000.0, true, false, 1.0));
+            rw.reset(&s0);
+            rw.arm_seed(0, &s0);
+            let rocked = TickSample { on_ground: false, on_floor: false, floor_wheels: 2, ..ts(1, false, false, 1.0, 1000.0, true) };
+            let mut t = vec![pose(rocked, 28.0, 0.95)];
+            t.extend(v2j_cycle(2, 1000.0, 1250.0, 30.0, 17.0, 0.95));
+            v2ke4_idle(&mut t, 20, 1250.0);
+            t.chunks(6).flat_map(|d| rw.step_v2e(&st(d.last().unwrap().tick, car(17.0, 0.0, true, false, 1.0)), &[d.to_vec()])).collect()
+        };
+        let (a, b) = (v2k_sum(&drill(&rev5)), v2k_sum(&drill(&x2)));
+        assert!(a.links > 0.0 && a.link_n == 1, "{a:?}");
+        assert!((b.links - 2.0 * a.links).abs() < 1e-12 && (b.tilt - 2.0 * a.tilt).abs() < 1e-12 && (b.alt - 2.0 * a.alt).abs() < 1e-12, "{a:?} {b:?}");
+        assert_eq!((b.wavedash, b.entry_tilt, b.link_n), (a.wavedash, a.entry_tilt, a.link_n));
+        assert_eq!(drill(&ChainDashParams { v2ke_drill_link_mult: 1.0, ..rev5.clone() }), drill(&rev5));
+        // normal play: entry + 3 links, no arming
+        let t = v2k_ticks(&[(16.0, 3.5, 10.0, false), (-16.0, 3.5, 10.0, false), (16.0, 3.5, 10.0, false), (-16.0, 3.5, 10.0, false)]);
+        let n5 = v2k_steps(&rev5, &t, 6);
+        assert!(v2k_sum(&n5).links > 0.0);
+        assert_eq!(v2k_steps(&x2, &t, 6), n5, "normal play unchanged");
+        // a reset (next episode) clears the drill flag
+        let mut rw = ChainDashTracker::new(x2.clone());
+        let s0 = st(0, car(17.0, 600.0, true, false, 1.0));
+        rw.reset(&s0);
+        rw.arm_seed(0, &s0);
+        assert!(rw.drill);
+        rw.reset(&s0);
+        assert!(!rw.drill);
     }
 
     /// V2k-e defaults are V2k-d: gain rule, hold tier and share limiter all off; the hold tier's gates default to 2000 uu/s / cos 60 deg.

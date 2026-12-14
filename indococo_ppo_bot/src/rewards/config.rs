@@ -737,6 +737,8 @@ impl RewardConfig {
                 super::chain_dash::set_share_limiter_cap(self.chain_dash.v2ke_share_cap);
                 let f = self.chain_dash.v2ke_entry_pay_now_frac;
                 assert!((0.0..=1.0).contains(&f), "chain_dash v2ke_entry_pay_now_frac must be in [0, 1], got {f}");
+                let m = self.chain_dash.v2ke_drill_link_mult;
+                assert!(m.is_finite() && m >= 0.0, "chain_dash v2ke_drill_link_mult must be finite and >= 0, got {m}");
                 Box::new(ChainDash::new(self.chain_dash.clone()))
             }),
             ("boost_waste", w.boost_waste, Box::new(BoostWaste::new(self.boost_waste.clone()))),
@@ -1768,6 +1770,8 @@ mod extends_tests {
         assert!(!dp.v2ke_defer_entry_pay && !dp.v2ke_cancel_guard && dp.v2ke_quick_mult == 1.0);
         // rev 5: 30% of the entry pay now, 70% held for the first paid link
         assert_eq!((p.v2ke_entry_pay_now_frac, dp.v2ke_entry_pay_now_frac), (0.3, 0.0));
+        // rev 6: 2x link pay inside the Titan link drill only
+        assert_eq!((p.v2ke_drill_link_mult, dp.v2ke_drill_link_mult), (2.0, 1.0));
         // rev 4 drill: every weighted term but chain_dash is x0 in chain_link_drill episodes (build() rejects unknown / unweighted keys)
         let weighted: Vec<String> = serde_json::to_value(&e.weights)
             .expect("weights")
@@ -1794,6 +1798,7 @@ mod extends_tests {
             v2ke_entry_pay_now_frac: 0.0,
             v2ke_cancel_guard: false,
             v2ke_quick_mult: 1.0,
+            v2ke_drill_link_mult: 1.0,
             ..p.clone()
         };
         assert_eq!(&same, dp, "guards, pose gates, window and the other bonuses unchanged");

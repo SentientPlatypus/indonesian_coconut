@@ -56,6 +56,8 @@ pub struct SharedInfo {
     drill: Option<crate::galactus_drill::DrillEp>,
     /// V2k-e rev 4: the running `chain_link_drill` episode's end rules (`crate::chain_seed::LinkDrillMon`); None otherwise.
     link_drill: Option<crate::chain_seed::LinkDrillMon>,
+    /// V2k-e rev 6: per seeded drill car, whether the learning policy drives it ([`drill_learners`] at the drill's start).
+    link_drill_learners: Vec<bool>,
     /// V2i: teacher-snapshot capture state (src/distill.rs; idle unless [distill] is on).
     #[cfg(feature = "train")]
     distill: crate::distill::CaptureState,
@@ -85,6 +87,7 @@ impl From<u64> for SharedInfo {
             v2e_events: crate::rewards::chain_dash::ChainDashTracker::default(),
             drill: None,
             link_drill: None,
+            link_drill_learners: Vec::new(),
             #[cfg(feature = "train")]
             distill: crate::distill::CaptureState::default(),
         }
@@ -351,6 +354,11 @@ impl SetterLog for SharedInfo {
                 let stalled = cars.iter().filter(|s| **s == Some(crate::chain_seed::DrillStop::Stall)).count();
                 self.metrics["LinkDrill/car stall share"] += AvgTracker::from(stalled as f64 / cars.len() as f64);
             }
+            // V2k-e rev 6: the same over the learning cars only (a frozen opponent's car never chains and is left out)
+            if let Some(s) = learner_stall_share(&cars, &self.link_drill_learners) {
+                self.metrics["LinkDrill/learner stall share"] += AvgTracker::from(s);
+                self.metrics["LinkDrill/learner nonstall share"] += AvgTracker::from(1.0 - s);
+            }
         }
         self.setter = chosen;
         #[cfg(feature = "train")]
@@ -369,6 +377,7 @@ impl SetterLog for SharedInfo {
 
     fn start_link_drill(&mut self, timeout_s: f32, cars: usize) {
         self.link_drill = Some(crate::chain_seed::LinkDrillMon::new(timeout_s, cars));
+        self.link_drill_learners = drill_learners(cars, crate::setters::with_current_opponent(|o| o.map(|(_, team)| team)));
     }
 
     fn record_opponent_mix(&mut self, opp: Option<&str>, chosen: &'static str) {
@@ -378,6 +387,25 @@ impl SetterLog for SharedInfo {
                 AvgTracker::from(chosen == "demo_threat");
         }
     }
+}
+
+/// V2k-e rev 6: which seeded drill cars the learning policy drives. Cars are Blue, Orange, ... (`create_env_sized`), so seeded car `i`
+/// (0 or 1) is on team `i`. Self-play (`opp_team` None): both learn. Against a frozen opponent (past / TM13 / TM3_final / Galactus,
+/// which drives `old_team`, picked at random per rollout): only the car not on that team.
+/// shortcut: assumes the seeded cars are 0 = blue and 1 = orange (true for every create_env_sized arena); read the car's team if the
+/// drill ever seeds more than two cars.
+fn drill_learners(cars: usize, opp_team: Option<usize>) -> Vec<bool> {
+    (0..cars).map(|i| opp_team.is_none_or(|t| i != t.min(1))).collect()
+}
+
+/// V2k-e rev 6: share of the learning seeded cars whose own drill stop was the stall rule (None if no car learns).
+fn learner_stall_share(stops: &[Option<crate::chain_seed::DrillStop>], learners: &[bool]) -> Option<f64> {
+    let mine: Vec<_> = stops.iter().zip(learners).filter(|(_, l)| **l).map(|(s, _)| *s).collect();
+    if mine.is_empty() {
+        return None;
+    }
+    let stalled = mine.iter().filter(|s| **s == Some(crate::chain_seed::DrillStop::Stall)).count();
+    Some(stalled as f64 / mine.len() as f64)
 }
 
 /// Shared info that can hand rewards the step's per-tick flip resets.
@@ -766,6 +794,23 @@ mod tests {
         assert_eq!(si.link_drill.as_ref().and_then(crate::chain_seed::LinkDrillMon::stop), Some(crate::chain_seed::DrillStop::Stall));
         si.record_setter("kickoff", &["kickoff"]);
         assert!(si.link_drill.is_none() && !si.link_drill_end(&gs_at(&env, 1000)));
+    }
+
+    /// V2k-e rev 6: the learner-only drill metric counts car 0 and car 1 in self-play, only the car off the frozen opponent's team
+    /// otherwise (blue opponent -> car 1, orange -> car 0), and nothing when no seeded car learns.
+    #[test]
+    fn learner_drill_stall_share_skips_frozen_opponent() {
+        use crate::chain_seed::DrillStop::{ReJump, Stall};
+        assert_eq!(super::drill_learners(2, None), vec![true, true]);
+        assert_eq!(super::drill_learners(2, Some(1)), vec![true, false]);
+        assert_eq!(super::drill_learners(2, Some(0)), vec![false, true]);
+        assert_eq!(super::drill_learners(1, Some(1)), vec![true]);
+        let stops = [Some(ReJump), Some(Stall)];
+        assert_eq!(super::learner_stall_share(&stops, &[true, true]), Some(0.5));
+        assert_eq!(super::learner_stall_share(&stops, &super::drill_learners(2, Some(1))), Some(0.0), "frozen car 1's stall not counted");
+        assert_eq!(super::learner_stall_share(&stops, &super::drill_learners(2, Some(0))), Some(1.0));
+        assert_eq!(super::learner_stall_share(&[None, Some(Stall)], &[true, false]), Some(0.0), "timed-out learner = not stalled");
+        assert_eq!(super::learner_stall_share(&stops, &[false, false]), None);
     }
 
     /// V2k-e rev 4: the drill setter spawns cars 0 / 1 AS-IS in a Titan `land` row (z, speed and up.z of one seed, heading at the
