@@ -278,7 +278,7 @@ Rewards `experiments/v2ke_ts4.toml` (extends `v2kd_ts4.toml`), train template `e
 `keep_checkpoints` 3 -> 10), launcher `experiments/v2ke_ts4_launch.sh` (run dir `/opt/dlami/nvme/v2/v2ke_ts4` symlinked at `~/ippo_runs/v2ke_ts4`, refuses a run dir off the
 NVMe volume, tmux `v2ke_ts4`, `START_CK` pinned to `v2kc_ts4/checkpoints/1797221072` (76,763.9M, the V2k-c save V2k-d started from) with actor, critic and Adam states,
 `v2kc_ts4` `policy_versions` copied in, binary `/opt/dlami/nvme/v2/ts4_v2ke_bin/indococo-train`), H2H gate `experiments/v2ke_h2h_gate.sh <checkpoint> [out]`.
-- **Link pay**: `v2kc_dodge_link_mult` 12.0 -> 2.0 (Emmett rev 10:24) = V2k-c's own base (V2k-c ran 2.0 x ~0.89 regulator ~1.8 effective and was healthy; V2k-d 12 x ~0.3 ~3.6 effective collapsed); ramp `v2kd_link_ramp_step` 0.25, `v2kd_link_ramp_cap` 2.0 (1, 1.25, 1.5, 1.75, 2, 2...). Hop links unchanged (V2k-c pay, no ramp,
+- **Link pay**: `v2kc_dodge_link_mult` 12.0 -> 2.5 (Emmett rev 10:27: ~geometric midpoint of V2k-c's healthy ~1.8 effective (2.0 x ~0.89 regulator) and V2k-d's collapsed ~3.6 (12 x ~0.3)); ramp `v2kd_link_ramp_step` 0.25, `v2kd_link_ramp_cap` 2.0 (1, 1.25, 1.5, 1.75, 2, 2...). Hop links unchanged (V2k-c pay, no ramp,
   reset `ramp_k`).
 - **Gain-only links** (`v2ke_link_gain_only`, `ChainDashParams::v2ke_gain_ok`): in `step_v2e`'s settle block, dv = v_xy at the settle tick - `pend_start` (the same dv as the
   acceleration logging). dv >= `v2j_min_gain` (200) -> `link_mult` 1. Otherwise the link stays in the chain (the `v2j_escape_speed` 2000 clause still passes the V2j guard)
@@ -289,7 +289,7 @@ NVMe volume, tmux `v2ke_ts4`, `START_CK` pinned to `v2kc_ts4/checkpoints/1797221
   (x its whole normal ramped pay incl. tilt / alt / flat bonuses, and it advances the ramp) when `pend_start` >= `v2ke_hold_min_speed` (2000), dv >= 0, and
   cos(horizontal car velocity, car -> ball) >= `v2ke_hold_min_cos` (0.7071 = 45 deg; read from the decision-end `StateView`, shortcut: not the settle tick). Hops: strict.
   Metric `V2h/link hold-paid frac` (hold-paid / settled links).
-- **Share limiter** (`v2ke_share_cap` 0.015 = V2k-c's healthy share, a backstop not the guard, `ShareLimiter` in chain_dash.rs, cap set by `rewards/config.rs` via `set_share_limiter_cap`, asserted in [0, 1)): pipeline
+- **Share limiter** (`v2ke_share_cap` 0.02, just under V2k-d's 2.0-2.4% collapse share, above V2k-c's ~1.4%; a backstop not the guard, `ShareLimiter` in chain_dash.rs, cap set by `rewards/config.rs` via `set_share_limiter_cap`, asserted in [0, 1)): pipeline
   `CombinedReward::get_rewards` (v2e chain branch) -> per step |chain_dash weighted| and the summed |weighted| of all terms -> `share_limiter_observe(team::global_step(), ..)`
   adds them as fixed-point integers to the bucket of the current learner step count (published once per iteration) -> when the step count changes, the closed bucket's raw share
   (chain sum / that bucket's scale, ratio of sums) enters an EMA (0.2 per iteration) -> next scale = 1 at or below the cap, else cap (1 - s) / ((1 - cap) s) (floor 0.01) ->
@@ -302,7 +302,7 @@ NVMe volume, tmux `v2ke_ts4`, `START_CK` pinned to `v2kc_ts4/checkpoints/1797221
 - **Checkpoints**: one save is 182M on EC2 (actor 31M, critic 31M, policy / value Adam 61M each); 10 kept = ~1.8G vs 34G free on `/opt/dlami/nvme` (2026-12-14).
 - **H2H gate**: 3v3, then 1v1, then 2v2, 216 games, 8 threads vs `v2kb_seed/1797194517`, `win_rate_decisive`, stops at the first mode below 45%; exit 0 pass, 1 below, 2 error.
   It only reads; nothing is wired to stop training.
-- **Tests**: `rewards::chain_dash v2ke_*` (defaults off; base 2 / ramp 0.25 cap 2 vs V2k-c; fast-clause links pay 0 but are logged; an unpaid link takes no ramp step and no flat
+- **Tests**: `rewards::chain_dash v2ke_*` (defaults off; base 2.5 / ramp 0.25 cap 2 vs V2k-c; fast-clause links pay 0 but are logged; an unpaid link takes no ramp step and no flat
   bonus; hold predicate and tracker: 0.25x toward the ball, 0 by default, away, on speed loss or as a hop; limiter closed form, no-op below the cap, holds the cap above it, order
   independent), `rewards::config v2ke_ts4_reward_template`, `setters v2ke_ts4_train_template_mix`.
 
