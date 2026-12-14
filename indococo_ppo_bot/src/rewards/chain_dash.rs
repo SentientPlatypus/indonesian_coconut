@@ -456,6 +456,9 @@ struct V2eChain {
     /// clean touchdown.
     link_hop: bool,
     last_roll: Option<f64>,
+    /// V2k-d fix: ramp index of the pending link = dodge-only links since the entry or the last hop link (0 after a hop
+    /// link, so the next dodge-only link is k = 1). Only read when `v2kd_link_ramp`.
+    ramp_k: u32,
 }
 
 /// V2k / V2k-b: a guarded touchdown with pay `base` (`entry`: lone / entry wavedash, else a settled link) opens its tilt
@@ -1118,10 +1121,12 @@ impl ChainDashTracker {
                 // an earlier link is settled when its floor landing comes, or when the next dodge starts
                 let settle_before = d.pending_link && (landed || dodged);
                 let (pend_start, pend_idx, pend_two, pend_hop) = (d.v2e.link_start, d.v2e.link_idx, d.v2e.link_two, d.v2e.link_hop);
+                let pend_ramp_k = d.v2e.ramp_k;
                 let hop_mult = if pend_hop { p.v2k_hop_link_mult } else { 1.0 };
                 // V2k-c: the settled link's net-gain base pay (tilt / alt multiply it); hops keep their V2k-b absolute pay
                 // V2k-d: dodge-only links x the chain-length ramp of their index; hop links x hop mult of the unramped dodge base
-                let ramp = if pend_hop { 1.0 } else { p.v2kd_ramp(pend_idx) };
+                // V2k-d fix (Emmett): k counts dodge-only links since the last hop link, which resets the ramp
+                let ramp = if pend_hop { 1.0 } else { p.v2kd_ramp(pend_ramp_k) };
                 let base_mult = if pend_hop {
                     if p.v2kd_hop_of_dodge_base { p.v2k_hop_link_mult * p.v2kc_dodge_link_mult } else { p.v2k_hop_link_mult }
                 } else {
@@ -1178,6 +1183,8 @@ impl ChainDashTracker {
                         v.link_idx = v.links;
                         v.link_two = two_wheel;
                         v.link_hop = d.hop_since_land;
+                        // V2k-d fix (Emmett): a hop link resets the ramp; a dodge-only link advances it
+                        v.ramp_k = if d.hop_since_land { 0 } else { v.ramp_k + 1 };
                         pay.link_n += 1;
                         pay.hop_links += u32::from(d.hop_since_land);
                         d.pending_link = true;
@@ -2372,14 +2379,15 @@ mod tests {
         assert_eq!(v2k_steps(&v2kb_params(), &t, 6), v2k_steps(&ChainDashParams { v2kc_dodge_link_mult: 1.0, v2kc_escape_hold: false, ..v2kb_params() }, &t, 6));
     }
 
-    /// V2k-d params (v2kd_ts4.toml): V2k-c + dodge-only link base x12.0, chain-length ramp, hop links 0.1 x the unramped dodge base.
+    /// V2k-d params (v2kd_ts4.toml, fixed): V2k-c + dodge-only link base x12.0, chain-length ramp (reset by hop links), hop links pinned
+    /// to V2k-c pay (v2kd_hop_of_dodge_base off).
     fn v2kd_params() -> ChainDashParams {
         ChainDashParams {
             v2kc_dodge_link_mult: 12.0,
             v2kd_link_ramp: true,
             v2kd_link_ramp_step: 0.5,
             v2kd_link_ramp_cap: 3.0,
-            v2kd_hop_of_dodge_base: true,
+            v2kd_hop_of_dodge_base: false,
             ..v2kc_params()
         }
     }
@@ -2395,8 +2403,8 @@ mod tests {
     }
 
     /// V2k-d: a chain entry + 6 dodge-only links. Per link (pay settled in order), link k pays 12/2 x (1 + 0.5 (k-1), cap 3) x its
-    /// V2k-c pay; the link tilt / alternating scale off the ramped pay; the entry pay is unchanged. A hop link pays 0.1 x the
-    /// unramped dodge base (0.6 x the unscaled base), whatever its index.
+    /// V2k-c pay; the link tilt / alternating scale off the ramped pay; the entry pay is unchanged. A hop link pays V2k-c's hop pay
+    /// (0.1 x the unscaled base), whatever its index.
     #[test]
     fn v2kd_links_ramp_and_hops_tenth_of_dodge_base() {
         let six: Vec<(f64, f64, f64, bool)> = (0..7).map(|i| (if i % 2 == 0 { 15.0 } else { -16.0 }, 3.5, 0.0, false)).collect();
@@ -2417,7 +2425,7 @@ mod tests {
         }
         let (cw, dw) = (v2k_run(&v2kc_params(), &six), v2k_run(&v2kd_params(), &six));
         assert!((cw.wavedash - dw.wavedash).abs() < 1e-12 && (cw.entry_tilt - dw.entry_tilt).abs() < 1e-12, "entry unchanged");
-        // hops: a hopped 2nd link and a hopped 5th link each pay 0.1 x the unramped dodge base (= 12 x the unscaled base) = 1.2 x the unscaled base = 12 x their V2k-c pay (0.1 x unscaled)
+        // hops (V2k-d fix): a hopped 2nd link and a hopped 5th link each pay exactly their V2k-c hop pay (0.1 x the unscaled base)
         for hi in [2usize, 5] {
             let mut h = six.clone();
             h[hi].3 = true;
@@ -2428,13 +2436,50 @@ mod tests {
             };
             let (b, c, d) = (pick(&v2kb_params()), pick(&v2kc_params()), pick(&v2kd_params()));
             assert!(b > 0.0 && (c - b).abs() < 1e-12, "V2k-c hop = V2k-b hop");
-            assert!((d - 12.0 * c).abs() < 1e-9, "hopped link {hi}: {c} -> {d}, expected x12 = 0.1 x dodge base 12 vs V2k-c 0.1 x unscaled");
-            assert!((d - 0.1 * 12.0 * b / 0.1).abs() < 1e-9, "hop = 0.1 x dodge base");
+            assert!((d - c).abs() < 1e-12, "hopped link {hi}: V2k-c {c} -> V2k-d {d}, expected the same hop pay");
             // the dodge-only link before it is ramped by its own index, unaffected by the hop
             let all = |p: &ChainDashParams| -> Vec<f64> { v2k_steps(p, &v2k_ticks(&h), 6).iter().filter(|x| x.links != 0.0).map(|x| x.links).collect() };
             let (cc, dd) = (all(&v2kc_params()), all(&v2kd_params()));
             assert!((dd[0] - 6.0 * cc[0]).abs() < 1e-9, "k=1 dodge-only link x6");
         }
+    }
+
+    /// V2k-d fix (Emmett): hop-link pay in the fixed V2k-d params == hop-link pay in V2k-c for the same event (links, tilt), at
+    /// several hop positions; the launched V2k-d (v2kd_hop_of_dodge_base on) paid 12 x that. A dodge-only link is unchanged by the fix.
+    #[test]
+    fn v2kd_fix_hop_links_pay_v2kc_hop_pay() {
+        let launched = ChainDashParams { v2kd_hop_of_dodge_base: true, ..v2kd_params() };
+        let six: Vec<(f64, f64, f64, bool)> = (0..7).map(|i| (if i % 2 == 0 { 15.0 } else { -16.0 }, 3.5, 0.0, false)).collect();
+        let per_link = |p: &ChainDashParams, h: &[(f64, f64, f64, bool)]| -> Vec<(f64, f64)> {
+            v2k_steps(p, &v2k_ticks(h), 6).iter().filter(|x| x.links != 0.0).map(|x| (x.links, x.tilt)).collect()
+        };
+        for hi in [1usize, 2, 3, 5] {
+            let mut h = six.clone();
+            h[hi].3 = true;
+            let (c, d, l) = (per_link(&v2kc_params(), &h), per_link(&v2kd_params(), &h), per_link(&launched, &h));
+            assert_eq!((c.len(), d.len()), (6, 6), "{c:?} {d:?}");
+            assert!(c[hi - 1].0 > 0.0 && (d[hi - 1].0 - c[hi - 1].0).abs() < 1e-12, "hop link {hi}: V2k-c {:?} vs V2k-d {:?}", c[hi - 1], d[hi - 1]);
+            assert!((d[hi - 1].1 - c[hi - 1].1).abs() < 1e-12, "hop link {hi} tilt");
+            assert!((l[hi - 1].0 - 12.0 * c[hi - 1].0).abs() < 1e-9, "launched V2k-d hop was x12: {:?}", l[hi - 1]);
+        }
+        let (c, d) = (per_link(&v2kc_params(), &six), per_link(&v2kd_params(), &six));
+        assert!((d[0].0 - 6.0 * c[0].0).abs() < 1e-9, "dodge-only k=1 still x6 vs V2k-c");
+    }
+
+    /// V2k-d fix (Emmett): a hop link resets the ramp counter, so the dodge-only links after it restart at k = 1 (ramp 1, 1.5, ...).
+    /// Before, k was the link index incl. hops, so three dodge links, a hop, two dodge links ramped the last two as k = 5, 6.
+    #[test]
+    fn v2kd_fix_hop_link_resets_the_ramp() {
+        let hops = [false, false, false, true, false, false]; // dash 4 = link 4 is the hop
+        let six: Vec<(f64, f64, f64, bool)> = (0..7).map(|i| (if i % 2 == 0 { 15.0 } else { -16.0 }, 3.5, 0.0, i > 0 && hops[i - 1])).collect();
+        let links = |p: &ChainDashParams| -> Vec<f64> { v2k_steps(p, &v2k_ticks(&six), 6).iter().filter(|x| x.links != 0.0).map(|x| x.links).collect() };
+        let (c, d) = (links(&v2kc_params()), links(&v2kd_params()));
+        assert_eq!((c.len(), d.len()), (6, 6), "{c:?} {d:?}");
+        // links 1..3: k = 1..3 (ramp 1, 1.5, 2); link 4: hop = V2k-c hop pay; links 5, 6: k = 1, 2 again
+        for (i, f) in [(0usize, 6.0), (1, 6.0 * 1.5), (2, 6.0 * 2.0), (4, 6.0), (5, 6.0 * 1.5)] {
+            assert!(c[i] > 0.0 && (d[i] - f * c[i]).abs() < 1e-9, "link {}: {} -> {}, expected x{f}", i + 1, c[i], d[i]);
+        }
+        assert!(c[3] > 0.0 && (d[3] - c[3]).abs() < 1e-12, "hop link pays V2k-c hop pay");
     }
 
     /// V2k-d defaults are V2k-c: ramp off, hop links as V2k-c.

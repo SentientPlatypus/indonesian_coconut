@@ -1731,7 +1731,7 @@ mod extends_tests {
         let d = RewardConfig::from_file(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/experiments/v2kd_ts4.toml"))).expect("v2kd_ts4.toml");
         let c = RewardConfig::from_file(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/experiments/v2kc_ts4.toml"))).expect("v2kc_ts4.toml");
         let (p, cp) = (&d.chain_dash, &c.chain_dash);
-        assert_eq!((p.v2kc_dodge_link_mult, p.v2kd_link_ramp, p.v2kd_link_ramp_step, p.v2kd_link_ramp_cap, p.v2kd_hop_of_dodge_base), (12.0, true, 0.5, 3.0, true));
+        assert_eq!((p.v2kc_dodge_link_mult, p.v2kd_link_ramp, p.v2kd_link_ramp_step, p.v2kd_link_ramp_cap, p.v2kd_hop_of_dodge_base), (12.0, true, 0.5, 3.0, false));
         assert_eq!((p.v2kb_entry_tilt_bonus, p.v2k_alt_bonus, p.v2kc_escape_hold, p.v2k_hop_link_mult), (2.0, 1.5, true, 0.1));
         assert!(!cp.v2kd_link_ramp && !cp.v2kd_hop_of_dodge_base && cp.v2kc_dodge_link_mult == 2.0, "v2kc_ts4 behaves as before");
         let same = super::ChainDashParams {

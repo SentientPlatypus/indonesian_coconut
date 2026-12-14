@@ -238,6 +238,18 @@ dashes more (the wrong habit); what matters for rare events is the size of each 
   `setters v2kd_ts4_train_template_mix`.
 - Known limits: links per chain counts 0-link chains, so it reads lower than links per *linked* chain; the per-event sizing is an estimate (see shortcut).
 
+**V2k-d fix (hop links pinned to V2k-c pay, hop link resets the ramp; Emmett, within the Gene-approved V2k-d spec "hop links stay 0.1x", 2026-12-14, applied at v2kd_ts4's next 50M save).**
+- **Hop pay**: experiments/v2kd_ts4.toml sets v2kd_hop_of_dodge_base = false (was true). With it off, a hop-interrupted link pays v2k_hop_link_mult 0.1 x the
+  unscaled base, exactly V2k-c's hop pay (the launched V2k-d paid 0.1 x 12.0 = 12 x that). The flat V2f 2nd+ link bonus on hops was always x v2k_hop_link_mult.
+  No code change for hop pay. The run dir copy cfg/experiments/v2kd_ts4.toml is what rewards_v2kd_ts4.toml extends, so the swap must update that copy.
+- **Ramp reset**: new V2eChain.ramp_k = dodge-only links since the entry or the last hop link. A hop link sets it to 0, a dodge-only link increments it, and the
+  ramp uses ramp_k instead of the chain link index link_idx (which still counts hops and still drives the V2f 2nd+ bonus and the link k share logging).
+  Before, k = link_idx, so a hop kept the ramp going (three dodge links, a hop, then a dodge paid that dodge as k = 5). Chain ends reset V2eChain (Default), so ramp_k = 0.
+- Unchanged: dodge-only link base x12.0, ramp 1 + 0.5 (k - 1) capped 3x, entry tilt 2.0, alternating 1.5, escape-hold guard, all pose / gap guards.
+- Tests: v2kd_fix_hop_links_pay_v2kc_hop_pay (hop pay fixed V2k-d == V2k-c at hop positions 1, 2, 3, 5, links and tilt; launched config paid x12),
+  v2kd_fix_hop_link_resets_the_ramp (3 dodge links, hop, 2 dodge links: ramps 1, 1.5, 2, hop, 1, 1.5); v2kd_links_ramp_and_hops_tenth_of_dodge_base and
+  rewards::config v2kd_ts4_reward_template updated to the pinned hop pay.
+
 **V2k-c (entry tilt x2, dodge-only links x2, alternating x1.5, escape-clause hold guard; Emmett's spec after the V2k-b pay-share audit, Gene approved the swap, 2026-12-13, hot restart from v2kb_ts4).**
 Rewards `experiments/v2kc_ts4.toml` (extends `v2kb_ts4.toml`), train template `experiments/train_v2kc_ts4.toml` (= `train_v2kb_ts4.toml` with only the reward file changed),
 launcher `experiments/v2kc_ts4_launch.sh` (run dir `/opt/dlami/nvme/v2/v2kc_ts4` symlinked at `~/ippo_runs/v2kc_ts4`, tmux `v2kc_ts4`, `START_CK` = newest numeric

@@ -8,7 +8,8 @@
 #    and hop / dodge-only links assumed to have the same unscaled base; measure per-event pay directly if the link share disagrees.
 #  - chain-length ramp (v2kd_link_ramp): dodge-only link k (k = 1 first link after the entry) pays (1 + 0.5 (k - 1)) x base, capped at 3x
 #    from the 5th link on. Link tilt x2.0 and alternating x1.5 multiply the ramped base.
-#  - hop links: 0.1 x the unramped dodge base (v2kd_hop_of_dodge_base), i.e. still 0.1 of a dodge-only first link; not ramped.
+#  - hop links: pinned to V2k-c pay, 0.1 x the unscaled base (v2kd_hop_of_dodge_base = false; true paid 0.1 x the dodge base 12.0 = 12 x
+#    V2k-c, a bug against "hop links stay 0.1x"); not ramped. A hop link resets the ramp, so the next dodge-only link is k = 1 again.
 #  - everything else V2k-c: entry tilt 2.0, alternating 1.5, escape-hold guard, all V2j pose / gap guards.
 # New logging: V2h/chain pay share total, V2h/links per chain, V2h/link k share 1..5+, V2h/mean link ramp mult.
 extends = "v2kc_ts4.toml"
@@ -18,4 +19,4 @@ v2kc_dodge_link_mult = 12.0
 v2kd_link_ramp = true
 v2kd_link_ramp_step = 0.5
 v2kd_link_ramp_cap = 3.0
-v2kd_hop_of_dodge_base = true
+v2kd_hop_of_dodge_base = false
