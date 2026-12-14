@@ -296,6 +296,14 @@ impl CombinedReward {
 impl<SI: SharedInfoReport + TickResets> Reward<SI> for CombinedReward {
     fn reset(&mut self, initial_state: &GameState, shared_info: &mut SI) {
         self.reset_view(&StateView::from_game_state(initial_state));
+        // V2k-e rev 4: a chain_link_drill episode starts its seeded cars (0, 1) as already-landed chain entries
+        if shared_info.setter_kind() == crate::chain_seed::LINK_DRILL {
+            let view = StateView::from_game_state(initial_state);
+            let cars: Vec<usize> = (0..view.cars.len().min(2)).collect();
+            for t in &mut self.terms {
+                t.reward.arm_chain_seed(&cars, &view);
+            }
+        }
         if rlgymppo_utils::kwi48_dump::on() {
             self.kwi48_header();
             let mut p = crate::kwi48::pack(initial_state, &[]);
@@ -362,7 +370,10 @@ impl<SI: SharedInfoReport + TickResets> Reward<SI> for CombinedReward {
             }
             if abs_total_pre > 0.0 && t.name == "chain_dash" {
                 report["V2h/chain pay share total"] += AvgTracker::from(chain_total as f32);
-                let seed = if setter == "chain_seed" { "chain_seed" } else { "other" };
+                let seed = match setter.as_str() {
+                    "chain_seed" | crate::chain_seed::LINK_DRILL => setter.as_str(),
+                    _ => "other",
+                };
                 report[format!("V2h/chain pay share @{seed}").as_str()] += AvgTracker::from(pay_total as f32);
             }
         }
@@ -397,7 +408,11 @@ impl<SI: SharedInfoReport + TickResets> Reward<SI> for CombinedReward {
                     }
                 }
             }
-            if let Some(share) = chain_share {
+            // V2k-e rev 4: chain_link_drill steps pay chain_dash only (share ~1 by construction): kept out of the V2e regulator
+            // and the share limiter so the drill cannot scale normal-play chain pay down (still in RewardShare/*)
+            // shortcut: RewardShare/* still counts drill steps (only the regulator / limiter skip them); read V2h/chain pay share @other for normal play.
+            let drill = setter == crate::chain_seed::LINK_DRILL;
+            if let Some(share) = chain_share.filter(|_| !drill) {
                 let cfg = crate::v2e::chain_reg_params();
                 crate::rewards::chain_dash::v2e_regulate(share, cfg.0, cfg.1);
                 // V2k-e share limiter (ratio of sums per learner iteration; the scale applies from the next iteration)
@@ -536,6 +551,22 @@ mod tests {
         let mut c = CombinedReward::new(vec![term("a", 1.0), term("b", 2.0), term("c", 1.0)]).with_team_spirit(Some(spirit));
         let r = c.step_view(&state);
         assert!((r[0] - (2.5 + 5.0 + 3.0)).abs() < 1e-9, "{r:?}");
+    }
+
+    /// V2k-e rev 4: a `chain_link_drill` episode pays only the terms its setter_scale keeps (here chain_dash x1, goal x0); any other
+    /// setter (chain_seed, normal play) pays every term.
+    #[test]
+    fn link_drill_setter_scale_keeps_only_chain_dash() {
+        let state = StateView {
+            cars: [0u8, 1].iter().map(|&t| crate::state::CarView { team: t, ..Default::default() }).collect(),
+            ..Default::default()
+        };
+        let term = |name: &'static str, r: Vec<f64>| Term { name, weight: 1.0, reward: Box::new(Fixed(r)) };
+        let mut c = CombinedReward::new(vec![term("chain_dash", vec![1.0, 0.5]), term("goal", vec![2.0, -2.0])])
+            .with_setter_scales(vec![(crate::chain_seed::LINK_DRILL.to_string(), vec![1.0, 0.0])]);
+        assert_eq!(c.step_view_for(&state, crate::chain_seed::LINK_DRILL), vec![1.0, 0.5]);
+        assert_eq!(c.step_view_for(&state, "chain_seed"), vec![3.0, -1.5]);
+        assert_eq!(c.step_view_for(&state, ""), vec![3.0, -1.5]);
     }
 
     /// Blending after zero-sum = blending before: the opposing team's mean

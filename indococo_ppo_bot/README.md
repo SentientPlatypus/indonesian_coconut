@@ -310,6 +310,60 @@ NVMe volume, tmux `v2ke_ts4`, `START_CK` pinned to `v2kc_ts4/checkpoints/1797221
   hold heading: own net with the ball behind passes, 55 deg off the ball passes, 65 deg off both fails, opponent goal with the ball to the side fails, blue -y / orange +y own nets; limiter closed form, no-op below the cap, holds the cap above it, order
   independent), `rewards::config v2ke_ts4_reward_template`, `setters v2ke_ts4_train_template_mix`.
 
+**V2k-e rev 4 (still STAGED, not launched; Emmett's steers + the replay analyst's seed-timing steer, 2026-12-14).** Same files; adds to `v2ke_ts4.toml`
+`v2ke_defer_entry_pay`, `v2ke_cancel_guard`, `v2ke_quick_mult` 1.5 / `v2ke_quick_full_ticks` 20 / `v2ke_quick_zero_ticks` 40 and `[setter_scale.chain_link_drill]`,
+and to `train_v2ke_ts4.toml` the `chain_link_drill` setter entry. All new params default off (false / 1.0): every other config behaves exactly as before.
+- **Deferred entry pay** (`v2ke_defer_entry_pay`): the whole entry pay of a chain start (its lone-wavedash pay and its entry tilt bonus) is held on the chain
+  (`V2eChain.held_wd` / `held_tilt`, `entry_held`) instead of paid. Data path in `step_v2e`: the entry touchdown's wavedash block holds the pay when it opens a chain
+  (or counts a drop at once when no chain opens, start >= `v2e_chain_start_max` 1600); the entry's tilt window (`TiltWindow`, +-2 ticks around the touchdown) closes a few
+  ticks later and adds its bonus to the held pot only if the same chain is still open (chain serial `seq` guards a stale window; `entry_tilt_n` still counts the pose).
+  The first link with `link_mult` > 0 (a paid link: gain rule or hold tier) pays the pot once on its settle step, into the usual `wavedash` / `entry_tilt` buckets. An
+  unpaid escape-clause link does not release it; any chain end (link-window timeout, failed guard, dirty touchdown) drops it. So a start that never gets a paid link pays 0,
+  and lone wavedashes no longer pay on their own in V2k-e. Metric `V2h/entry pay deferred-dropped frac` = dropped / (dropped + released).
+- **Flip-cancel guard** (`v2ke_cancel_guard`): before rev 4 a cancelled diagonal / forward dodge could count as an entry (the impulse is applied at the press; the guards read
+  only wheels, z, up.z, speed and timing; nothing read the stick). Signal: `CarView::pitch_choice` (new, from `car.controls.pitch` = the pitch input queued for the next
+  decision). RocketSim (Car.cpp, flip torque) cancels a flip while `isFlipping` when the pitch input has the sign that opposes the dodge's pitch torque (torque.y = -pitch at
+  the press). `v2ke_cancelled(dodge_pitch, pitch)`: |pitch at the press| >= 0.5 and a later decision's |pitch| >= 0.5 with the opposite sign, before the touchdown. A flagged dodge
+  cannot settle as a clean touchdown, so it is never an entry or a link landing and its chain ends. Side dodges (pitch 0 at the press) cannot be cancelled.
+  shortcut: read once per decision (TICK_SKIP ticks) and needs both |pitch| >= 0.5, so a half cancel or one reversed for under a decision is missed; upgrade to a per-tick
+  trace field if replays show them.
+- **Barrel roll** (re-jump off a landing, then a side dodge): no new term. Covered by the V2j guards when it pops above z 40 (pays nothing, its chain ends, the held entry pay
+  drops); a low one (peak <= 40, upright) still passes as a hop link at the V2k-c hop pay (0.1 x the unscaled base) since the trace has no dodge direction.
+- **Quick re-dodge** (`v2ke_quick_mult`): a PAID dodge-only link (hop links stay x1) whose dodge press comes <= 20 ticks after the previous floor touchdown (`V2eChain.link_gap`, ticks
+  from `last_floor_land` to the dodge) pays x1.5, linear to x1.0 at 40 ticks, x1 after. It multiplies the chain ramp, and ramp x quick is capped at `v2kd_link_ramp_cap`
+  (2.0; `v2ke_ramp_quick`). Unpaid links stay 0. It rides in `base_mult`, so the link tilt / alternating bonuses scale with it and the share limiter / regulator apply
+  after it. Metric `V2h/link quick mult mean` (paid links).
+- **Titan seeded link drill** (`kind = "chain_link_drill"`, `src/chain_seed.rs` `ChainSeed` with `timeout_s` > 0; label `chain_seed::LINK_DRILL`):
+  - Seeds: Chiefs' `titan_link_seed_states_with_dodge_dir.csv` bundled as `assets/chain_seed/titan_link_seeds.csv` and compiled in (`include_str!`, parsed once by
+    `link_seeds()`, so a missing file fails the build, not the run): 1488 `land` rows (the first floor-pose replay frame at or after the dash touchdown, ~4-tick resolution,
+    rocked onto two wheels, median up_z 0.945) + 1488 `pre` rows (unused here).
+  - Sampling: per episode, cars 0 / 1 each draw a `land` row with `speed_weighted_pick` (weight `slow_weight` 3 when the row's v_xy < `slow_below` 1800, else 1), from the
+    env's seeded RNG (deterministic per worker seed).
+  - Spawn AS-IS (no step back, no press-roll filter, no roll shift): `link_seed_car` places the car at a point 1500-3500 uu behind the ball (blue -y side, orange +y, +-30 deg),
+    z = seed z; the seed's velocity, angular velocity (rad/s) and orientation are rotated about z so its velocity heads at the ball; boost 0-50. Orientation: replay quaternion
+    (x, y, z, w) -> `galactus_drill::quat_mat` (columns forward / right / up). Jump / flip flags clear, contacts set on the first tick.
+  - Tracker: `CombinedReward::reset` sees the setter label and calls `arm_chain_seed` on every term (forwarded by the zero-sum / team / tm8 wrappers);
+    `ChainDashTracker::arm_seed` opens the chain at the spawn tick as an already-landed entry, ready for link 1 (start = high-water = seed v_xy, `last_floor_land` = spawn
+    tick, even above 1600). Nothing is held, so the drill has no deferred entry pay to release (deliberate: the seed's entry was Titan's, not the policy's). The settle from the
+    rocked pose onto 4 wheels does not end the chain. The first dodge within the 0.3 s link window that gains >= 200 uu/s is a paid link.
+  - Reward: `[setter_scale.chain_link_drill]` zeroes every weighted term but `chain_dash`, for every car (2v2 / 3v3 support spawns included). What stays on: the whole
+    chain_dash term (link base x ramp x quick, link tilt, alternating, V2f flat / V2h landing bonuses, the no-dodge cost, and entry pay of a later new chain, deferred as above).
+    Drill steps are left out of the V2e regulator and the share limiter (`CombinedReward` skips `chain_share` when the setter is the drill), so the drill's ~100% chain
+    share cannot cut normal-play chain pay. `V2h/chain pay share` is logged per `@chain_seed` / `@chain_link_drill` / `@other`; `RewardShare/*` still includes drill steps.
+  - Episode: `SharedInfo::start_link_drill` -> `LinkDrillMon`. Truncates after `timeout_s` 3 s (90 decisions at TS4); ends early, terminal, with no reward term, for
+    cars 0 / 1, on a plain re-jump (an `is_jumping` rise without a dodge start) within `REJUMP_TICKS` 24 ticks of a touchdown (spawn = touchdown; the stop fires at the
+    re-jump's landing, so a jump followed by a dodge is fine) or `STALL_TICKS` 72 ticks after a touchdown with no dodge. Fed from the V2e trace ticks (decision-end state
+    without one) in `DrillEnd::is_terminal` / `BotTruncate`; any other episode has no monitor, so normal play is unaffected. Metrics `LinkDrill/rejump end share`,
+    `LinkDrill/stall end share`.
+  - Mix: 12% of the self-play mix in every mode, 12% vs past in 1v1 / 3v3 and vs TM13 / TM3_final in 3v3 (weight 0.1478, `mode_weights` 2v2 0.1396, `opp_weights` past
+    0.1574, TM13 / TM3_final 0.1669), taken proportionally from every other entry (selection normalizes by the total); the other opponent contexts land at ~10.7-12.6%. With
+    the V2g `chain_seed` (0.164, ~13.5% after the drill) Titan-seeded episodes are ~25-26% of self-play.
+- **Tests**: `rewards::chain_dash v2ke_rev4_defaults_off_identical`, `v2ke_defer_*` (no link pays 0; paid once on the first paid link; unpaid fast-clause link does not
+  release), `v2ke_quick_redodge_mult`, `v2ke_flip_cancelled_dodge_is_never_an_entry`, `v2ke_barrel_roll_after_rejump_pays_nothing`,
+  `v2ke_drill_seed_next_dodge_is_a_paid_link`; `chain_seed speed_weighted_pick_slow_3x_deterministic`, `seed_quaternion_is_xyzw`, `link_drill_end_rules`;
+  `env link_drill_rules_only_in_drill_episodes`, `link_drill_setter_spawns_seed_as_is`; `rewards::combined link_drill_setter_scale_keeps_only_chain_dash`;
+  `rewards::config v2ke_ts4_reward_template` and `setters v2ke_ts4_train_template_mix` (updated).
+
 **V2k-c (entry tilt x2, dodge-only links x2, alternating x1.5, escape-clause hold guard; Emmett's spec after the V2k-b pay-share audit, Gene approved the swap, 2026-12-13, hot restart from v2kb_ts4).**
 Rewards `experiments/v2kc_ts4.toml` (extends `v2kb_ts4.toml`), train template `experiments/train_v2kc_ts4.toml` (= `train_v2kb_ts4.toml` with only the reward file changed),
 launcher `experiments/v2kc_ts4_launch.sh` (run dir `/opt/dlami/nvme/v2/v2kc_ts4` symlinked at `~/ippo_runs/v2kc_ts4`, tmux `v2kc_ts4`, `START_CK` = newest numeric

@@ -81,6 +81,9 @@ pub trait StepReward: Send {
     }
     /// V2e: the per-tick trace of the step about to be rewarded (`None` = not available / toggle off).
     fn set_v2e(&mut self, _v2e: Option<&crate::v2e::V2eStep>) {}
+    /// V2k-e rev 4: a `chain_link_drill` episode starts; `cars` spawned as already-landed chain entries (only `chain_dash` acts;
+    /// wrappers forward it like [`Self::set_v2e`]).
+    fn arm_chain_seed(&mut self, _cars: &[usize], _initial: &StateView) {}
     /// V2h logging of the last step: `(key, value, counts)`. A `pay *` value is a summed |weighted-before-term-weight|
     /// pay (reported as the share of the step's |reward|); anything else is a rate averaged over the steps where
     /// `counts` is true. Empty = nothing to report.

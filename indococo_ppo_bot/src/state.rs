@@ -69,6 +69,8 @@ pub struct CarView {
     /// V2h logging: the car's queued controls carry roll input (|roll| > 0.1).
     #[serde(default)]
     pub roll_choice: bool,
+    /// V2k-e rev 4 flip-cancel guard: the car's queued pitch input (-1..1).
+    pub pitch_choice: f64,
 }
 
 impl CarView {
@@ -221,6 +223,7 @@ impl StateView {
                     jump_dir_choice: car.controls.jump
                         && car.controls.pitch.abs() + car.controls.yaw.abs() + car.controls.roll.abs() >= 0.5,
                     roll_choice: car.controls.roll.abs() > 0.1,
+                    pitch_choice: f64::from(car.controls.pitch),
                 }
             })
             .collect();

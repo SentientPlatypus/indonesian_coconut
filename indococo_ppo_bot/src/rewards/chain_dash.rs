@@ -181,6 +181,34 @@ pub struct ChainDashParams {
     /// chain_dash pay (and the no-dodge cost) is scaled by one factor so the share sits at the cap; below it the factor is exactly 1.
     /// 0 = off. Must be in [0, 1).
     pub v2ke_share_cap: f64,
+    /// V2k-e rev 4 (Emmett 2026-12-14, after Gene's V2k-d playtest: many chain starts, almost no links): the whole chain-entry pay
+    /// bundle (the lone / entry wavedash pay `V2ePay::wavedash` and its entry tilt bonus `entry_tilt`) is held on the chain the
+    /// entry dodge opened and paid only on the settle step of that chain's first PAID link (`link_mult` > 0: the V2k-e gain rule,
+    /// or the hold tier when on), into the same two buckets. A chain that ends without a paid link (demo, new non-link dodge, failed
+    /// guard, dirty touchdown, link-window timeout) drops it, and a wavedash that opens no chain (start speed >=
+    /// `v2e_chain_start_max`) pays nothing. Tilt counts (`entry_tilt_n`) are still taken at the touchdown. false = V2k-e rev 3.
+    pub v2ke_defer_entry_pay: bool,
+    /// V2k-e rev 4 flip-cancel guard: a non-link dodge whose pitch input is reversed before its touchdown (RocketSim scales the
+    /// dodge's pitch torque by 1 - |pitch| when the pitch input has the sign of that torque, i.e. the opposite sign of the dodge's own
+    /// pitch: a flip cancel / speedflip) never counts as a chain entry: its touchdown is dirty (no wavedash pay, no tilt, the chain
+    /// it opened ends). Signal: the queued pitch (`CarView::pitch_choice`) of the decision with the dodge vs a later decision while
+    /// the dodge is still pending (see [`v2ke_cancelled`]). false = off.
+    pub v2ke_cancel_guard: bool,
+    /// V2k-e rev 4 quick re-dodge: a paid dodge-only link dodged <= `v2ke_quick_full_ticks` after the previous floor touchdown pays
+    /// x`v2ke_quick_mult`, linear to x1 at `v2ke_quick_zero_ticks` (x1 after). It multiplies the net-gain base together with the
+    /// chain ramp (so the link tilt / alternating bonuses follow, the V2f flat / V2h landing bonuses do not), ramp x quick capped at
+    /// `v2kd_link_ramp_cap`; an unpaid link stays 0. Hop links: x1. 1.0 = off.
+    pub v2ke_quick_mult: f64,
+    pub v2ke_quick_full_ticks: f64,
+    pub v2ke_quick_zero_ticks: f64,
+}
+
+/// V2k-e rev 4: the decision's queued pitch `pitch` reverses a dodge pressed with pitch `dodge_pitch` (flip cancel). Both must be
+/// past the dodge deadzone (0.5).
+/// shortcut: a partial cancel (|pitch| < 0.5, which only scales the pitch torque down) is not flagged; lower the threshold if
+/// Chiefs' replays show half-cancelled entries.
+fn v2ke_cancelled(dodge_pitch: f64, pitch: f64) -> bool {
+    dodge_pitch.abs() >= 0.5 && pitch.abs() >= 0.5 && dodge_pitch.signum() != pitch.signum()
 }
 
 /// V2k-c: speed slack (uu/s) of the escape-clause hold guard (float noise at the 2300 uu/s cap).
@@ -248,6 +276,31 @@ impl ChainDashParams {
     /// (the caller also requires: not a hop, failed the gain rule). False when the tier is off.
     fn v2ke_hold_ok(&self, start: f64, dv: f64, cos: f64) -> bool {
         self.v2ke_hold_link_mult > 0.0 && start >= self.v2ke_hold_min_speed && dv >= 0.0 && cos >= self.v2ke_hold_min_cos
+    }
+
+    /// V2k-e rev 4: quick re-dodge multiplier of a link dodged `gap` ticks after the previous floor touchdown (1 when off).
+    fn v2ke_quick(&self, gap: u64) -> f64 {
+        if self.v2ke_quick_mult <= 1.0 {
+            return 1.0;
+        }
+        let g = gap as f64;
+        if g <= self.v2ke_quick_full_ticks {
+            self.v2ke_quick_mult
+        } else if g >= self.v2ke_quick_zero_ticks {
+            1.0
+        } else {
+            let u = (g - self.v2ke_quick_full_ticks) / (self.v2ke_quick_zero_ticks - self.v2ke_quick_full_ticks);
+            self.v2ke_quick_mult + (1.0 - self.v2ke_quick_mult) * u
+        }
+    }
+
+    /// V2k-e rev 4: chain ramp x quick multiplier, capped at `v2kd_link_ramp_cap` (never below the ramp alone). `ramp` when quick is x1.
+    fn v2ke_ramp_quick(&self, ramp: f64, quick: f64) -> f64 {
+        if quick > 1.0 {
+            (ramp * quick).min(self.v2kd_link_ramp_cap.max(ramp))
+        } else {
+            ramp
+        }
     }
 
     /// V2j: any hack-proof guard on.
@@ -511,6 +564,11 @@ impl Default for ChainDashParams {
             v2ke_hold_min_speed: 2000.0,
             v2ke_hold_min_cos: 0.5,
             v2ke_share_cap: 0.0,
+            v2ke_defer_entry_pay: false,
+            v2ke_cancel_guard: false,
+            v2ke_quick_mult: 1.0,
+            v2ke_quick_full_ticks: 20.0,
+            v2ke_quick_zero_ticks: 40.0,
         }
     }
 }
@@ -567,6 +625,13 @@ struct CarDash {
     tilt_hist: [(f64, f64); 2],
     tilt_hist_n: u8,
     tilt_open: Option<TiltWindow>,
+    /// V2k-e rev 4: queued pitch of the pending dodge's decision and whether a later decision reversed it (flip cancel).
+    dodge_pitch: f64,
+    dodge_cancelled: bool,
+    /// V2k-e rev 4: serial of the last chain opened (tilt windows remember theirs), and a drill spawn pre-armed as a landed entry
+    /// (until its first dodge a settle onto 3+ wheels is not a dirty touchdown).
+    chain_seq: u32,
+    seeded: bool,
 }
 
 /// V2k-b: a guarded touchdown's tilt window (touchdown +-`v2kb_tilt_window_ticks`), closed after `left` more ticks.
@@ -581,6 +646,8 @@ struct TiltWindow {
     /// The touchdown's own pay (the tilt bonus multiplies it) and whether it was a chain entry (lone / entry wavedash).
     base: f64,
     entry: bool,
+    /// V2k-e rev 4: the chain (`V2eChain::seq`) current at the touchdown; a deferred entry tilt only joins that chain's held pay.
+    seq: u32,
 }
 
 impl TiltWindow {
@@ -628,6 +695,13 @@ struct V2eChain {
     /// V2k-d fix: ramp index of the pending link = dodge-only links since the entry or the last hop link (0 after a hop
     /// link, so the next dodge-only link is k = 1). Only read when `v2kd_link_ramp`.
     ramp_k: u32,
+    /// V2k-e rev 4: this chain's serial (`CarDash::chain_seq`); its entry pay held for the first paid link (`v2ke_defer_entry_pay`:
+    /// wavedash and entry tilt parts); the pending link's dodge tick - the previous floor touchdown tick (quick re-dodge).
+    seq: u32,
+    entry_held: bool,
+    held_wd: f64,
+    held_tilt: f64,
+    link_gap: u64,
 }
 
 /// V2k / V2k-b: a guarded touchdown with pay `base` (`entry`: lone / entry wavedash, else a settled link) opens its tilt
@@ -643,19 +717,20 @@ fn v2kb_open_tilt(
     base: f64,
     entry: bool,
     pay: &mut V2ePay,
+    chain: &mut V2eChain,
 ) {
     if let Some(w) = open.take() {
         // cannot happen at the V2j link gap (>= 10 ticks between touchdowns) with a 2-tick window; close it, never drop it
-        v2kb_close_tilt(p, &w, pay);
+        v2kb_close_tilt(p, &w, pay, chain);
     }
-    let mut w = TiltWindow { left: p.v2kb_tilt_window_ticks, roll: None, rate: 0.0, slip: s.yaw_slip_deg.abs(), base, entry };
+    let mut w = TiltWindow { left: p.v2kb_tilt_window_ticks, roll: None, rate: 0.0, slip: s.yaw_slip_deg.abs(), base, entry, seq: chain.seq };
     let k = (p.v2kb_tilt_window_ticks as usize).min(usize::from(hist_n)).min(2);
     for &(r, q) in &hist[2 - k..] {
         w.add(r, q, p.v2k_tilt_max_deg);
     }
     w.add(s.roll_deg().abs(), s.roll_rate.abs(), p.v2k_tilt_max_deg);
     if w.left == 0 {
-        v2kb_close_tilt(p, &w, pay);
+        v2kb_close_tilt(p, &w, pay, chain);
     } else {
         *open = Some(w);
     }
@@ -664,14 +739,22 @@ fn v2kb_open_tilt(
 /// V2k / V2k-b: pays a closed tilt window if its pose is Titan's (entry -> `entry_tilt`, link -> `tilt`). The touchdown is
 /// counted as scored here, not at the touchdown, so a window closing in the next decision keeps its scored / qualified counts
 /// in the same step (the per-step tilted shares would otherwise drop the deferred qualifiers).
-fn v2kb_close_tilt(p: &ChainDashParams, w: &TiltWindow, pay: &mut V2ePay) {
+fn v2kb_close_tilt(p: &ChainDashParams, w: &TiltWindow, pay: &mut V2ePay, chain: &mut V2eChain) {
     pay.landing_n += 1;
     pay.entry_landing_n += u32::from(w.entry);
     let mult = p.v2k_tilt_mult(w.entry);
     if mult > 0.0 && p.v2k_tilt_pose(w.roll, w.rate, w.slip) {
         pay.tilt_n += 1;
         if w.entry {
-            pay.entry_tilt += mult * w.base;
+            let amt = mult * w.base;
+            if p.v2ke_defer_entry_pay {
+                // V2k-e rev 4: held on its chain for the first paid link; the window of an ended / replaced chain is dropped
+                if chain.active && chain.seq == w.seq && chain.entry_held {
+                    chain.held_tilt += amt;
+                }
+            } else {
+                pay.entry_tilt += amt;
+            }
             pay.entry_tilt_n += 1;
         } else {
             pay.tilt += mult * w.base;
@@ -943,6 +1026,12 @@ struct ChainLog {
     fast_only_n: u32,
     /// V2k-e: settled links paid through the hold tier (`v2ke_hold_link_mult` > 0).
     hold_n: u32,
+    /// V2k-e rev 4: summed quick re-dodge multiplier of the paid dodge-only links (`ramp_n` of them, `quick_n` here), and the
+    /// deferred entry pays released by a paid link / dropped (chain ended first, or no chain opened).
+    quick_sum: f64,
+    quick_n: u32,
+    entry_released_n: u32,
+    entry_dropped_n: u32,
     /// Ended chains with >= 1 link: summed chain entry speed (v_xy before the entry dodge) and exit speed (v_xy at the
     /// chain's last clean floor touchdown).
     chain_entry_sum: f64,
@@ -960,6 +1049,8 @@ impl ChainLog {
     /// Acceleration logging: a chain of `v` ended now (at speed `now`). Only chains with >= 1 link count; the exit speed is
     /// the chain's last clean floor touchdown (`last_land_speed`), or `now` if none is recorded.
     fn end_chain_speed(&mut self, v: &V2eChain, now: f64) {
+        // V2k-e rev 4: a chain ending with its entry pay still held drops it (every chain end calls this, active chains only)
+        self.entry_dropped_n += u32::from(v.entry_held);
         if v.links >= 1 {
             self.chain_entry_sum += v.start_speed;
             self.chain_exit_sum += v.last_land_speed.unwrap_or(now);
@@ -1235,6 +1326,27 @@ impl ChainDashTracker {
     /// * lone wavedash (a dodge's floor landing within `max_dodge_to_land_s`, dodge not a link) pays the V2d formula x
     ///   `v2e_wavedash_scale`.
     /// shortcut: "floor pose" = >= 1 floor wheel in the trace (no z in the ring); a 0-wheel low pose is missed.
+    /// V2k-e rev 4 `chain_link_drill` spawn (call after [`Self::reset`]): car `i`, spawned in a Titan link `land` pose (on the
+    /// floor, tilted), starts as an already-landed chain entry: chain active, start / high-water speed = its spawn v_xy, last floor
+    /// touchdown = the spawn tick, so its next floor-pose dodge within the link window is link 1, paid under the gain rule (and the
+    /// quick re-dodge clock runs from the spawn). Nothing is held: the spawned entry was not earned, so there is no deferred entry
+    /// pay to release. Armed even at v_xy >= `v2e_chain_start_max` (the drill's point is the link; the gain rule still guards pay).
+    pub fn arm_seed(&mut self, i: usize, state: &StateView) {
+        let (Some(d), Some(c)) = (self.cars.get_mut(i), state.cars.get(i)) else { return };
+        let hs = hspeed(c);
+        d.chain_seq = d.chain_seq.wrapping_add(1);
+        d.v2e = V2eChain {
+            active: true,
+            start_speed: hs,
+            hwm: hs,
+            last_floor_land: Some(state.tick_count),
+            last_land_speed: Some(hs),
+            seq: d.chain_seq,
+            ..V2eChain::default()
+        };
+        d.seeded = true;
+    }
+
     pub fn step_v2e(&mut self, state: &StateView, samples: &[Vec<TickSample>]) -> Vec<V2ePay> {
         // V2k-d logging is per call (other callers never read it, so it must not accumulate)
         self.log = ChainLog::default();
@@ -1283,6 +1395,11 @@ impl ChainDashTracker {
             let toward_ball = c.vel.truncate().dot(to_ball) > 0.0;
             // V2k-e hold tier: heading of the horizontal velocity vs car -> ball or car -> own goal (best of the two)
             let hold_cos = v2ke_hold_cos(c, state);
+            // V2k-e rev 4 flip-cancel guard: this decision's queued pitch reverses the pending non-link dodge's pitch while it is
+            // still waiting for its touchdown (the controls hold for every tick of the decision, the ones before the touchdown too)
+            if p.v2ke_cancel_guard && d.dodge.is_some() && !d.dodge_is_link && v2ke_cancelled(d.dodge_pitch, c.pitch_choice) {
+                d.dodge_cancelled = true;
+            }
             if d.pending_link {
                 d.link_max_z = d.link_max_z.max(c.pos.z);
             }
@@ -1303,7 +1420,7 @@ impl ChainDashTracker {
                     if w.left == 0 {
                         let w = *w;
                         d.tilt_open = None;
-                        v2kb_close_tilt(&p, &w, &mut pay);
+                        v2kb_close_tilt(&p, &w, &mut pay, &mut d.v2e);
                     }
                 }
                 // V2k: a jump that starts after the last touchdown makes the next dodge a hop-dash (a rock dodge has no jump)
@@ -1320,6 +1437,8 @@ impl ChainDashTracker {
                 let settle_before = d.pending_link && (landed || dodged);
                 let (pend_start, pend_idx, pend_two, pend_hop) = (d.v2e.link_start, d.v2e.link_idx, d.v2e.link_two, d.v2e.link_hop);
                 let pend_ramp_k = d.v2e.ramp_k;
+                // V2k-e rev 4: quick re-dodge multiplier of the pending dodge-only link (x1 when off / for hops)
+                let quick = if pend_hop { 1.0 } else { p.v2ke_quick(d.v2e.link_gap) };
                 let hop_mult = if pend_hop { p.v2k_hop_link_mult } else { 1.0 };
                 // V2k-c: the settled link's net-gain base pay (tilt / alt multiply it); hops keep their V2k-b absolute pay
                 // V2k-d: dodge-only links x the chain-length ramp of their index; hop links x hop mult of the unramped dodge base
@@ -1328,19 +1447,23 @@ impl ChainDashTracker {
                 let base_mult = if pend_hop {
                     if p.v2kd_hop_of_dodge_base { p.v2k_hop_link_mult * p.v2kc_dodge_link_mult } else { p.v2k_hop_link_mult }
                 } else {
-                    p.v2kc_dodge_link_mult * ramp
+                    p.v2kc_dodge_link_mult * p.v2ke_ramp_quick(ramp, quick)
                 };
                 // V2j: touchdown guards of the pending dodge (z max through this tick). A floor landing is clean only after
                 // a live dodge that passes them; a dirty one opens no link window, pays nothing and ends the chain.
                 let pend_max_z = d.dodge_max_z.max(s.pos_z);
+                // V2k-e rev 4: a flip-cancelled non-link dodge never lands as a clean entry
+                let cancelled = p.v2ke_cancel_guard && d.dodge_cancelled && !d.dodge_is_link;
                 let clean = landed
+                    && !cancelled
                     && (!guards
                         || d.dodge.is_some_and(|(t0, st)| {
                             tick.saturating_sub(t0) <= max_age
                                 && p.v2j_touchdown_ok(s, pend_max_z, s.hspeed - st)
                                 && (!d.dodge_is_link || p.v2kc_hold_ok(s.hspeed - st, s.hspeed, d.v2e.last_land_speed))
                         }));
-                let dirty = landed && !clean;
+                // V2k-e rev 4: a seeded drill car settling onto 3+ wheels before its first dodge is not a dirty touchdown
+                let dirty = landed && !clean && !(d.seeded && d.dodge.is_none());
                 let settle_ok = if landed {
                     clean
                 } else {
@@ -1366,6 +1489,9 @@ impl ChainDashTracker {
                         && p.v2j_gap_ok(d.last_dodge, tick);
                     d.dodge = Some((tick, d.prev_hspeed));
                     d.last_dodge = Some(tick);
+                    d.dodge_pitch = c.pitch_choice;
+                    d.dodge_cancelled = false;
+                    d.seeded = false;
                     if is_link {
                         let g = gap.unwrap_or(0);
                         let taper = if g <= link_full {
@@ -1375,6 +1501,7 @@ impl ChainDashTracker {
                         };
                         let v = &mut d.v2e;
                         v.links += 1;
+                        v.link_gap = g;
                         v.taper = taper;
                         v.dir = dir;
                         v.link_start = d.prev_hspeed;
@@ -1399,7 +1526,9 @@ impl ChainDashTracker {
                         pay.links -= v2f_clawback(&d.v2e, d.prev_hspeed, &p);
                         let (last, last_speed) = (d.v2e.last_floor_land, d.v2e.last_land_speed);
                         if d.prev_hspeed < p.v2e_chain_start_max {
+                            d.chain_seq = d.chain_seq.wrapping_add(1);
                             d.v2e = V2eChain {
+                                seq: d.chain_seq,
                                 active: true,
                                 start_speed: d.prev_hspeed,
                                 hwm: d.prev_hspeed,
@@ -1446,12 +1575,23 @@ impl ChainDashTracker {
                         0.0
                     };
                     pay.links += base;
+                    // V2k-e rev 4: the chain's first paid link releases its held entry pay (wavedash + entry tilt) on this step
+                    if link_mult > 0.0 && v.entry_held {
+                        pay.wavedash += v.held_wd;
+                        pay.entry_tilt += v.held_tilt;
+                        v.entry_held = false;
+                        v.held_wd = 0.0;
+                        v.held_tilt = 0.0;
+                        self.log.entry_released_n += 1;
+                    }
                     // V2k-d logging: settled links by index k, and the ramp of the settled (V2k-e: paid) dodge-only ones
                     if pend_idx >= 1 {
                         self.log.link_k[(pend_idx as usize).min(5) - 1] += 1;
                         if !pend_hop && link_mult > 0.0 {
                             self.log.ramp_sum += ramp;
                             self.log.ramp_n += 1;
+                            self.log.quick_sum += quick;
+                            self.log.quick_n += 1;
                         }
                         // Acceleration logging only (no pay change): signed dv_xy across the link, split dodge / hop
                         let dv = s.hspeed - pend_start;
@@ -1470,7 +1610,7 @@ impl ChainDashTracker {
                     }
                     if landed {
                         // V2k: Titan roll-tilt touchdown (x this link's pay) and alternating tilt (dodge-only 2nd+ links)
-                        v2kb_open_tilt(&p, &mut d.tilt_open, &d.tilt_hist, d.tilt_hist_n, s, base, false, &mut pay);
+                        v2kb_open_tilt(&p, &mut d.tilt_open, &d.tilt_hist, d.tilt_hist_n, s, base, false, &mut pay, v);
                         let roll = s.roll_deg();
                         if !pend_hop && v.last_roll.is_some() {
                             pay.alt_elig += 1;
@@ -1527,9 +1667,19 @@ impl ChainDashTracker {
                             let gain_uu = (s.hspeed - start).max(0.0);
                             let low = if s.boost < p.low_boost_below { p.low_boost_mult } else { 1.0 };
                             let w = (gain_uu / CAR_MAX_SPEED).min(1.0) * low * dir * p.v2e_wavedash_scale;
-                            pay.wavedash += w;
+                            if p.v2ke_defer_entry_pay {
+                                // V2k-e rev 4: held on the chain this entry dodge opened, paid by its first paid link (none: dropped)
+                                if v.active {
+                                    v.entry_held = true;
+                                    v.held_wd += w;
+                                } else {
+                                    self.log.entry_dropped_n += 1;
+                                }
+                            } else {
+                                pay.wavedash += w;
+                            }
                             // V2k: roll-tilt touchdown of a lone / chain-entry wavedash, x its pay (V2k-b: entry bonus)
-                            v2kb_open_tilt(&p, &mut d.tilt_open, &d.tilt_hist, d.tilt_hist_n, s, w, true, &mut pay);
+                            v2kb_open_tilt(&p, &mut d.tilt_open, &d.tilt_hist, d.tilt_hist_n, s, w, true, &mut pay, v);
                             v.last_roll = Some(s.roll_deg());
                         }
                         d.dodge = None;
@@ -1574,6 +1724,12 @@ impl StepReward for ChainDash {
         self.v2e = v2e.cloned();
     }
 
+    fn arm_chain_seed(&mut self, cars: &[usize], initial: &StateView) {
+        for &i in cars {
+            self.tracker.arm_seed(i, initial);
+        }
+    }
+
     fn extra_metrics(&self) -> Vec<(&'static str, f64, bool)> {
         let l = &self.log;
         let kn: u32 = l.link_k.iter().sum();
@@ -1608,6 +1764,13 @@ impl StepReward for ChainDash {
             ("link speed-gain frac", f64::from(l.gain_n) / f64::from((l.dv_dodge_n + l.dv_hop_n).max(1)), l.dv_dodge_n + l.dv_hop_n > 0),
             ("link fast-clause-only frac", f64::from(l.fast_only_n) / f64::from((l.dv_dodge_n + l.dv_hop_n).max(1)), l.dv_dodge_n + l.dv_hop_n > 0),
             ("link hold-paid frac", f64::from(l.hold_n) / f64::from((l.dv_dodge_n + l.dv_hop_n).max(1)), l.dv_dodge_n + l.dv_hop_n > 0),
+            // V2k-e rev 4
+            ("link quick mult mean", l.quick_sum / f64::from(l.quick_n.max(1)), l.quick_n > 0),
+            (
+                "entry pay deferred-dropped frac",
+                f64::from(l.entry_dropped_n) / f64::from((l.entry_dropped_n + l.entry_released_n).max(1)),
+                l.entry_dropped_n + l.entry_released_n > 0,
+            ),
         ]
     }
 
@@ -2839,6 +3002,211 @@ mod tests {
             v2ke_share_cap: 0.02,
             ..v2kd_params()
         }
+    }
+
+    /// V2k-e rev 4 params as staged (v2ke_ts4.toml): rev 3 + deferred entry pay, flip-cancel guard, quick re-dodge x1.5 / 20 / 40 ticks.
+    fn v2ke4_params() -> ChainDashParams {
+        ChainDashParams {
+            v2ke_defer_entry_pay: true,
+            v2ke_cancel_guard: true,
+            v2ke_quick_mult: 1.5,
+            v2ke_quick_full_ticks: 20.0,
+            v2ke_quick_zero_ticks: 40.0,
+            ..v2ke_params()
+        }
+    }
+
+    /// Runs a trace through a fresh tracker, 6 ticks per decision, the decision-end car's queued pitch = `pitch(decision)`. Returns the
+    /// per-decision pay and the summed log counts (entry pays released, dropped; quick mult sum, count).
+    fn v2ke4_steps(p: &ChainDashParams, ticks: &[TickSample], pitch: &dyn Fn(usize) -> f64) -> (Vec<V2ePay>, u32, u32, f64, u32) {
+        let mut rw = ChainDashTracker::new(p.clone());
+        rw.reset(&st(0, car(17.0, 600.0, true, false, 1.0)));
+        let (mut pays, mut rel, mut drop, mut qs, mut qn) = (Vec::new(), 0, 0, 0.0, 0);
+        for (k, d) in ticks.chunks(6).enumerate() {
+            let c = CarView { pitch_choice: pitch(k), ..car(17.0, 0.0, true, false, 1.0) };
+            pays.extend(rw.step_v2e(&st(d.last().unwrap().tick, c), &[d.to_vec()]));
+            rel += rw.log.entry_released_n;
+            drop += rw.log.entry_dropped_n;
+            qs += rw.log.quick_sum;
+            qn += rw.log.quick_n;
+        }
+        (pays, rel, drop, qs, qn)
+    }
+
+    /// Ground ticks (floor, 4 wheels) after `t`'s last tick at speed `sp` (lets the 0.3 s link window run out).
+    fn v2ke4_idle(t: &mut Vec<TickSample>, n: u64, sp: f64) {
+        let last = t.last().unwrap().tick;
+        t.extend((last + 1..=last + n).map(|k| pose(TickSample { on_ground: true, ..ts(k, false, false, 1.0, sp, true) }, 17.0, 0.95)));
+    }
+
+    /// V2k-e rev 4 defaults are rev 3: no deferral, no cancel guard, quick x1; a reversed pitch every other decision then changes nothing.
+    #[test]
+    fn v2ke_rev4_defaults_off_identical() {
+        let d = ChainDashParams::default();
+        assert!(!d.v2ke_defer_entry_pay && !d.v2ke_cancel_guard && d.v2ke_quick_mult == 1.0);
+        assert_eq!((d.v2ke_quick_full_ticks, d.v2ke_quick_zero_ticks, d.v2ke_quick(5), d.v2ke_ramp_quick(1.25, 1.0)), (20.0, 40.0, 1.0, 1.25));
+        let t = v2k_ticks(&[(16.0, 3.5, 10.0, false), (-16.0, 3.5, 10.0, false), (16.0, 3.5, 10.0, true), (-16.0, 3.5, 10.0, false)]);
+        let flip = |k: usize| if k % 2 == 0 { -1.0 } else { 1.0 };
+        assert_eq!(v2ke4_steps(&v2ke_params(), &t, &flip).0, v2k_steps(&v2ke_params(), &t, 6));
+    }
+
+    /// V2k-e rev 4 deferral: a Titan-pose entry that never links pays 0 entry pay (wavedash 0, entry tilt 0; its tilt pose is still
+    /// counted) and is logged as dropped when the link window runs out; rev 3 paid both at once.
+    #[test]
+    fn v2ke_defer_entry_without_link_pays_nothing() {
+        let mut t = v2k_ticks(&[(16.0, 3.5, 10.0, false)]);
+        v2ke4_idle(&mut t, 60, 850.0);
+        let rev3 = v2k_sum(&v2k_steps(&v2ke_params(), &t, 6));
+        assert!(rev3.wavedash > 0.0 && rev3.entry_tilt > 0.0, "{rev3:?}");
+        let (p, rel, drop, ..) = v2ke4_steps(&v2ke4_params(), &t, &|_| 0.0);
+        let s = v2k_sum(&p);
+        assert_eq!((s.wavedash, s.entry_tilt, s.links), (0.0, 0.0, 0.0), "{s:?}");
+        assert_eq!((s.entry_tilt_n, rel, drop), (1, 0, 1), "pose counted, pay dropped at the timeout");
+    }
+
+    /// V2k-e rev 4 deferral: entry + 2 paid links pays the full rev 3 entry pay (wavedash + entry tilt) exactly once, on the settle step of
+    /// the first paid link (rev 3 paid it at the entry's touchdown); links unchanged (quick off here).
+    #[test]
+    fn v2ke_defer_entry_paid_once_on_first_paid_link() {
+        let t = v2k_ticks(&[(16.0, 3.5, 10.0, false), (-16.0, 3.5, 10.0, false), (16.0, 3.5, 10.0, false)]);
+        let defer = ChainDashParams { v2ke_defer_entry_pay: true, ..v2ke_params() };
+        let rev3 = v2k_steps(&v2ke_params(), &t, 6);
+        let (p, rel, drop, ..) = v2ke4_steps(&defer, &t, &|_| 0.0);
+        let (a, b) = (v2k_sum(&rev3), v2k_sum(&p));
+        assert!(a.wavedash > 0.0 && a.entry_tilt > 0.0 && a.links > 0.0, "{a:?}");
+        for (what, x, y) in [("wavedash", a.wavedash, b.wavedash), ("entry tilt", a.entry_tilt, b.entry_tilt), ("links", a.links, b.links)] {
+            assert!((x - y).abs() < 1e-12, "{what}: {x} vs {y}");
+        }
+        let k = p.iter().position(|x| x.links > 0.0).expect("a paid link");
+        assert!((p[k].wavedash - a.wavedash).abs() < 1e-12 && (p[k].entry_tilt - a.entry_tilt).abs() < 1e-12, "{:?}", p[k]);
+        assert_eq!(p.iter().filter(|x| x.wavedash != 0.0 || x.entry_tilt != 0.0).count(), 1, "paid once");
+        assert!(rev3.iter().position(|x| x.wavedash > 0.0).unwrap() < k, "rev 3 paid it at the entry touchdown");
+        assert_eq!((rel, drop), (1, 0));
+    }
+
+    /// V2k-e rev 4 deferral: an escape-clause link (+50 at >= 2000 uu/s, unpaid under the gain rule) does not release the held entry
+    /// pay; the chain times out and drops it, and the later 2150 uu/s wavedash opens no chain (>= v2e_chain_start_max) so it is dropped
+    /// at once. Rev 3 paid both wavedashes.
+    #[test]
+    fn v2ke_defer_unpaid_fast_clause_link_does_not_release() {
+        let t = v2ke_trace(&[(1500.0, 2100.0, false), (2100.0, 2150.0, false)]);
+        assert!(v2k_sum(&v2k_steps(&v2ke_params(), &t, 6)).wavedash > 0.0);
+        let (p, rel, drop, ..) = v2ke4_steps(&v2ke4_params(), &t, &|_| 0.0);
+        let s = v2k_sum(&p);
+        assert_eq!((s.wavedash, s.entry_tilt, s.links, s.link_n), (0.0, 0.0, 0.0, 1), "{s:?}");
+        assert_eq!((rel, drop), (0, 2));
+    }
+
+    /// V2k-e rev 4 quick re-dodge: x1.5 up to 20 ticks after the touchdown, 1.25 at 30, x1 from 40; ramp x quick capped at 2. The v2k
+    /// cycles dodge 5 ticks after each touchdown: every paid dodge-only link (and its tilt / alt) pays min(ramp x 1.5, 2) / ramp x its
+    /// rev 3 pay; unpaid (escape-clause) links stay 0; the logged mean is 1.5.
+    #[test]
+    fn v2ke_quick_redodge_mult() {
+        let q = ChainDashParams { v2ke_quick_mult: 1.5, ..v2ke_params() };
+        for (g, m) in [(0, 1.5), (8, 1.5), (20, 1.5), (30, 1.25), (40, 1.0), (60, 1.0)] {
+            assert!((q.v2ke_quick(g) - m).abs() < 1e-12, "gap {g}: {}", q.v2ke_quick(g));
+        }
+        assert_eq!((q.v2ke_ramp_quick(1.0, 1.5), q.v2ke_ramp_quick(1.25, 1.5), q.v2ke_ramp_quick(1.75, 1.5), q.v2ke_ramp_quick(2.0, 1.0)), (1.5, 1.875, 2.0, 2.0));
+        let six: Vec<(f64, f64, f64, bool)> = (0..7).map(|i| (if i % 2 == 0 { 15.0 } else { -16.0 }, 3.5, 0.0, false)).collect();
+        let per_link = |p: &ChainDashParams| -> Vec<(f64, f64, f64)> {
+            v2k_steps(p, &v2k_ticks(&six), 6).iter().filter(|x| x.links != 0.0).map(|x| (x.links, x.tilt, x.alt)).collect()
+        };
+        let (e, f) = (per_link(&v2ke_params()), per_link(&q));
+        assert_eq!((e.len(), f.len()), (6, 6));
+        for (k, r) in [1.0f64, 1.25, 1.5, 1.75, 2.0, 2.0].iter().enumerate() {
+            let m = (r * 1.5).min(2.0) / r;
+            for (what, a, b) in [("links", e[k].0, f[k].0), ("tilt", e[k].1, f[k].1), ("alt", e[k].2, f[k].2)] {
+                assert!((b - m * a).abs() < 1e-9, "link {} {what}: {a} -> {b}, expected x{m}", k + 1);
+            }
+        }
+        let fast = v2ke_trace(&[(1500.0, 2100.0, false), (2100.0, 2150.0, false), (2150.0, 2200.0, false)]);
+        assert_eq!(v2k_sum(&v2k_steps(&q, &fast, 6)).links, 0.0, "unpaid links stay 0");
+        let (_, _, _, qs, qn) = v2ke4_steps(&q, &v2k_ticks(&six), &|_| 0.0);
+        assert!(qn == 6 && (qs / f64::from(qn) - 1.5).abs() < 1e-12, "{qs} {qn}");
+    }
+
+    /// V2k-e rev 4 flip-cancel guard: dash 1 is pressed with pitch -1 (forward / diagonal) and the next decision, still before its
+    /// touchdown, pulls pitch +1 (a flip cancel, the speedflip input): with the guard it is no entry (no wavedash, its chain ends), so
+    /// dash 2 is a new entry and the 3-dash chain has 1 link instead of 2. Without the guard the cancelled dash counted (the V2k-d hole: the
+    /// tracker only read wheels / z / up.z / speed). A held -1 or a pure side dodge (pitch 0 at the press) is never flagged.
+    #[test]
+    fn v2ke_flip_cancelled_dodge_is_never_an_entry() {
+        let t = v2k_ticks(&[(2.0, 0.0, 0.0, false); 3]);
+        let guard = ChainDashParams { v2ke_cancel_guard: true, ..v2ke_params() };
+        let cancel = |k: usize| if k == 1 { 1.0 } else { -1.0 };
+        let (held, _, _, _, _) = v2ke4_steps(&guard, &t, &|_| -1.0);
+        let (canc, _, _, _, _) = v2ke4_steps(&guard, &t, &cancel);
+        let (off, _, _, _, _) = v2ke4_steps(&v2ke_params(), &t, &cancel);
+        let (side, _, _, _, _) = v2ke4_steps(&guard, &t, &|k| if k == 1 { 1.0 } else { 0.0 });
+        let (h, c) = (v2k_sum(&held), v2k_sum(&canc));
+        assert!(held[1].wavedash > 0.0 && h.link_n == 2, "{h:?}");
+        assert_eq!(canc[1].wavedash, 0.0, "the cancelled dash pays no entry: {:?}", canc[1]);
+        assert_eq!(c.link_n, 1, "dash 2 starts a new chain, only dash 3 links: {c:?}");
+        assert_eq!(off, held, "guard off: the cancelled dash counts as before");
+        assert_eq!(side, held, "a side dodge has no pitch torque to cancel");
+        assert!(v2ke_cancelled(-1.0, 1.0) && v2ke_cancelled(0.7, -0.5) && !v2ke_cancelled(-1.0, -1.0) && !v2ke_cancelled(0.0, 1.0) && !v2ke_cancelled(-1.0, 0.4));
+    }
+
+    /// Barrel roll (a re-jump off the entry's touchdown, then a side dodge popping to z 60): the hop dodge registers as a hop link but its
+    /// touchdown fails the V2j z <= 40 guard, so it pays nothing and ends the chain (with rev 4 the held entry pay is dropped too); alone it
+    /// is no entry either. Existing guards cover it. The low version (peak z 35, upright) passes them as a hop link at the V2k-c hop pay
+    /// (0.1 x the unscaled base): the trace has no dodge direction, so a low side hop-dash is not told apart from a forward one.
+    #[test]
+    fn v2ke_barrel_roll_after_rejump_pays_nothing() {
+        let hop = |k: u64, a: f64, b: f64, peak: f64| {
+            let mut v = v2j_cycle(k, a, b, peak, 17.0, 0.95);
+            v[0].is_jumping = true;
+            v
+        };
+        let mut t = v2j_cycle(1, 600.0, 850.0, 30.0, 17.0, 0.95);
+        t.extend(hop(13, 850.0, 1100.0, 60.0));
+        let (p, rel, drop, ..) = v2ke4_steps(&v2ke4_params(), &t, &|_| 0.0);
+        let s = v2k_sum(&p);
+        assert_eq!((s.links, s.wavedash, s.entry_tilt, s.link_n, s.hop_links, rel, drop), (0.0, 0.0, 0.0, 1, 1, 0, 1), "{s:?}");
+        assert_eq!(v2k_sum(&v2k_steps(&v2ke_params(), &hop(1, 850.0, 1100.0, 60.0), 6)).wavedash, 0.0, "no entry alone");
+        let mut low = v2j_cycle(1, 600.0, 850.0, 30.0, 17.0, 0.95);
+        low.extend(hop(13, 850.0, 1100.0, 35.0));
+        let mut flat = v2j_cycle(1, 600.0, 850.0, 30.0, 17.0, 0.95);
+        flat.extend(v2j_cycle(13, 850.0, 1100.0, 35.0, 17.0, 0.95));
+        let (l, f) = (v2k_sum(&v2k_steps(&v2ke_params(), &low, 6)), v2k_sum(&v2k_steps(&v2ke_params(), &flat, 6)));
+        assert!(l.hop_links == 1 && l.links > 0.0 && l.links < f.links, "{l:?} {f:?}");
+    }
+
+    /// V2k-e rev 4 drill spawn: an armed seed (rocked onto 2 wheels at 1000 uu/s) settles onto 4 wheels without ending its chain, and
+    /// its first dodge 3 ticks after the spawn is link 1: +250 pays (x1.5 quick), nothing held is released; +100 is not paid; without
+    /// the arming the same dash is only an entry (no link).
+    #[test]
+    fn v2ke_drill_seed_next_dodge_is_a_paid_link() {
+        let run = |arm: bool, gain: f64| -> (V2ePay, f64) {
+            let p = v2ke4_params();
+            let mut rw = ChainDashTracker::new(p);
+            let s0 = st(0, car(17.0, 1000.0, true, false, 1.0));
+            rw.reset(&s0);
+            if arm {
+                rw.arm_seed(0, &s0);
+            }
+            let rocked = TickSample { on_ground: false, on_floor: false, floor_wheels: 2, ..ts(1, false, false, 1.0, 1000.0, true) };
+            let mut t = vec![pose(rocked, 28.0, 0.95)];
+            t.extend(v2j_cycle(2, 1000.0, 1000.0 + gain, 30.0, 17.0, 0.95));
+            v2ke4_idle(&mut t, 20, 1000.0 + gain);
+            let mut sum = V2ePay::default();
+            let mut quick = 0.0;
+            for d in t.chunks(6) {
+                for x in rw.step_v2e(&st(d.last().unwrap().tick, car(17.0, 0.0, true, false, 1.0)), &[d.to_vec()]) {
+                    sum.links += x.links;
+                    sum.wavedash += x.wavedash;
+                    sum.link_n += x.link_n;
+                }
+                quick += rw.log.quick_sum;
+            }
+            (sum, quick)
+        };
+        let (paid, quick) = run(true, 250.0);
+        assert!(paid.links > 0.0 && paid.link_n == 1 && paid.wavedash == 0.0 && quick == 1.5, "{paid:?} {quick}");
+        let (small, _) = run(true, 100.0);
+        assert!(small.links == 0.0 && small.link_n == 1, "{small:?}");
+        let (unarmed, _) = run(false, 250.0);
+        assert!(unarmed.links == 0.0 && unarmed.link_n == 0, "{unarmed:?}");
     }
 
     /// V2k-e defaults are V2k-d: gain rule, hold tier and share limiter all off; the hold tier's gates default to 2000 uu/s / cos 60 deg.

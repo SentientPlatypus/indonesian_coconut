@@ -21,6 +21,10 @@ impl StepReward for ZeroSum {
         self.inner.set_v2e(v2e);
     }
 
+    fn arm_chain_seed(&mut self, cars: &[usize], initial: &StateView) {
+        self.inner.arm_chain_seed(cars, initial);
+    }
+
     fn reset(&mut self, initial: &StateView) {
         self.inner.reset(initial);
     }

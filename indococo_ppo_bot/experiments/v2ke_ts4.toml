@@ -19,6 +19,15 @@
 #    data: covers ~68.8% of Titan's 2000+ no-speed-loss non-kickoff links vs 44.9% for ball-only 45 deg; source
 #    /workspace/replay-analysis/chain_curriculum/titan_highspeed_link_direction/findings.md).
 # Planned step-up (Emmett: every mode >= 45% vs 1797194517 at +100M and +200M), config-only: base 3.0 (v2kc_dodge_link_mult = 3.0), then the hold tier at 0.25 (v2ke_hold_link_mult = 0.25; gate ball or own net within 60 deg).
+# Rev 4 (Emmett's steers 2026-12-14; still STAGED, not launched):
+#  - v2ke_defer_entry_pay: the whole entry pay (wavedash + entry tilt) of a chain start is held and paid only when that chain's first
+#    PAID link lands (settle step); a start that never links (or links only via the unpaid escape clause) pays 0. Logged as
+#    V2h/entry pay deferred-dropped frac (dropped / (dropped + released)).
+#  - v2ke_cancel_guard: a dodge whose pitch input reverses before its touchdown (|pitch| >= 0.5 at the press and the opposite sign
+#    later: the RocketSim flip-cancel input, speedflip style) is never a chain entry or a link landing.
+#  - quick re-dodge: a PAID link whose dodge comes <= 20 ticks after the previous touchdown pays x1.5, tapering linearly to x1 at 40
+#    ticks; ramp x quick capped at v2kd_link_ramp_cap (2.0); unpaid links stay 0; still under the share limiter. V2h/link quick mult mean.
+#  - [setter_scale.chain_link_drill]: the Titan link drill (train_v2ke_ts4.toml) pays only chain_dash (every other weighted term x0).
 extends = "v2kd_ts4.toml"
 
 [chain_dash]
@@ -28,3 +37,27 @@ v2kd_link_ramp_cap = 2.0
 v2ke_link_gain_only = true
 v2ke_share_cap = 0.02
 v2ke_hold_link_mult = 0.0  # hold tier OFF until the step-up (then 0.25)
+v2ke_defer_entry_pay = true
+v2ke_cancel_guard = true
+v2ke_quick_mult = 1.5
+v2ke_quick_full_ticks = 20.0
+v2ke_quick_zero_ticks = 40.0
+
+# Titan link drill (rev 4): chain_dash only (links, link tilt, alternating, V2h landing / V2f flat bonuses, no-dodge cost, later entries).
+# The drill's steps are also left out of the V2e regulator and the share limiter (src/rewards/combined.rs).
+[setter_scale.chain_link_drill]
+air_dribble_carry = 0.0
+boost_waste = 0.0
+demo = 0.0
+double_commit = 0.0
+goal = 0.0
+last_man_goalside = 0.0
+playmaking_bump = 0.0
+playmaking_demo = 0.0
+possession = 0.0
+speed_to_ball = 0.0
+support_role = 0.0
+tandem = 0.0
+teammate_spacing = 0.0
+touch = 0.0
+vel_ball_to_goal = 0.0

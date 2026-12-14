@@ -18,7 +18,11 @@ use rlgymppo_utils::rlgym::rocketsim::{Arena, CarState, Mat3A, Vec3A};
 use rlgymppo_utils::shared_info::SharedInfoRng;
 use serde::Deserialize;
 
-use crate::setters::{ball_at, face_xy, range};
+use crate::consts::{TICK_SKIP, TICKS_PER_SECOND};
+use crate::setters::{SetterLog, ball_at, face_xy, range};
+
+/// V2k-e rev 4: label of the Titan seeded link drill (`kind = "chain_link_drill"`, a [`ChainSeed`] with `timeout_s` > 0).
+pub const LINK_DRILL: &str = "chain_link_drill";
 
 /// Seed height above the resting car height (uu) and the downward speed (uu/s): the car lands a few ticks in.
 pub const SEED_LIFT: f32 = 25.0;
@@ -174,6 +178,31 @@ pub struct ChainSeed {
     /// Rotate the seed about its forward axis toward flat by this much (deg) before the spawn; the press table is for
     /// 0, so verify a shifted pose with `chain_stage0::hop_physics::press_pose_shift`.
     pub roll_shift_deg: f32,
+    /// V2k-e rev 4 link drill: draw `land` seeds with weight `slow_weight` when their v_xy < `slow_below` (uu/s), else 1
+    /// ([`speed_weighted_pick`]). `slow_below` 0 or `slow_weight` 1 = the uniform V2g draw, bit-for-bit.
+    pub slow_below: f32,
+    pub slow_weight: f32,
+    /// V2k-e rev 4 link drill: > 0 makes the episode a link drill (seconds until truncation; early terminal ends in
+    /// [`LinkDrillMon`]). 0 = a normal-length episode (V2g `chain_seed`).
+    pub timeout_s: f32,
+}
+
+/// V2k-e rev 4: a `link_seeds()` index from `pool`, each seed weighted `slow_weight` when its v_xy < `slow_below`, else 1; `u`
+/// uniform in [0, 1).
+#[must_use]
+pub fn speed_weighted_pick(pool: &[usize], slow_below: f32, slow_weight: f32, u: f32) -> usize {
+    let links = link_seeds();
+    let w = |i: usize| if links[i].vel.truncate().length() < slow_below { slow_weight } else { 1.0 };
+    let total: f32 = pool.iter().map(|&i| w(i)).sum();
+    let mut x = u * total;
+    for &i in pool {
+        let wi = w(i);
+        if x < wi {
+            return i;
+        }
+        x -= wi;
+    }
+    *pool.last().expect("non-empty seed pool")
 }
 
 const PRESS: &str = include_str!("../assets/chain_seed/titan_link_seed_press.csv");
@@ -210,7 +239,15 @@ pub fn roll_toward_flat(mut c: CarState, deg: f32) -> CarState {
 
 impl Default for ChainSeed {
     fn default() -> Self {
-        Self { ball_dist: [1500.0, 3500.0], boost: Some([0.0, 50.0]), press_roll: None, roll_shift_deg: 0.0 }
+        Self {
+            ball_dist: [1500.0, 3500.0],
+            boost: Some([0.0, 50.0]),
+            press_roll: None,
+            roll_shift_deg: 0.0,
+            slow_below: 0.0,
+            slow_weight: 1.0,
+            timeout_s: 0.0,
+        }
     }
 }
 
@@ -244,7 +281,7 @@ pub fn seeded_car(s: &TitanLand, pos: Vec3A, dir: Vec3A, nose_down: f32, spin: f
     c
 }
 
-impl<SI: SharedInfoRng> StateSetter<SI> for ChainSeed {
+impl<SI: SharedInfoRng + SetterLog> StateSetter<SI> for ChainSeed {
     fn apply(&mut self, arena: &mut Arena, shared_info: &mut SI) {
         arena.reset_to_random_kickoff(None);
         let rng = shared_info.rng();
@@ -252,6 +289,13 @@ impl<SI: SharedInfoRng> StateSetter<SI> for ChainSeed {
         arena.set_ball_state(ball_at(ball, Vec3A::ZERO));
         let links = link_seeds();
         let pool: Option<Vec<usize>> = self.press_roll.map(press_filtered);
+        // V2k-e rev 4 link drill: speed-weighted draw over the same pool (press-filtered or every `land` seed)
+        let weighted = self.slow_below > 0.0 && self.slow_weight != 1.0;
+        let land: Vec<usize> = match &pool {
+            _ if !weighted => Vec::new(),
+            Some(p) if !p.is_empty() => p.clone(),
+            _ => (0..links.len()).filter(|&i| !links[i].pre).collect(),
+        };
         for idx in 0..arena.num_cars().min(2) {
             // blue (0) comes from -y, orange (1) from +y, aimed at the ball within +-30 deg
             let side = if idx == 0 { -1.0 } else { 1.0 };
@@ -265,6 +309,7 @@ impl<SI: SharedInfoRng> StateSetter<SI> for ChainSeed {
             // Titan's link pose (a `land` row: rocked onto two wheels after a dash, flags clear); the old falling
             // `titan_land` spawn settled on four wheels in sim (Stage 0, 2026-12-07) and stays for Stage 0's comparison.
             let s = match &pool {
+                _ if weighted => &links[speed_weighted_pick(&land, self.slow_below, self.slow_weight, rng.random_range(0.0f32..1.0))],
                 Some(p) if !p.is_empty() => &links[p[rng.random_range(0..p.len())]],
                 _ => loop {
                     let s = &links[rng.random_range(0..links.len())];
@@ -276,12 +321,236 @@ impl<SI: SharedInfoRng> StateSetter<SI> for ChainSeed {
             let boost = self.boost.map_or(s.boost, |b| range(rng, b));
             arena.set_car_state_full(idx, roll_toward_flat(link_seed_car(s, pos, dir, boost), self.roll_shift_deg));
         }
+        if self.timeout_s > 0.0 {
+            shared_info.start_link_drill(self.timeout_s, arena.num_cars().min(2));
+        }
+    }
+}
+
+/// V2k-e rev 4 link drill: a plain re-jump (a jump, i.e. an `is_jumping` rise on a tick without a dodge start, within this many
+/// ticks of a floor touchdown = 6 replay frames) ends the episode once the car is back on the floor without having dodged; a jump
+/// followed by a dodge is a hop-dash (part of a dodge) and does not.
+pub const REJUMP_TICKS: u64 = 24;
+/// V2k-e rev 4 link drill: this many ticks (0.60 s) after a floor touchdown without a dodge end the episode.
+pub const STALL_TICKS: u64 = 72;
+
+/// Why a link-drill episode ended early (terminal: no bootstrap, no reward term).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DrillStop {
+    ReJump,
+    Stall,
+}
+
+/// One tick of a seeded drill car (from the V2e trace, or the decision-end state without one).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DrillTick {
+    pub tick: u64,
+    pub has_flipped: bool,
+    pub is_jumping: bool,
+    /// >= 3 wheels on the floor (the chain tracker's touchdown).
+    pub on_floor: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct DrillCar {
+    started: bool,
+    last_land: Option<u64>,
+    prev_floor: bool,
+    prev_jumping: bool,
+    prev_flipped: bool,
+    /// A dodge or jump since the last touchdown (so a settle onto 3+ wheels from the spawn pose is not a touchdown).
+    acted: bool,
+    rejump: bool,
+}
+
+/// V2k-e rev 4 link-drill episode rules (Emmett 2026-12-14), only in `chain_link_drill` episodes (`SharedInfo` holds one from the
+/// setter's `start_link_drill` until the next episode starts), per seeded car (0 and 1): the spawn counts as a floor touchdown
+/// (a Titan `land` pose); [`REJUMP_TICKS`] / [`STALL_TICKS`] stop the episode (terminal); `timeout_steps` decisions truncate it.
+#[derive(Clone, Debug)]
+pub struct LinkDrillMon {
+    cars: Vec<DrillCar>,
+    steps: u32,
+    timeout_steps: u32,
+    stop: Option<DrillStop>,
+}
+
+impl LinkDrillMon {
+    /// A drill of `timeout_s` seconds (decisions of [`TICK_SKIP`] ticks) over cars 0 .. `cars`.
+    #[must_use]
+    pub fn new(timeout_s: f32, cars: usize) -> Self {
+        let timeout_steps = (f64::from(timeout_s) * TICKS_PER_SECOND / f64::from(TICK_SKIP)).round() as u32;
+        Self { cars: vec![DrillCar::default(); cars], steps: 0, timeout_steps, stop: None }
+    }
+
+    /// Feeds one decision (per seeded car, its ticks oldest first). Returns the stop once one happened (sticky).
+    pub fn step(&mut self, ticks: &[Vec<DrillTick>]) -> Option<DrillStop> {
+        self.steps += 1;
+        for (d, ts) in self.cars.iter_mut().zip(ticks) {
+            for s in ts {
+                if self.stop.is_some() {
+                    return self.stop;
+                }
+                if !d.started {
+                    // the spawn (one tick before the first traced tick) is the touchdown the drill starts from
+                    d.started = true;
+                    d.last_land = Some(s.tick.saturating_sub(1));
+                }
+                let dodge = s.has_flipped && !d.prev_flipped;
+                let jump = s.is_jumping && !d.prev_jumping && !dodge;
+                if dodge {
+                    d.last_land = None;
+                    d.rejump = false;
+                    d.acted = true;
+                }
+                if jump {
+                    d.acted = true;
+                    d.rejump |= d.last_land.is_some_and(|l| s.tick.saturating_sub(l) <= REJUMP_TICKS);
+                }
+                if s.on_floor && !d.prev_floor && d.acted {
+                    if d.rejump {
+                        self.stop = Some(DrillStop::ReJump);
+                    }
+                    d.last_land = Some(s.tick);
+                    d.acted = false;
+                    d.rejump = false;
+                }
+                if self.stop.is_none() && d.last_land.is_some_and(|l| s.tick.saturating_sub(l) >= STALL_TICKS) {
+                    self.stop = Some(DrillStop::Stall);
+                }
+                d.prev_floor = s.on_floor;
+                d.prev_jumping = s.is_jumping;
+                d.prev_flipped = s.has_flipped;
+            }
+        }
+        self.stop
+    }
+
+    #[must_use]
+    pub fn timed_out(&self) -> bool {
+        self.steps >= self.timeout_steps
+    }
+
+    #[must_use]
+    pub fn stop(&self) -> Option<DrillStop> {
+        self.stop
+    }
+
+    /// Seeded cars (0 .. n).
+    #[must_use]
+    pub fn cars(&self) -> usize {
+        self.cars.len()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// V2k-e rev 4: the drill's speed-weighted draw gives seeds under 1800 uu/s 3x the weight (share 3 n_slow / (3 n_slow + n_fast)),
+    /// only `land` rows, and is deterministic for a given RNG seed; weight 1 is a plain uniform pick over the pool.
+    #[test]
+    fn speed_weighted_pick_slow_3x_deterministic() {
+        use rand::{SeedableRng, rngs::SmallRng};
+        let l = link_seeds();
+        let land: Vec<usize> = (0..l.len()).filter(|&i| !l[i].pre).collect();
+        let slow = |i: usize| l[i].vel.truncate().length() < 1800.0;
+        let ns = land.iter().filter(|&&i| slow(i)).count() as f64;
+        let nf = land.len() as f64 - ns;
+        assert!(ns > 300.0 && nf > 300.0, "{ns} slow / {nf} fast");
+        let draw = |seed: u64| -> Vec<usize> {
+            let mut r = SmallRng::seed_from_u64(seed);
+            (0..40_000).map(|_| speed_weighted_pick(&land, 1800.0, 3.0, r.random_range(0.0f32..1.0))).collect()
+        };
+        let a = draw(7);
+        assert_eq!(a, draw(7), "same RNG seed, same draws");
+        assert_ne!(a, draw(8));
+        assert!(a.iter().all(|&i| !l[i].pre));
+        let share = a.iter().filter(|&&i| slow(i)).count() as f64 / a.len() as f64;
+        let want = 3.0 * ns / (3.0 * ns + nf);
+        assert!((share - want).abs() < 0.01, "slow share {share:.4} vs {want:.4}");
+        assert_eq!(speed_weighted_pick(&land, 1800.0, 1.0, (5.5 / land.len() as f64) as f32), land[5]);
+        assert_eq!(speed_weighted_pick(&land, 1800.0, 3.0, 0.0), land[0]);
+    }
+
+    /// Seed quaternions are replay (x, y, z, w): `quat_mat` maps identity to identity and a +90 deg yaw to forward = +y, and on every
+    /// `land` row of the bundled CSV its forward (column 0) / up (column 2) reproduce Chiefs' yaw_deg, pitch_deg and up_z columns.
+    #[test]
+    fn seed_quaternion_is_xyzw() {
+        let qm = crate::galactus_drill::quat_mat;
+        let id = qm([0.0, 0.0, 0.0, 1.0]);
+        assert!((id.x_axis - Vec3A::X).length() < 1e-6 && (id.z_axis - Vec3A::Z).length() < 1e-6);
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        let yaw90 = qm([0.0, 0.0, h, h]);
+        assert!((yaw90.x_axis - Vec3A::Y).length() < 1e-5 && (yaw90.z_axis - Vec3A::Z).length() < 1e-5, "{yaw90:?}");
+        let mut lines = LINK_SEEDS.lines();
+        let head: Vec<&str> = lines.next().unwrap().split(',').collect();
+        let col = |k: &str| head.iter().position(|h| *h == k).unwrap();
+        let (sample, qx, yaw, pitch, upz) = (col("sample"), col("qx"), col("yaw_deg"), col("pitch_deg"), col("up_z"));
+        let mut n = 0;
+        for l in lines.filter(|l| !l.trim().is_empty()) {
+            let f: Vec<&str> = l.split(',').collect();
+            if f[sample] != "land" {
+                continue;
+            }
+            let v = |i: usize| f[i].parse::<f32>().unwrap();
+            let q = [v(qx), v(qx + 1), v(qx + 2), v(qx + 3)];
+            let nq = q.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let m = qm(q.map(|x| x / nq));
+            let fwd = m.x_axis;
+            let dyaw = (fwd.y.atan2(fwd.x).to_degrees() - v(yaw) + 540.0).rem_euclid(360.0) - 180.0;
+            assert!(dyaw.abs() < 0.5, "yaw {} vs {}", fwd.y.atan2(fwd.x).to_degrees(), v(yaw));
+            assert!((fwd.z.clamp(-1.0, 1.0).asin().to_degrees() - v(pitch)).abs() < 0.5, "pitch {fwd:?} vs {}", v(pitch));
+            assert!((m.z_axis.z - v(upz)).abs() < 0.01, "up_z {} vs {}", m.z_axis.z, v(upz));
+            n += 1;
+        }
+        assert_eq!(n, 1488);
+    }
+
+    fn drill_ticks(from: u64, to: u64, f: impl Fn(u64) -> (bool, bool, bool)) -> Vec<DrillTick> {
+        (from..=to)
+            .map(|t| {
+                let (has_flipped, is_jumping, on_floor) = f(t);
+                DrillTick { tick: t, has_flipped, is_jumping, on_floor }
+            })
+            .collect()
+    }
+
+    /// Feeds one car's ticks to a drill, 4 ticks per decision; returns the decision index and tick the drill stopped at.
+    fn drill_run(t: &[DrillTick]) -> Option<(usize, u64, DrillStop)> {
+        let mut m = LinkDrillMon::new(3.0, 1);
+        for (k, d) in t.chunks(4).enumerate() {
+            if let Some(s) = m.step(&[d.to_vec()]) {
+                return Some((k, d.last().unwrap().tick, s));
+            }
+        }
+        None
+    }
+
+    /// V2k-e rev 4 drill end rules: a plain jump 9 ticks after the spawn touchdown ends the drill on its landing (ReJump); a car parked
+    /// on its spawn stalls at 72 ticks; a jump followed by a dodge (hop dash) and a jump 30 ticks after the touchdown are fine; a dodge
+    /// clears the stall clock until the next touchdown; `timeout_s` 3 = 360 ticks of decisions.
+    #[test]
+    fn link_drill_end_rules() {
+        let rejump = drill_ticks(1, 60, |t| (false, (10..=20).contains(&t), !(10..=30).contains(&t)));
+        assert!(matches!(drill_run(&rejump), Some((_, 31..=32, DrillStop::ReJump))), "{:?}", drill_run(&rejump));
+        let parked = drill_ticks(1, 100, |_| (false, false, true));
+        assert!(matches!(drill_run(&parked), Some((_, 72, DrillStop::Stall))), "{:?}", drill_run(&parked));
+        let hop_dash = drill_ticks(1, 100, |t| (t >= 14, (10..=13).contains(&t), !(10..=40).contains(&t)));
+        assert_eq!(drill_run(&hop_dash), None);
+        let late_jump = drill_ticks(1, 70, |t| (false, (31..=40).contains(&t), !(31..=50).contains(&t)));
+        assert_eq!(drill_run(&late_jump), None, "jump 31 ticks after the spawn touchdown");
+        let dodge_then_park = drill_ticks(1, 200, |t| (t >= 50, false, !(50..=80).contains(&t)));
+        assert!(matches!(drill_run(&dodge_then_park), Some((_, 153..=156, DrillStop::Stall))), "{:?}", drill_run(&dodge_then_park));
+        let mut m = LinkDrillMon::new(3.0, 2);
+        let steps = (3.0 * TICKS_PER_SECOND / f64::from(TICK_SKIP)).round() as usize;
+        for _ in 0..steps - 1 {
+            m.step(&[Vec::new(), Vec::new()]);
+        }
+        assert!(!m.timed_out() && m.cars() == 2);
+        m.step(&[Vec::new(), Vec::new()]);
+        assert!(m.timed_out() && m.stop().is_none());
+        assert_eq!(steps, if TICK_SKIP == 4 { 90 } else { 45 });
+    }
 
     #[test]
     fn link_seeds_load_rocked_with_flags_clear() {

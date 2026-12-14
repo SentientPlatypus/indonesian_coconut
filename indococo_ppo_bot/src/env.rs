@@ -54,6 +54,8 @@ pub struct SharedInfo {
     v2e_events: crate::rewards::chain_dash::ChainDashTracker,
     /// V2g: the running `galactus_drill` episode (playback / port, pay, end; `crate::galactus_drill`).
     drill: Option<crate::galactus_drill::DrillEp>,
+    /// V2k-e rev 4: the running `chain_link_drill` episode's end rules (`crate::chain_seed::LinkDrillMon`); None otherwise.
+    link_drill: Option<crate::chain_seed::LinkDrillMon>,
     /// V2i: teacher-snapshot capture state (src/distill.rs; idle unless [distill] is on).
     #[cfg(feature = "train")]
     distill: crate::distill::CaptureState,
@@ -82,6 +84,7 @@ impl From<u64> for SharedInfo {
             v2e: crate::v2e::V2eStep::default(),
             v2e_events: crate::rewards::chain_dash::ChainDashTracker::default(),
             drill: None,
+            link_drill: None,
             #[cfg(feature = "train")]
             distill: crate::distill::CaptureState::default(),
         }
@@ -337,6 +340,11 @@ impl SetterLog for SharedInfo {
         }
         self.report_drill();
         self.drill = None;
+        if let Some(m) = self.link_drill.take() {
+            let stop = m.stop();
+            self.metrics["LinkDrill/rejump end share"] += AvgTracker::from(stop == Some(crate::chain_seed::DrillStop::ReJump));
+            self.metrics["LinkDrill/stall end share"] += AvgTracker::from(stop == Some(crate::chain_seed::DrillStop::Stall));
+        }
         self.setter = chosen;
         #[cfg(feature = "train")]
         {
@@ -350,6 +358,10 @@ impl SetterLog for SharedInfo {
 
     fn start_drill(&mut self, ep: crate::galactus_drill::DrillEp) {
         self.drill = Some(ep);
+    }
+
+    fn start_link_drill(&mut self, timeout_s: f32, cars: usize) {
+        self.link_drill = Some(crate::chain_seed::LinkDrillMon::new(timeout_s, cars));
     }
 
     fn record_opponent_mix(&mut self, opp: Option<&str>, chosen: &'static str) {
@@ -437,6 +449,33 @@ impl SharedInfo {
     pub fn drill_timed_out(&self) -> bool {
         self.drill.as_ref().is_some_and(crate::galactus_drill::DrillEp::timed_out)
     }
+    /// V2k-e rev 4: feeds this decision to the running link drill (V2e trace ticks of the seeded cars, or the decision-end state
+    /// without a trace) and says whether its end rules stopped it (terminal). Always false outside a `chain_link_drill` episode.
+    pub fn link_drill_end(&mut self, gs: &GameState) -> bool {
+        let v2e = &self.v2e;
+        let Some(m) = self.link_drill.as_mut() else { return false };
+        let ticks: Vec<Vec<crate::chain_seed::DrillTick>> = (0..m.cars().min(gs.cars.len()))
+            .map(|i| {
+                let t = crate::rewards::chain_dash::samples_from_trace(v2e, i, gs.tick_count);
+                // shortcut: without a V2e trace only the decision-end state is seen (a jump + land inside one decision is missed); every
+                // training build has the trace, so upgrade only if the drill runs on a build without it.
+                if t.is_empty() {
+                    let c = &gs.cars[i].1;
+                    vec![crate::chain_seed::DrillTick { tick: gs.tick_count, has_flipped: c.has_flipped, is_jumping: c.is_jumping, on_floor: c.is_on_ground() }]
+                } else {
+                    t.iter()
+                        .map(|s| crate::chain_seed::DrillTick { tick: s.tick, has_flipped: s.has_flipped, is_jumping: s.is_jumping, on_floor: s.on_floor })
+                        .collect()
+                }
+            })
+            .collect();
+        m.step(&ticks).is_some()
+    }
+    /// V2k-e rev 4: the running link drill reached its `timeout_s` (truncation).
+    #[must_use]
+    pub fn link_drill_timed_out(&self) -> bool {
+        self.link_drill.as_ref().is_some_and(crate::chain_seed::LinkDrillMon::timed_out)
+    }
     /// The running drill episode (tests / eval).
     #[must_use]
     pub fn drill(&self) -> Option<&crate::galactus_drill::DrillEp> {
@@ -506,8 +545,9 @@ pub struct DrillEnd;
 
 impl rlgymppo_utils::rlgym::Terminal<SharedInfo> for DrillEnd {
     fn reset(&mut self, _initial_state: &GameState, _shared_info: &mut SharedInfo) {}
-    fn is_terminal(&mut self, _state: &GameState, shared_info: &mut SharedInfo) -> bool {
-        shared_info.drill_terminal()
+    fn is_terminal(&mut self, state: &GameState, shared_info: &mut SharedInfo) -> bool {
+        // V2k-e rev 4: or a chain_link_drill end rule (plain re-jump / 0.60 s stall)
+        shared_info.drill_terminal() || shared_info.link_drill_end(state)
     }
 }
 
@@ -522,7 +562,7 @@ impl rlgymppo_utils::rlgym::Truncate<SharedInfo> for BotTruncate {
     fn should_truncate(&mut self, state: &GameState, shared_info: &mut SharedInfo) -> bool {
         // Both run every step (the no-touch counter must see every state).
         let no_touch = rlgymppo_utils::rlgym::Truncate::<SharedInfo>::should_truncate(&mut self.0, state, shared_info);
-        no_touch || shared_info.drill_timed_out()
+        no_touch || shared_info.drill_timed_out() || shared_info.link_drill_timed_out()
     }
 }
 
@@ -679,6 +719,75 @@ mod tests {
 
     use crate::rewards::RewardConfig;
     use crate::setters::default_mix;
+
+    /// A `GameState` of `env`'s arena at `tick` (no boost pads / events: the link drill reads only the cars).
+    fn gs_at(env: &super::BotEnv, tick: u64) -> rlgymppo_utils::rlgym::GameState {
+        rlgymppo_utils::rlgym::GameState {
+            game_mode: rlgymppo_utils::rlgym::rocketsim::GameMode::Soccar,
+            tick_count: tick,
+            ball: *env.arena.get_ball_state(),
+            cars: (0..env.arena.num_cars())
+                .map(|i| {
+                    let (a, b) = env.arena.get_car_info_and_state(i);
+                    (*a, *b)
+                })
+                .collect(),
+            boost_pads: Vec::new(),
+            events: Vec::new(),
+        }
+    }
+
+    /// V2k-e rev 4: the link-drill end rules run only in `chain_link_drill` episodes: after a `chain_seed` (or any other) setter
+    /// a parked car never ends the episode; after `start_link_drill` the same parked car stalls 72 ticks after its spawn, and the
+    /// next episode's `record_setter` clears the drill.
+    #[test]
+    fn link_drill_rules_only_in_drill_episodes() {
+        use crate::setters::SetterLog;
+        init(concat!(env!("CARGO_MANIFEST_DIR"), "/../collision_meshes"), true).expect("collision meshes");
+        let mut env = create_env_sized(&RewardConfig::default(), &default_mix(), 1);
+        env.arena.reset_to_random_kickoff(Some(0));
+        for _ in 0..60 {
+            env.arena.step_tick();
+        }
+        assert!(env.arena.get_car_state(0).is_on_ground());
+        let mut si = super::SharedInfo::from(7u64);
+        si.record_setter("chain_seed", &["chain_seed"]);
+        assert!((1..=200).all(|k| !si.link_drill_end(&gs_at(&env, k * 4)) && !si.link_drill_timed_out()), "normal play unaffected");
+        si.start_link_drill(3.0, 2);
+        let stop = (1..=200).find(|&k| si.link_drill_end(&gs_at(&env, k * 4)));
+        assert_eq!(stop, Some(19), "spawn touchdown at tick 3, stall at tick 76 (>= 72 later)");
+        assert_eq!(si.link_drill.as_ref().and_then(crate::chain_seed::LinkDrillMon::stop), Some(crate::chain_seed::DrillStop::Stall));
+        si.record_setter("kickoff", &["kickoff"]);
+        assert!(si.link_drill.is_none() && !si.link_drill_end(&gs_at(&env, 1000)));
+    }
+
+    /// V2k-e rev 4: the drill setter spawns cars 0 / 1 AS-IS in a Titan `land` row (z, speed and up.z of one seed, heading at the
+    /// ball) and starts the drill; `chain_seed` with the same seed pool starts none.
+    #[test]
+    fn link_drill_setter_spawns_seed_as_is() {
+        use rlgymppo_utils::rlgym::StateSetter;
+        init(concat!(env!("CARGO_MANIFEST_DIR"), "/../collision_meshes"), true).expect("collision meshes");
+        let mut env = create_env_sized(&RewardConfig::default(), &default_mix(), 1);
+        let mut si = super::SharedInfo::from(11u64);
+        let mut drill = crate::chain_seed::ChainSeed { slow_below: 1800.0, slow_weight: 3.0, timeout_s: 3.0, ..Default::default() };
+        drill.apply(&mut env.arena, &mut si);
+        assert!(si.link_drill.as_ref().is_some_and(|m| m.cars() == 2));
+        let ball = env.arena.get_ball_state().pos;
+        for i in 0..2 {
+            let c = env.arena.get_car_state(i);
+            let v = c.phys.vel.truncate().length();
+            let hit = crate::chain_seed::link_seeds().iter().filter(|s| !s.pre).any(|s| {
+                (s.z - c.phys.pos.z).abs() < 1e-3 && (s.vel.truncate().length() - v).abs() < 1e-2 && (s.vel.z - c.phys.vel.z).abs() < 1e-2
+            });
+            assert!(hit, "car {i}: z {} v {v} is a land seed as-is", c.phys.pos.z);
+            let to_ball = (ball - c.phys.pos).truncate().normalize();
+            assert!(c.phys.vel.truncate().normalize().dot(to_ball) > 0.999, "car {i} heads at the ball");
+            assert!(!c.has_flipped && !c.has_jumped);
+        }
+        let mut si2 = super::SharedInfo::from(11u64);
+        crate::chain_seed::ChainSeed::default().apply(&mut env.arena, &mut si2);
+        assert!(si2.link_drill.is_none());
+    }
 
     #[cfg(feature = "train")]
     mod dash_rules {

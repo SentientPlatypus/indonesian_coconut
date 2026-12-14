@@ -217,6 +217,9 @@ pub enum SetterKind {
     GalactusDrill(crate::galactus_drill::GalactusDrill),
     /// V2g: a car that just landed a Titan dash, pre-armed for the next link (`crate::chain_seed`).
     ChainSeed(crate::chain_seed::ChainSeed),
+    /// V2k-e rev 4: the Titan seeded link drill (`chain_seed` with `timeout_s` / speed weights; its own label so
+    /// `setter_scale.chain_link_drill`, the chain tracker's pre-armed entry and the drill end rules apply only to it).
+    ChainLinkDrill(crate::chain_seed::ChainSeed),
 }
 
 impl SetterKind {
@@ -254,6 +257,7 @@ impl SetterKind {
             Self::AirDribbleRoof(_) => "air_dribble_roof",
             Self::GalactusDrill(_) => "galactus_drill",
             Self::ChainSeed(_) => "chain_seed",
+            Self::ChainLinkDrill(_) => crate::chain_seed::LINK_DRILL,
         }
     }
 
@@ -276,7 +280,8 @@ impl SetterKind {
             | Self::TwoVOne(_)
             | Self::AirDribbleRoof(_)
             | Self::GalactusDrill(_)
-            | Self::ChainSeed(_) => true,
+            | Self::ChainSeed(_)
+            | Self::ChainLinkDrill(_) => true,
             _ => false,
         }
     }
@@ -316,6 +321,9 @@ pub trait SetterLog {
     fn record_opponent_mix(&mut self, _opp: Option<&str>, _chosen: &'static str) {}
     /// V2g: a `galactus_drill` episode started (`crate::galactus_drill`). Default: ignored (no playback, no pay).
     fn start_drill(&mut self, _ep: crate::galactus_drill::DrillEp) {}
+    /// V2k-e rev 4: a `chain_link_drill` episode of `timeout_s` seconds started with cars 0 .. `cars` seeded
+    /// (`crate::chain_seed::LinkDrillMon`). Default: ignored.
+    fn start_link_drill(&mut self, _timeout_s: f32, _cars: usize) {}
 }
 
 /// The weighted setter mix. Entries with weight 0 are dropped.
@@ -553,7 +561,7 @@ impl SetterKind {
                 let _ = crate::galactus_drill::bank(&s.set, s.dir.as_deref());
                 Box::new(s.clone())
             }
-            Self::ChainSeed(ref s) => Box::new(s.clone()),
+            Self::ChainSeed(ref s) | Self::ChainLinkDrill(ref s) => Box::new(s.clone()),
         }
     }
 }
@@ -3309,13 +3317,39 @@ mod snapshot_format_tests {
         assert_eq!(d.replace("rewards_v2kd_ts4.toml", "rewards_v2kc_ts4.toml"), c, "identical but the reward file");
         assert!(d.contains("reward_config = \"/tmp/r/rewards_v2kd_ts4.toml\"") && d.contains("critic_warmup_steps = 0"));
     }
-    /// V2k-e train template: train_v2kd_ts4 with only the reward file and keep_checkpoints 3 -> 10.
+    /// V2k-e train template: train_v2kd_ts4 with only the reward file, keep_checkpoints 3 -> 10 and (rev 4) the Titan link drill entry,
+    /// 12% of the self-play / vs-past / 3v3 vs-TM13 mixes (taken proportionally from every other entry), ~10.7-12.6% elsewhere.
     #[test]
     fn v2ke_ts4_train_template_mix() {
         let body = |f: &str| f.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>().join("\n");
-        let e = body(include_str!("../experiments/train_v2ke_ts4.toml"));
+        let raw = include_str!("../experiments/train_v2ke_ts4.toml");
+        let e = body(raw);
         let d = body(include_str!("../experiments/train_v2kd_ts4.toml"));
-        assert_eq!(e.replace("rewards_v2ke_ts4.toml", "rewards_v2kd_ts4.toml").replace("keep_checkpoints = 10", "keep_checkpoints = 3"), d);
+        let start = e.find("[[state_setters]]\nkind = \"chain_link_drill\"").expect("drill entry");
+        let end = start + e[start..].find("timeout_s = 3.0\n").expect("drill entry end") + "timeout_s = 3.0\n".len();
+        let rest = format!("{}{}", &e[..start], &e[end..]);
+        assert_eq!(rest.replace("rewards_v2ke_ts4.toml", "rewards_v2kd_ts4.toml").replace("keep_checkpoints = 10", "keep_checkpoints = 3"), d);
         assert!(e.contains("keep_checkpoints = 10") && e.contains("critic_warmup_steps = 0"));
+        #[derive(Deserialize)]
+        struct Mix {
+            state_setters: Vec<WeightedSetter>,
+        }
+        let mix: Mix = toml::from_str(raw).expect("parse");
+        let drill: Vec<&WeightedSetter> = mix.state_setters.iter().filter(|s| s.kind.label() == crate::chain_seed::LINK_DRILL).collect();
+        assert_eq!(drill.len(), 1);
+        let SetterKind::ChainLinkDrill(s) = &drill[0].kind else { panic!("{:?}", drill[0].kind) };
+        assert_eq!((s.slow_below, s.slow_weight, s.timeout_s, s.press_roll, s.roll_shift_deg), (1800.0, 3.0, 3.0, None, 0.0));
+        let share = |pt: usize, opp: Option<&str>| {
+            let tot: f32 = mix.state_setters.iter().map(|w| w.effective_weight(pt, opp)).sum();
+            drill[0].effective_weight(pt, opp) / tot
+        };
+        for (pt, opp) in [(1, None), (2, None), (3, None), (1, Some("past")), (3, Some("past")), (3, Some("TM13")), (3, Some("TM3_final"))] {
+            assert!((share(pt, opp) - 0.12).abs() < 5e-4, "{pt} {opp:?}: {}", share(pt, opp));
+        }
+        for pt in 1..=3 {
+            for opp in [None, Some("past"), Some("TM13"), Some("TM3_final"), Some("galactus")] {
+                assert!((0.10..0.13).contains(&share(pt, opp)), "{pt} {opp:?}: {}", share(pt, opp));
+            }
+        }
     }
 }

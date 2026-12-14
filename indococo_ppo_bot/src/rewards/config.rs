@@ -1760,12 +1760,35 @@ mod extends_tests {
         assert_eq!((p.v2j_min_gain, p.v2j_escape_speed, p.v2kd_hop_of_dodge_base, p.v2k_hop_link_mult), (200.0, 2000.0, false, 0.1));
         assert_eq!((p.v2e_reg_target, p.v2e_reg_hard), (0.015, 0.03));
         assert!(!dp.v2ke_link_gain_only && dp.v2ke_share_cap == 0.0, "v2kd_ts4 behaves as before");
+        // rev 4: deferred entry pay, flip-cancel guard, quick re-dodge x1.5 at <= 20 ticks to x1 at 40
+        assert_eq!((p.v2ke_defer_entry_pay, p.v2ke_cancel_guard), (true, true));
+        assert_eq!((p.v2ke_quick_mult, p.v2ke_quick_full_ticks, p.v2ke_quick_zero_ticks), (1.5, 20.0, 40.0));
+        assert!(!dp.v2ke_defer_entry_pay && !dp.v2ke_cancel_guard && dp.v2ke_quick_mult == 1.0);
+        // rev 4 drill: every weighted term but chain_dash is x0 in chain_link_drill episodes (build() rejects unknown / unweighted keys)
+        let weighted: Vec<String> = serde_json::to_value(&e.weights)
+            .expect("weights")
+            .as_object()
+            .expect("table")
+            .iter()
+            .filter(|(_, v)| v.as_f64().is_some_and(|x| x != 0.0))
+            .map(|(k, _)| k.clone())
+            .collect();
+        let drill = &e.setter_scale["chain_link_drill"];
+        assert!(weighted.iter().any(|k| k == "chain_dash") && !drill.contains_key("chain_dash"), "chain_dash stays x1");
+        for k in weighted.iter().filter(|k| *k != "chain_dash") {
+            assert_eq!(drill.get(k), Some(&0.0), "{k} must be zeroed in the drill");
+        }
+        assert_eq!(drill.len(), weighted.len() - 1);
+        assert_eq!(e.setter_scale["galactus_drill"], d.setter_scale["galactus_drill"]);
         let same = super::ChainDashParams {
             v2kc_dodge_link_mult: 12.0,
             v2kd_link_ramp_step: 0.5,
             v2kd_link_ramp_cap: 3.0,
             v2ke_link_gain_only: false,
             v2ke_share_cap: 0.0,
+            v2ke_defer_entry_pay: false,
+            v2ke_cancel_guard: false,
+            v2ke_quick_mult: 1.0,
             ..p.clone()
         };
         assert_eq!(&same, dp, "guards, pose gates, window and the other bonuses unchanged");

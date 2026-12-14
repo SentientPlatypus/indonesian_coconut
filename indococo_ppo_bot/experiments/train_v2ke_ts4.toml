@@ -1,6 +1,7 @@
 # V2k-e (TS4, from the V2k-c checkpoint V2k-d started from, v2kc_ts4/checkpoints/1797221072 (76,763.9M) incl. optimizer states; Emmett's
 # restart spec 2026-12-14; STAGED, Gene has not approved the restart) = train_v2kd_ts4.toml with:
 #  - rewards v2ke_ts4.toml (link base 4.0, ramp 1 + 0.25 (k-1) capped 2x, links paid only on dv_xy >= 200, 2.5% chain share limiter).
+#  - rev 4: Titan seeded link drill (chain_link_drill, 12% of self-play, taken proportionally from the existing mix; see its entry).
 #  - keep_checkpoints 3 -> 10 (one save = 182M on EC2 (actor 31M, critic 31M, two Adam states 61M each), 10 = ~1.8G vs 34G free on
 #    /opt/dlami/nvme on 2026-12-14; V2k-d's 3 had already pruned 76,814M when it was needed for the rollback).
 #  - everything else identical (no critic warm-up, 4000 x 300k steps from the resume point, gamma 0.9975, entropy 0.008, LR / schedule, save_every 50M).
@@ -207,6 +208,23 @@ ball_dist = [1500.0, 3500.0]
 boost = [0.0, 50.0]
 press_roll = [12.0, 26.0]
 roll_shift_deg = 8.0
+# V2k-e rev 4 Titan seeded link drill: cars 0 / 1 spawn AS-IS in a Titan link land row (assets/chain_seed/titan_link_seeds.csv, compiled
+# in: first floor-pose frame after a dash, tilted, at the seed's speed / spin; no press roll, no step back), aimed at the ball from
+# 1500-3500 uu, boost 0-50, rows under 1800 uu/s drawn 3x as often. The chain tracker starts each spawn as an already landed entry
+# (ready for link 1, start speed = seed speed). 3 s episodes (truncated), reward = chain_dash only (rewards [setter_scale.chain_link_drill]);
+# ends early (terminal, no reward term) on a plain re-jump within 24 ticks of a touchdown or 72 ticks after a touchdown with no dodge.
+# Weights = 12% of every 1v1 / 3v3 total (self-play 1.084 -> 0.1478; vs past 1.154 -> 0.1574; vs TM13 / TM3_final 3v3 1.224 -> 0.1669) and 2v2
+# self-play (1.024 -> 0.1396); the other opponent contexts land at ~10.7-12.6%.
+[[state_setters]]
+kind = "chain_link_drill"
+weight = 0.1478
+mode_weights = { "2" = 0.1396 }
+opp_weights = { past = 0.1574, TM13 = 0.1669, TM3_final = 0.1669 }
+ball_dist = [1500.0, 3500.0]
+boost = [0.0, 50.0]
+slow_below = 1800.0
+slow_weight = 3.0
+timeout_s = 3.0
 # V2g Galactus defence drills (frozen-opponent rollouts only). musty: Chiefs' -1.0 / -1.5 s seeds (V2e#5 excluded),
 # spots 30 / 40 / 30 actual / ready / failure (defaults). double_tap: true double taps half the draws, reads off our
 # backboard the other half; the backboard_read spot +-300 uu.
