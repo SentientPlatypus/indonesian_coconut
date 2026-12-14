@@ -735,6 +735,8 @@ impl RewardConfig {
                 crate::v2e::set_chain_reg_params(self.chain_dash.v2e_reg_target, self.chain_dash.v2e_reg_hard);
                 super::chain_dash::set_tick_metric_guards(&self.chain_dash);
                 super::chain_dash::set_share_limiter_cap(self.chain_dash.v2ke_share_cap);
+                let f = self.chain_dash.v2ke_entry_pay_now_frac;
+                assert!((0.0..=1.0).contains(&f), "chain_dash v2ke_entry_pay_now_frac must be in [0, 1], got {f}");
                 Box::new(ChainDash::new(self.chain_dash.clone()))
             }),
             ("boost_waste", w.boost_waste, Box::new(BoostWaste::new(self.boost_waste.clone()))),
@@ -1764,6 +1766,8 @@ mod extends_tests {
         assert_eq!((p.v2ke_defer_entry_pay, p.v2ke_cancel_guard), (true, true));
         assert_eq!((p.v2ke_quick_mult, p.v2ke_quick_full_ticks, p.v2ke_quick_zero_ticks), (1.5, 20.0, 40.0));
         assert!(!dp.v2ke_defer_entry_pay && !dp.v2ke_cancel_guard && dp.v2ke_quick_mult == 1.0);
+        // rev 5: 30% of the entry pay now, 70% held for the first paid link
+        assert_eq!((p.v2ke_entry_pay_now_frac, dp.v2ke_entry_pay_now_frac), (0.3, 0.0));
         // rev 4 drill: every weighted term but chain_dash is x0 in chain_link_drill episodes (build() rejects unknown / unweighted keys)
         let weighted: Vec<String> = serde_json::to_value(&e.weights)
             .expect("weights")
@@ -1787,6 +1791,7 @@ mod extends_tests {
             v2ke_link_gain_only: false,
             v2ke_share_cap: 0.0,
             v2ke_defer_entry_pay: false,
+            v2ke_entry_pay_now_frac: 0.0,
             v2ke_cancel_guard: false,
             v2ke_quick_mult: 1.0,
             ..p.clone()

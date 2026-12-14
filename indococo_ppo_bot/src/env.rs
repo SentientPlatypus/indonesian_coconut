@@ -344,6 +344,13 @@ impl SetterLog for SharedInfo {
             let stop = m.stop();
             self.metrics["LinkDrill/rejump end share"] += AvgTracker::from(stop == Some(crate::chain_seed::DrillStop::ReJump));
             self.metrics["LinkDrill/stall end share"] += AvgTracker::from(stop == Some(crate::chain_seed::DrillStop::Stall));
+            // V2k-e rev 5: drill length (decisions fed) and the share of seeded cars that stopped on their own stall rule
+            self.metrics["LinkDrill/episode decisions"] += AvgTracker::from(f64::from(m.steps()));
+            let cars = m.car_stops();
+            if !cars.is_empty() {
+                let stalled = cars.iter().filter(|s| **s == Some(crate::chain_seed::DrillStop::Stall)).count();
+                self.metrics["LinkDrill/car stall share"] += AvgTracker::from(stalled as f64 / cars.len() as f64);
+            }
         }
         self.setter = chosen;
         #[cfg(feature = "train")]

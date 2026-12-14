@@ -367,6 +367,29 @@ and to `train_v2ke_ts4.toml` the `chain_link_drill` setter entry. All new params
   `env link_drill_rules_only_in_drill_episodes`, `link_drill_setter_spawns_seed_as_is`; `rewards::combined link_drill_setter_scale_keeps_only_chain_dash`;
   `rewards::config v2ke_ts4_reward_template` and `setters v2ke_ts4_train_template_mix` (updated).
 
+**V2k-e rev 5 (STAGED, not launched; Emmett's review 2026-12-14 after V2k-e's first ~800M showed `RewardShare/chain_dash` ~0.0002 and ~99.7% of held entries dropped,
+plus every drill episode ending at the 72-tick stall).** Same files; adds `v2ke_entry_pay_now_frac = 0.3` to `v2ke_ts4.toml`; the drill change is code only.
+- **Partial immediate entry pay** (`v2ke_entry_pay_now_frac`, default 0.0 = rev 4 bit for bit; ignored when `v2ke_defer_entry_pay` is false; must be in [0, 1], asserted where
+  chain_dash is built in `rewards/config.rs`). Data path in `step_v2e`: at a chain start's entry touchdown (lone-wavedash block, chain open) `frac x w` goes to `pay.wavedash`
+  at once and `w - frac x w` to `V2eChain.held_wd`; when the entry's tilt window closes (`v2kb_close_tilt`, same chain still open and holding) `frac x amt` goes to
+  `pay.entry_tilt` and the rest to `held_tilt`. The first PAID link releases the held part exactly as rev 4; any chain end drops only the held part. So with 0.3 a start
+  pays 30% of its rev 3 entry pay at the start and 70% on its first paid link, and a start that never links pays exactly 30%. A wavedash that opens no chain
+  (start >= `v2e_chain_start_max`) still pays 0. shortcut: a chain ending inside the +-2 tick tilt window also loses the tilt's now-part (rev 4 gating kept).
+- **Metrics**: `V2h/entry pay deferred-dropped frac` now measures the HELD part by amount: |held dropped| / (|held dropped| + |held released|) (`ChainLog.entry_held_dropped` /
+  `entry_held_released`; the now-part and no-chain wavedashes are not in it; rev 4 logged counts). New `V2h/chain starts per car-min` = entry touchdowns that open a chain
+  (`ChainLog.chain_start_n`, counted with or without deferral) / cars x 30 decisions/s x 60, averaged over every step. Guardrail (Emmett): if it climbs vs V2k-c while
+  `V2h/links per chain` stays flat, set the frac back to 0.0. V2k-c never logged it; compare against V2k-c's `Events/Wavedashes (tick) per min @nvn` minus
+  `Events/Chain dashes (tick) per min @nvn` (non-link wavedash landings, the closest V2k-c series) or against V2k-e rev 5's own first 50M. shortcut: includes drill /
+  chain_seed steps.
+- **Per-car link-drill stops** (`src/chain_seed.rs` `LinkDrillMon`): each `DrillCar` now has its own sticky `stop` (re-jump within 24 ticks of a touchdown, or 72 ticks after a
+  touchdown with no dodge); the episode ends only once EVERY seeded car has stopped (or at the 3 s timeout), and its recorded reason is car 0's. Rev 4 ended the episode at the
+  first car's stop, so a frozen opponent / non-chaining car 1 ended every drill at ~72 ticks before car 0 could link. New `car_stops()` / `steps()` feed
+  `SharedInfo::record_setter`: `LinkDrill/episode decisions` (decisions fed before the end) and `LinkDrill/car stall share` (seeded cars stopped by their own stall rule / cars),
+  next to the existing end-reason shares.
+- **Tests**: `rewards::chain_dash v2ke5_entry_30_now_70_on_first_paid_link`, `v2ke5_start_without_link_pays_exactly_30`, `v2ke5_frac0_is_rev4_and_ignored_without_defer`
+  (the rev 4 `v2ke_defer_*` tests still pin rev 4 at the default 0.0); `chain_seed link_drill_end_rules` (+ 2-car case: car 1 parked, car 0 dodged at 50, episode ends only at
+  car 0's own stall, tick 153-156); `rewards::config v2ke_ts4_reward_template` (frac 0.3, v2kd_ts4 0.0).
+
 **V2k-c (entry tilt x2, dodge-only links x2, alternating x1.5, escape-clause hold guard; Emmett's spec after the V2k-b pay-share audit, Gene approved the swap, 2026-12-13, hot restart from v2kb_ts4).**
 Rewards `experiments/v2kc_ts4.toml` (extends `v2kb_ts4.toml`), train template `experiments/train_v2kc_ts4.toml` (= `train_v2kb_ts4.toml` with only the reward file changed),
 launcher `experiments/v2kc_ts4_launch.sh` (run dir `/opt/dlami/nvme/v2/v2kc_ts4` symlinked at `~/ippo_runs/v2kc_ts4`, tmux `v2kc_ts4`, `START_CK` = newest numeric

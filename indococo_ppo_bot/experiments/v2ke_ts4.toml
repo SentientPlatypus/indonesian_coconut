@@ -28,6 +28,12 @@
 #  - quick re-dodge: a PAID link whose dodge comes <= 20 ticks after the previous touchdown pays x1.5, tapering linearly to x1 at 40
 #    ticks; ramp x quick capped at v2kd_link_ramp_cap (2.0); unpaid links stay 0; still under the share limiter. V2h/link quick mult mean.
 #  - [setter_scale.chain_link_drill]: the Titan link drill (train_v2ke_ts4.toml) pays only chain_dash (every other weighted term x0).
+# Rev 5 (Emmett's review 2026-12-14 after V2k-e's first ~800M: chain share ~0.0002, ~99.7% of held entries dropped; STAGED, not launched):
+#  - v2ke_entry_pay_now_frac 0.3: a chain start pays 30% of its whole entry pay (wavedash + entry tilt) at once; the other 70% is held and
+#    released on the first PAID link exactly as rev 4; a chain end drops only the held 70%. V2h/entry pay deferred-dropped frac now
+#    measures the held part (|dropped| / (|dropped| + |released|)). Guardrail: if V2h/chain starts per car-min climbs vs V2k-c while
+#    V2h/links per chain stays flat, set it back to 0.0 (= rev 4).
+#  - per-car link-drill stops (src/chain_seed.rs): code only, no config.
 extends = "v2kd_ts4.toml"
 
 [chain_dash]
@@ -38,6 +44,7 @@ v2ke_link_gain_only = true
 v2ke_share_cap = 0.02
 v2ke_hold_link_mult = 0.0  # hold tier OFF until the step-up (then 0.25)
 v2ke_defer_entry_pay = true
+v2ke_entry_pay_now_frac = 0.3  # rev 5: 30% now, 70% on the first paid link (0.0 = rev 4)
 v2ke_cancel_guard = true
 v2ke_quick_mult = 1.5
 v2ke_quick_full_ticks = 20.0

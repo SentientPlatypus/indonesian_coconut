@@ -361,6 +361,8 @@ struct DrillCar {
     /// A dodge or jump since the last touchdown (so a settle onto 3+ wheels from the spawn pose is not a touchdown).
     acted: bool,
     rejump: bool,
+    /// This car's own end (sticky); the episode ends once every seeded car has one.
+    stop: Option<DrillStop>,
 }
 
 /// V2k-e rev 4 link-drill episode rules (Emmett 2026-12-14), only in `chain_link_drill` episodes (`SharedInfo` holds one from the
@@ -387,8 +389,8 @@ impl LinkDrillMon {
         self.steps += 1;
         for (d, ts) in self.cars.iter_mut().zip(ticks) {
             for s in ts {
-                if self.stop.is_some() {
-                    return self.stop;
+                if d.stop.is_some() {
+                    break;
                 }
                 if !d.started {
                     // the spawn (one tick before the first traced tick) is the touchdown the drill starts from
@@ -408,21 +410,38 @@ impl LinkDrillMon {
                 }
                 if s.on_floor && !d.prev_floor && d.acted {
                     if d.rejump {
-                        self.stop = Some(DrillStop::ReJump);
+                        d.stop = Some(DrillStop::ReJump);
                     }
                     d.last_land = Some(s.tick);
                     d.acted = false;
                     d.rejump = false;
                 }
-                if self.stop.is_none() && d.last_land.is_some_and(|l| s.tick.saturating_sub(l) >= STALL_TICKS) {
-                    self.stop = Some(DrillStop::Stall);
+                if d.stop.is_none() && d.last_land.is_some_and(|l| s.tick.saturating_sub(l) >= STALL_TICKS) {
+                    d.stop = Some(DrillStop::Stall);
                 }
                 d.prev_floor = s.on_floor;
                 d.prev_jumping = s.is_jumping;
                 d.prev_flipped = s.has_flipped;
             }
         }
+        // one car's stall / re-jump no longer ends the other car's drill (a frozen opponent or a non-chaining teammate in car 1
+        // ended every episode at ~72 ticks); the episode's reason = car 0's
+        if self.stop.is_none() && !self.cars.is_empty() && self.cars.iter().all(|d| d.stop.is_some()) {
+            self.stop = self.cars[0].stop;
+        }
         self.stop
+    }
+
+    /// Per seeded car: its own end so far (metrics).
+    #[must_use]
+    pub fn car_stops(&self) -> Vec<Option<DrillStop>> {
+        self.cars.iter().map(|d| d.stop).collect()
+    }
+
+    /// Decisions fed so far (metrics: drill episode length).
+    #[must_use]
+    pub fn steps(&self) -> u32 {
+        self.steps
     }
 
     #[must_use]
@@ -541,6 +560,18 @@ mod tests {
         assert_eq!(drill_run(&late_jump), None, "jump 31 ticks after the spawn touchdown");
         let dodge_then_park = drill_ticks(1, 200, |t| (t >= 50, false, !(50..=80).contains(&t)));
         assert!(matches!(drill_run(&dodge_then_park), Some((_, 153..=156, DrillStop::Stall))), "{:?}", drill_run(&dodge_then_park));
+        // V2k-e rev 5 per-car stop: car 1 parked (stalls at 72), car 0 dodged at 50 and lands at 81: no episode end until car 0 also stalls (81 + 72)
+        let parked = drill_ticks(1, 200, |_| (false, false, true));
+        let mover = drill_ticks(1, 200, |t| (t >= 50, false, !(50..=80).contains(&t)));
+        let mut m = LinkDrillMon::new(3.0, 2);
+        let mut end = None;
+        for (k, (a, b)) in mover.chunks(4).zip(parked.chunks(4)).enumerate() {
+            if let Some(s) = m.step(&[a.to_vec(), b.to_vec()]) {
+                end = Some((k, a.last().unwrap().tick, s));
+                break;
+            }
+        }
+        assert!(matches!(end, Some((_, 153..=156, DrillStop::Stall))), "{end:?}");
         let mut m = LinkDrillMon::new(3.0, 2);
         let steps = (3.0 * TICKS_PER_SECOND / f64::from(TICK_SKIP)).round() as usize;
         for _ in 0..steps - 1 {
