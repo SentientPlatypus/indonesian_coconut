@@ -1,0 +1,21 @@
+# V2k-d (TS4; Emmett's per-link spec, Gene "uh yeah lets increase payouts per link", Indonesian Coconut 2026-12-13) = v2kc_ts4.toml with bigger
+# per-link pay instead of a reward-share target (share is a per-step average, so rare links cannot move it).
+#  - dodge-only link base: v2kc_dodge_link_mult 2.0 -> 12.0. Sized from V2k-c's last 50 iterations (76,78x-76,80xM): mean pay per link event
+#    (V2h/chain pay share link / mode-mix-weighted Events/Chain dashes (tick) per min) / mean pay per entry event (entry share / wavedashes
+#    (tick) per min) = 0.336 over all links; hop links are 33.5% of links and pay 0.1 x the unscaled base vs 2.0 for dodge-only links, so a
+#    dodge-only link pays ~1.466 x the average link = ~0.49 x a mean entry. 2.0 x 3 / 0.49 = 12.2 -> 12.0: one dodge-only first link (k = 1)
+#    pays ~3x one mean entry. shortcut: per-event pay from aggregate shares / tick-detector event rates (the reward logs no per-event pay),
+#    and hop / dodge-only links assumed to have the same unscaled base; measure per-event pay directly if the link share disagrees.
+#  - chain-length ramp (v2kd_link_ramp): dodge-only link k (k = 1 first link after the entry) pays (1 + 0.5 (k - 1)) x base, capped at 3x
+#    from the 5th link on. Link tilt x2.0 and alternating x1.5 multiply the ramped base.
+#  - hop links: 0.1 x the unramped dodge base (v2kd_hop_of_dodge_base), i.e. still 0.1 of a dodge-only first link; not ramped.
+#  - everything else V2k-c: entry tilt 2.0, alternating 1.5, escape-hold guard, all V2j pose / gap guards.
+# New logging: V2h/chain pay share total, V2h/links per chain, V2h/link k share 1..5+, V2h/mean link ramp mult.
+extends = "v2kc_ts4.toml"
+
+[chain_dash]
+v2kc_dodge_link_mult = 12.0
+v2kd_link_ramp = true
+v2kd_link_ramp_step = 0.5
+v2kd_link_ramp_cap = 3.0
+v2kd_hop_of_dodge_base = true

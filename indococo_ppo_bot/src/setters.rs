@@ -3297,4 +3297,16 @@ mod snapshot_format_tests {
         assert_eq!(c.replace("rewards_v2kc_ts4.toml", "rewards_v2kb_ts4.toml"), b, "identical but the reward file");
         assert!(c.contains("reward_config = \"/tmp/r/rewards_v2kc_ts4.toml\"") && c.contains("critic_warmup_steps = 0"));
     }
+
+    /// V2k-d TS4 train template: train_v2kc_ts4.toml with only the reward file changed.
+    #[test]
+    fn v2kd_ts4_train_template_mix() {
+        let text = |f: &str| f.replace("__RUN__/drill_bank", concat!(env!("CARGO_MANIFEST_DIR"), "/assets/galactus_drill")).replace("__RUN__", "/tmp/r");
+        let body = |f: &str| text(f).lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>().join("
+");
+        let d = body(include_str!("../experiments/train_v2kd_ts4.toml"));
+        let c = body(include_str!("../experiments/train_v2kc_ts4.toml"));
+        assert_eq!(d.replace("rewards_v2kd_ts4.toml", "rewards_v2kc_ts4.toml"), c, "identical but the reward file");
+        assert!(d.contains("reward_config = \"/tmp/r/rewards_v2kd_ts4.toml\"") && d.contains("critic_warmup_steps = 0"));
+    }
 }

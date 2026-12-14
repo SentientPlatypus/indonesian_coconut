@@ -344,11 +344,16 @@ impl<SI: SharedInfoReport + TickResets> Reward<SI> for CombinedReward {
         // (chain_seed vs the rest); the other values are rates averaged over the steps that count.
         for t in &self.terms {
             let mut pay_total = 0.0;
+            // V2k-d logging: total chain-dash share = entry + link + landing + link tilt + entry tilt + alt (every chain pay source)
+            let mut chain_total = 0.0;
             for (key, v, counts) in t.reward.extra_metrics() {
                 if let Some(src) = key.strip_prefix("pay ") {
                     if abs_total_pre > 0.0 {
                         let share = v * t.weight * t.reward.ramp_scale() / abs_total_pre;
                         pay_total += share;
+                        if matches!(src, "entry" | "link" | "landing" | "tilt" | "entry tilt" | "alt") {
+                            chain_total += share;
+                        }
                         report[format!("V2h/chain pay share {src}").as_str()] += AvgTracker::from(share as f32);
                     }
                 } else if counts {
@@ -356,6 +361,7 @@ impl<SI: SharedInfoReport + TickResets> Reward<SI> for CombinedReward {
                 }
             }
             if abs_total_pre > 0.0 && t.name == "chain_dash" {
+                report["V2h/chain pay share total"] += AvgTracker::from(chain_total as f32);
                 let seed = if setter == "chain_seed" { "chain_seed" } else { "other" };
                 report[format!("V2h/chain pay share @{seed}").as_str()] += AvgTracker::from(pay_total as f32);
             }

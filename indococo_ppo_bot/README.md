@@ -212,6 +212,32 @@ Data flow: RocketGPU tick -> per-tick V2e ring (now also `right_z`, `roll_rate`,
 - Known limits: roll / roll rate / slip are sampled at the touchdown tick (V2k-b reads roll / rate over +-2 ticks, below); `is_jumping` marks a hop only once the jump is in progress (a jump + dodge in the same tick is a
   rock dodge); the alternating bonus needs the previous touchdown in the same chain; the tilt bonus rides on the (small) lone-wavedash / link pay, so its absolute size is modest by design.
 
+**V2k-d (bigger per-link pay: dodge-only link base x12.0 so one dodge-only first link pays ~3x one mean entry, chain-length ramp; Emmett's per-link spec, Gene "uh yeah lets increase payouts per link", 2026-12-13, hot restart from v2kc_ts4).**
+Rewards `experiments/v2kd_ts4.toml` (extends `v2kc_ts4.toml`), train template `experiments/train_v2kd_ts4.toml` (= `train_v2kc_ts4.toml` with only the reward file changed),
+launcher `experiments/v2kd_ts4_launch.sh` (run dir `/opt/dlami/nvme/v2/v2kd_ts4` symlinked at `~/ippo_runs/v2kd_ts4`, tmux `v2kd_ts4`, `START_CK` = newest numeric
+`v2kc_ts4` checkpoint with actor, critic and optimizer states, its `policy_versions` copied in, binary `/opt/dlami/nvme/v2/ts4_v2kd_bin/indococo-train` from `v2kd_src` into `v2kd_tgt`).
+Rollback stays `v2kb_seed/1797194517`. Why per-link pay: the chain-dash share is a per-step average, and links are rare (~0.5/min), so raising the share needs paying lone tilted
+dashes more (the wrong habit); what matters for rare events is the size of each payout.
+- **Link base**: `v2kc_dodge_link_mult` 2.0 -> 12.0 (dodge-only links). Sizing from v2kc_ts4's last 50 iterations: mean link pay / mean entry pay per event =
+  (link share / link events per min) / (entry share / wavedash events per min) = 0.336 (shares `V2h/chain pay share link|entry`, events the mode-mix-weighted
+  `Events/Chain dashes|Wavedashes (tick) per min`, mix 1v1/2v2/3v3 = 0.20/0.35/0.45). Hop links were 33.5% of links and pay 0.1 x the unscaled base vs 2.0 for dodge-only,
+  so a dodge-only link pays ~1.466 x the average link = ~0.49 x a mean entry; 2.0 x 3 / 0.49 = 12.2, rounded to 12.0. shortcut: per-event pay inferred from aggregate shares and
+  tick-detector event rates (no per-event pay is logged), hop and dodge-only links assumed equal unscaled base; log per-event pay if the link share disagrees.
+- **Chain-length ramp** (`v2kd_link_ramp`, `v2kd_link_ramp_step` 0.5, `v2kd_link_ramp_cap` 3.0; `ChainDashParams::v2kd_ramp`): dodge-only link k (k = 1 = first link after the
+  entry, `pend_idx`) multiplies its net-gain base by min(3, 1 + 0.5 (k - 1)): 1, 1.5, 2, 2.5, 3, 3... The link tilt x2.0 and alternating x1.5 multiply the ramped base.
+  The flat V2f 2nd+ link bonus and V2h landing bonus are not ramped.
+- **Hop links**: `v2kd_hop_of_dodge_base` = true makes a hop link pay `v2k_hop_link_mult` 0.1 x the unramped dodge base (12.0), i.e. 0.1 of a dodge-only first link and never
+  ramped. Choice: "hop links x0.1" is kept as a ratio to the dodge-only link (as in V2k / V2k-b), so hop links now pay 1.2 x the unscaled base = 12 x their V2k-c pay
+  (V2k-c kept them at 0.1 x unscaled). Hop links are ~1/3 of links, so this is a real increase; revisit if hop links grow.
+- Unchanged from V2k-c: entry tilt 2.0, alternating 1.5, escape-hold guard, all V2j pose / gap guards. New params default off, so V2j..V2k-c configs are unchanged.
+- **New metrics**: `V2h/chain pay share total` (entry + link + landing + link tilt + entry tilt + alt, share of the step's |reward|), `V2h/links per chain` (links of the chains
+  that ended in the step / those chains, incl. chains with 0 links and links that later failed a guard), `V2h/link k share 1..4`, `V2h/link k share 5+` (settled links by index k),
+  `V2h/mean link ramp mult` (mean ramp of settled dodge-only links). The tracker logs them in its own `ChainLog`, reset per `step_v2e` call.
+- **Tests**: `rewards::chain_dash v2kd_*` (ramp schedule 1, 1.5, 2, 2.5, 3, 3; entry + 6 dodge-only links: link k pays 6 x ramp(k) x its V2k-c pay, tilt / alt likewise, entry
+  unchanged; hopped 2nd and 5th links pay 12 x their V2k-c pay; chain-end / link-index logging; defaults = V2k-c), `rewards::config v2kd_ts4_reward_template`,
+  `setters v2kd_ts4_train_template_mix`.
+- Known limits: links per chain counts 0-link chains, so it reads lower than links per *linked* chain; the per-event sizing is an estimate (see shortcut).
+
 **V2k-c (entry tilt x2, dodge-only links x2, alternating x1.5, escape-clause hold guard; Emmett's spec after the V2k-b pay-share audit, Gene approved the swap, 2026-12-13, hot restart from v2kb_ts4).**
 Rewards `experiments/v2kc_ts4.toml` (extends `v2kb_ts4.toml`), train template `experiments/train_v2kc_ts4.toml` (= `train_v2kb_ts4.toml` with only the reward file changed),
 launcher `experiments/v2kc_ts4_launch.sh` (run dir `/opt/dlami/nvme/v2/v2kc_ts4` symlinked at `~/ippo_runs/v2kc_ts4`, tmux `v2kc_ts4`, `START_CK` = newest numeric

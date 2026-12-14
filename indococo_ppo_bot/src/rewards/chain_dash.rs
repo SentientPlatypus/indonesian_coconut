@@ -147,6 +147,18 @@ pub struct ChainDashParams {
     /// clean floor touchdown - [`V2KC_HOLD_TOL`]. A failed hold is a failed V2j guard (no pay, the chain ends), so supersonic
     /// dash spam that bleeds speed cannot farm the bigger link pay. Gain-clause links are untouched. false = off (V2k-b).
     pub v2kc_escape_hold: bool,
+    /// V2k-d (Emmett 2026-12-13, Gene "uh yeah lets increase payouts per link"): chain-length ramp on dodge-only links. Link k
+    /// (k = 1 for the first link after the entry, `V2eChain.link_idx`) multiplies its net-gain base pay (the `v2kc_dodge_link_mult`
+    /// base, which the link tilt and alternating bonuses then multiply) by min(`v2kd_link_ramp_cap`, 1 + `v2kd_link_ramp_step` x
+    /// (k - 1)). Hop-interrupted links are not ramped (they pay `v2k_hop_link_mult` x the unramped dodge base when
+    /// `v2kd_hop_of_dodge_base`, else V2k-c's `v2k_hop_link_mult` x the unscaled base). The flat V2f 2nd+ link bonus and the V2h
+    /// landing bonus are not ramped. false = off (V2k-c).
+    pub v2kd_link_ramp: bool,
+    pub v2kd_link_ramp_step: f64,
+    pub v2kd_link_ramp_cap: f64,
+    /// V2k-d: hop-interrupted links pay `v2k_hop_link_mult` x the unramped dodge base (`v2kc_dodge_link_mult`), so "hop links x0.1"
+    /// stays 0.1 of a dodge-only first link. false = V2k-c (hop links x `v2k_hop_link_mult` of the unscaled base).
+    pub v2kd_hop_of_dodge_base: bool,
 }
 
 /// V2k-c: speed slack (uu/s) of the escape-clause hold guard (float noise at the 2300 uu/s cap).
@@ -184,6 +196,14 @@ impl ChainDashParams {
             || self.v2j_min_gain <= 0.0
             || gain >= self.v2j_min_gain
             || prev.is_none_or(|v| speed + V2KC_HOLD_TOL >= v)
+    }
+
+    /// V2k-d: chain-length ramp multiplier of link `k` (1 = first link after the entry): 1 + step x (k - 1), capped. 1 when off.
+    fn v2kd_ramp(&self, k: u32) -> f64 {
+        if !self.v2kd_link_ramp || k == 0 {
+            return 1.0;
+        }
+        (1.0 + self.v2kd_link_ramp_step * (f64::from(k) - 1.0)).min(self.v2kd_link_ramp_cap)
     }
 
     /// V2j: any hack-proof guard on.
@@ -318,6 +338,10 @@ impl Default for ChainDashParams {
             v2kb_tilt_window_ticks: 0,
             v2kc_dodge_link_mult: 1.0,
             v2kc_escape_hold: false,
+            v2kd_link_ramp: false,
+            v2kd_link_ramp_step: 0.5,
+            v2kd_link_ramp_cap: 3.0,
+            v2kd_hop_of_dodge_base: false,
         }
     }
 }
@@ -507,6 +531,8 @@ pub const WAVEDASH_MAX_DODGE_TO_LAND_S: f64 = 0.25;
 pub struct ChainDashTracker {
     params: ChainDashParams,
     cars: Vec<CarDash>,
+    /// V2k-d logging of the current step (chain ends, settled link indices); copied by `ChainDash::get_rewards`.
+    log: ChainLog,
 }
 
 impl Default for ChainDashTracker {
@@ -518,7 +544,7 @@ impl Default for ChainDashTracker {
 impl ChainDashTracker {
     #[must_use]
     pub fn new(params: ChainDashParams) -> Self {
-        Self { params, cars: Vec::new() }
+        Self { params, cars: Vec::new(), log: ChainLog::default() }
     }
 
     /// V2e links in car `car`'s current chain (0 when no chain / a new chain just started); eval read-out.
@@ -727,6 +753,21 @@ struct ChainLog {
     alt_n: u32,
     link_n: u32,
     hop_links: u32,
+    /// V2k-d logging: chains that ended in this step and the links they had (links per chain = links / chains), settled links
+    /// by index k (1, 2, 3, 4, 5+; the chain-length ramp's k) and the summed ramp multiplier of the settled dodge-only links.
+    chains_ended: u32,
+    chain_links_ended: u32,
+    link_k: [u32; 5],
+    ramp_sum: f64,
+    ramp_n: u32,
+}
+
+impl ChainLog {
+    /// V2k-d: a chain with `links` links ended.
+    fn end_chain(&mut self, links: u32) {
+        self.chains_ended += 1;
+        self.chain_links_ended += links;
+    }
 }
 
 impl ChainDash {
@@ -997,6 +1038,8 @@ impl ChainDashTracker {
     ///   `v2e_wavedash_scale`.
     /// shortcut: "floor pose" = >= 1 floor wheel in the trace (no z in the ring); a 0-wheel low pose is missed.
     pub fn step_v2e(&mut self, state: &StateView, samples: &[Vec<TickSample>]) -> Vec<V2ePay> {
+        // V2k-d logging is per call (other callers never read it, so it must not accumulate)
+        self.log = ChainLog::default();
         if self.cars.len() != state.cars.len() {
             self.reset(state);
             return vec![V2ePay::default(); state.cars.len()];
@@ -1045,6 +1088,9 @@ impl ChainDashTracker {
             }
             for s in smp {
                 if s.demoed {
+                    if d.v2e.active {
+                        self.log.end_chain(d.v2e.links);
+                    }
                     *d = CarDash::default();
                     continue;
                 }
@@ -1074,7 +1120,13 @@ impl ChainDashTracker {
                 let (pend_start, pend_idx, pend_two, pend_hop) = (d.v2e.link_start, d.v2e.link_idx, d.v2e.link_two, d.v2e.link_hop);
                 let hop_mult = if pend_hop { p.v2k_hop_link_mult } else { 1.0 };
                 // V2k-c: the settled link's net-gain base pay (tilt / alt multiply it); hops keep their V2k-b absolute pay
-                let base_mult = if pend_hop { p.v2k_hop_link_mult } else { p.v2kc_dodge_link_mult };
+                // V2k-d: dodge-only links x the chain-length ramp of their index; hop links x hop mult of the unramped dodge base
+                let ramp = if pend_hop { 1.0 } else { p.v2kd_ramp(pend_idx) };
+                let base_mult = if pend_hop {
+                    if p.v2kd_hop_of_dodge_base { p.v2k_hop_link_mult * p.v2kc_dodge_link_mult } else { p.v2k_hop_link_mult }
+                } else {
+                    p.v2kc_dodge_link_mult * ramp
+                };
                 // V2j: touchdown guards of the pending dodge (z max through this tick). A floor landing is clean only after
                 // a live dodge that passes them; a dirty one opens no link window, pays nothing and ends the chain.
                 let pend_max_z = d.dodge_max_z.max(s.pos_z);
@@ -1135,6 +1187,9 @@ impl ChainDashTracker {
                         d.pending_link = false;
                         d.dodge_is_link = false;
                         // a new (non-link) dodge ends the current chain
+                        if v.active {
+                            self.log.end_chain(v.links);
+                        }
                         pay.links -= v2f_clawback(&d.v2e, d.prev_hspeed, &p);
                         let (last, last_speed) = (d.v2e.last_floor_land, d.v2e.last_land_speed);
                         if d.prev_hspeed < p.v2e_chain_start_max {
@@ -1158,6 +1213,7 @@ impl ChainDashTracker {
                 }
                 if settle_before && v.active && !settle_ok {
                     // V2j: the link's touchdown failed a guard: no pay, the chain ends
+                    self.log.end_chain(v.links);
                     pay.links -= v2f_clawback(v, s.hspeed, &p);
                     v.active = false;
                     d.pending_link = false;
@@ -1167,6 +1223,14 @@ impl ChainDashTracker {
                     v.credited += inc;
                     let base = (inc / CAR_MAX_SPEED).min(1.0) * v.taper * v.dir * p.v2e_link_scale * base_mult;
                     pay.links += base;
+                    // V2k-d logging: settled links by index k, and the ramp of the settled dodge-only ones
+                    if pend_idx >= 1 {
+                        self.log.link_k[(pend_idx as usize).min(5) - 1] += 1;
+                        if !pend_hop {
+                            self.log.ramp_sum += ramp;
+                            self.log.ramp_n += 1;
+                        }
+                    }
                     if landed {
                         // V2k: Titan roll-tilt touchdown (x this link's pay) and alternating tilt (dodge-only 2nd+ links)
                         v2kb_open_tilt(&p, &mut d.tilt_open, &d.tilt_hist, d.tilt_hist_n, s, base, false, &mut pay);
@@ -1211,6 +1275,7 @@ impl ChainDashTracker {
                     }
                 }
                 if dirty && v.active {
+                    self.log.end_chain(v.links);
                     pay.links -= v2f_clawback(v, s.hspeed, &p);
                     v.active = false;
                     d.pending_link = false;
@@ -1234,6 +1299,7 @@ impl ChainDashTracker {
                 if v.active && !dodged && !d.pending_link {
                     if let Some(l) = v.last_floor_land {
                         if tick.saturating_sub(l) > link_window {
+                            self.log.end_chain(v.links);
                             pay.links -= v2f_clawback(v, s.hspeed, &p);
                             v.active = false;
                         }
@@ -1269,6 +1335,7 @@ impl StepReward for ChainDash {
 
     fn extra_metrics(&self) -> Vec<(&'static str, f64, bool)> {
         let l = &self.log;
+        let kn: u32 = l.link_k.iter().sum();
         // pay: (key, summed |scaled pay| of the step, always); the rates only count on steps with a dodge
         vec![
             ("pay entry", l.entry, true),
@@ -1283,6 +1350,14 @@ impl StepReward for ChainDash {
             ("tilted entry share", f64::from(l.entry_tilt_n) / f64::from(l.entry_landing_n.max(1)), l.entry_landing_n > 0),
             ("alternating tilt link share", f64::from(l.alt_n) / f64::from(l.alt_elig.max(1)), l.alt_elig > 0),
             ("hop link share", f64::from(l.hop_links) / f64::from(l.link_n.max(1)), l.link_n > 0),
+            // V2k-d logging (chains that ended in the step; links counted at the chain's end, failed links included)
+            ("links per chain", f64::from(l.chain_links_ended) / f64::from(l.chains_ended.max(1)), l.chains_ended > 0),
+            ("link k share 1", f64::from(l.link_k[0]) / f64::from(kn), kn > 0),
+            ("link k share 2", f64::from(l.link_k[1]) / f64::from(kn), kn > 0),
+            ("link k share 3", f64::from(l.link_k[2]) / f64::from(kn), kn > 0),
+            ("link k share 4", f64::from(l.link_k[3]) / f64::from(kn), kn > 0),
+            ("link k share 5+", f64::from(l.link_k[4]) / f64::from(kn), kn > 0),
+            ("mean link ramp mult", l.ramp_sum / f64::from(l.ramp_n.max(1)), l.ramp_n > 0),
         ]
     }
 
@@ -1296,8 +1371,9 @@ impl StepReward for ChainDash {
             };
             let p = self.tracker.params.clone();
             let scale = p.v2e_pay_scale * v2e_reg_mult();
+            // V2k-d: the tracker logs chain ends / link indices into its own ChainLog during the step
             let pays = self.tracker.step_v2e(state, &samples);
-            self.log = ChainLog::default();
+            self.log = self.tracker.log;
             for (x, c) in pays.iter().zip(&state.cars) {
                 let l = &mut self.log;
                 l.entry += (x.wavedash * scale).abs();
@@ -2294,5 +2370,110 @@ mod tests {
         assert_eq!((d.v2kc_dodge_link_mult, d.v2kc_escape_hold), (1.0, false));
         let t = v2k_ticks(&[(16.0, 3.5, 10.0, false), (-16.0, 3.5, 10.0, false), (16.0, 3.5, 10.0, true)]);
         assert_eq!(v2k_steps(&v2kb_params(), &t, 6), v2k_steps(&ChainDashParams { v2kc_dodge_link_mult: 1.0, v2kc_escape_hold: false, ..v2kb_params() }, &t, 6));
+    }
+
+    /// V2k-d params (v2kd_ts4.toml): V2k-c + dodge-only link base x12.0, chain-length ramp, hop links 0.1 x the unramped dodge base.
+    fn v2kd_params() -> ChainDashParams {
+        ChainDashParams {
+            v2kc_dodge_link_mult: 12.0,
+            v2kd_link_ramp: true,
+            v2kd_link_ramp_step: 0.5,
+            v2kd_link_ramp_cap: 3.0,
+            v2kd_hop_of_dodge_base: true,
+            ..v2kc_params()
+        }
+    }
+
+    /// V2k-d ramp: k = 1..6 -> 1, 1.5, 2, 2.5, 3, 3 (cap from the 5th link); off = 1.
+    #[test]
+    fn v2kd_ramp_schedule() {
+        let p = v2kd_params();
+        let got: Vec<f64> = (1..=6).map(|k| p.v2kd_ramp(k)).collect();
+        assert_eq!(got, vec![1.0, 1.5, 2.0, 2.5, 3.0, 3.0]);
+        assert_eq!(p.v2kd_ramp(0), 1.0);
+        assert!((1..=8).all(|k| v2kc_params().v2kd_ramp(k) == 1.0), "off by default");
+    }
+
+    /// V2k-d: a chain entry + 6 dodge-only links. Per link (pay settled in order), link k pays 12/2 x (1 + 0.5 (k-1), cap 3) x its
+    /// V2k-c pay; the link tilt / alternating scale off the ramped pay; the entry pay is unchanged. A hop link pays 0.1 x the
+    /// unramped dodge base (0.6 x the unscaled base), whatever its index.
+    #[test]
+    fn v2kd_links_ramp_and_hops_tenth_of_dodge_base() {
+        let six: Vec<(f64, f64, f64, bool)> = (0..7).map(|i| (if i % 2 == 0 { 15.0 } else { -16.0 }, 3.5, 0.0, false)).collect();
+        let per_link = |p: &ChainDashParams| -> Vec<(f64, f64, f64)> {
+            // link pay, tilt, alt of each decision that settled a link (one link per decision at 6 ticks / 12-tick cycle)
+            v2k_steps(p, &v2k_ticks(&six), 6).iter().filter(|x| x.links != 0.0).map(|x| (x.links, x.tilt, x.alt)).collect()
+        };
+        let c = per_link(&v2kc_params());
+        let d = per_link(&v2kd_params());
+        assert_eq!((c.len(), d.len()), (6, 6), "{c:?} {d:?}");
+        let ramp = [1.0, 1.5, 2.0, 2.5, 3.0, 3.0];
+        for k in 0..6 {
+            let f = 6.0 * ramp[k];
+            assert!(c[k].0 > 0.0, "link {} pays in V2k-c: {c:?}", k + 1);
+            for (what, a, b) in [("links", c[k].0, d[k].0), ("tilt", c[k].1, d[k].1), ("alt", c[k].2, d[k].2)] {
+                assert!((b - f * a).abs() < 1e-9, "link {} {what}: {a} -> {b}, expected x{f}", k + 1);
+            }
+        }
+        let (cw, dw) = (v2k_run(&v2kc_params(), &six), v2k_run(&v2kd_params(), &six));
+        assert!((cw.wavedash - dw.wavedash).abs() < 1e-12 && (cw.entry_tilt - dw.entry_tilt).abs() < 1e-12, "entry unchanged");
+        // hops: a hopped 2nd link and a hopped 5th link each pay 0.1 x the unramped dodge base (= 12 x the unscaled base) = 1.2 x the unscaled base = 12 x their V2k-c pay (0.1 x unscaled)
+        for hi in [2usize, 5] {
+            let mut h = six.clone();
+            h[hi].3 = true;
+            let pick = |p: &ChainDashParams| -> f64 {
+                let v: Vec<f64> = v2k_steps(p, &v2k_ticks(&h), 6).iter().filter(|x| x.links != 0.0).map(|x| x.links).collect();
+                assert_eq!(v.len(), 6, "{v:?}");
+                v[hi - 1]
+            };
+            let (b, c, d) = (pick(&v2kb_params()), pick(&v2kc_params()), pick(&v2kd_params()));
+            assert!(b > 0.0 && (c - b).abs() < 1e-12, "V2k-c hop = V2k-b hop");
+            assert!((d - 12.0 * c).abs() < 1e-9, "hopped link {hi}: {c} -> {d}, expected x12 = 0.1 x dodge base 12 vs V2k-c 0.1 x unscaled");
+            assert!((d - 0.1 * 12.0 * b / 0.1).abs() < 1e-9, "hop = 0.1 x dodge base");
+            // the dodge-only link before it is ramped by its own index, unaffected by the hop
+            let all = |p: &ChainDashParams| -> Vec<f64> { v2k_steps(p, &v2k_ticks(&h), 6).iter().filter(|x| x.links != 0.0).map(|x| x.links).collect() };
+            let (cc, dd) = (all(&v2kc_params()), all(&v2kd_params()));
+            assert!((dd[0] - 6.0 * cc[0]).abs() < 1e-9, "k=1 dodge-only link x6");
+        }
+    }
+
+    /// V2k-d defaults are V2k-c: ramp off, hop links as V2k-c.
+    #[test]
+    fn v2kd_defaults_reproduce_v2kc() {
+        let d = ChainDashParams::default();
+        assert!(!d.v2kd_link_ramp && !d.v2kd_hop_of_dodge_base);
+        let t = v2k_ticks(&[(16.0, 3.5, 10.0, false), (-16.0, 3.5, 10.0, false), (16.0, 3.5, 10.0, true), (-16.0, 3.5, 10.0, false)]);
+        assert_eq!(v2k_steps(&v2kc_params(), &t, 6), v2k_steps(&ChainDashParams { v2kd_link_ramp: false, v2kd_hop_of_dodge_base: false, ..v2kc_params() }, &t, 6));
+    }
+
+    /// V2k-d logging: an entry + 2 dodge-only links, then a later dodge ends that chain (2 links) and starts a new one (0 links); the
+    /// settled links are k = 1 and k = 2, and the mean ramp is (1 + 1.5) / 2 = 1.25. Logging only: the pay is the ramp's.
+    #[test]
+    fn v2kd_chain_logging_counts_links_per_chain_and_link_index() {
+        let mut ticks = v2k_ticks(&[(15.0, 3.5, 0.0, false), (-16.0, 3.5, 0.0, false), (15.0, 3.5, 0.0, false)]);
+        let last = ticks.last().unwrap().tick;
+        // shortcut: floor ticks built by hand carry no floor-wheel count, so the last landing is not recorded and the 0.30 s timeout
+        // cannot fire; a later dodge (1 s after, well past the 0.60 s re-press window) ends the chain instead.
+        ticks.extend(v2k_cycle(last + 121, 1350.0, 1600.0, 2.0, 0.0, 0.0, false));
+        for i in 1..=0u64 {
+            ticks.push(TickSample { tick: last + i, on_ground: true, on_floor: true, floor_pose: true, hspeed: 1350.0, forward_speed: 1350.0, pos_z: 17.0, up_z: 1.0, has_flipped: true, flip_time: 1.0, ..TickSample::default() });
+        }
+        let mut rw = ChainDashTracker::new(v2kd_params());
+        rw.reset(&st(0, car(17.0, 600.0, true, false, 1.0)));
+        let (mut ended, mut links, mut hist, mut ramp, mut n) = (0u32, 0u32, [0u32; 5], 0.0, 0u32);
+        for d in ticks.chunks(6) {
+            rw.step_v2e(&st(d.last().unwrap().tick, car(17.0, 0.0, true, false, 1.0)), &[d.to_vec()]);
+            ended += rw.log.chains_ended;
+            links += rw.log.chain_links_ended;
+            for i in 0..5 {
+                hist[i] += rw.log.link_k[i];
+            }
+            ramp += rw.log.ramp_sum;
+            n += rw.log.ramp_n;
+        }
+        assert_eq!((ended, links), (2, 2), "the 2-link chain and the later 0-link chain");
+        assert_eq!(hist, [1, 1, 0, 0, 0]);
+        assert_eq!(n, 2);
+        assert!((ramp / f64::from(n) - 1.25).abs() < 1e-12);
     }
 }

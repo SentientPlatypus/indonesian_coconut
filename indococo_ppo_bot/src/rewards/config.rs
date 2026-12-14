@@ -1723,4 +1723,27 @@ mod extends_tests {
         }
         let _ = c.build();
     }
+
+    /// V2k-d reward (TS4): v2kc_ts4 with the dodge-only link base 2.0 -> 12.0, the chain-length ramp (step 0.5, cap 3) and hop links
+    /// 0.1 x the unramped dodge base; every other chain_dash field and the weights are v2kc_ts4's; v2kc_ts4 keeps the V2k-d params off.
+    #[test]
+    fn v2kd_ts4_reward_template() {
+        let d = RewardConfig::from_file(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/experiments/v2kd_ts4.toml"))).expect("v2kd_ts4.toml");
+        let c = RewardConfig::from_file(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/experiments/v2kc_ts4.toml"))).expect("v2kc_ts4.toml");
+        let (p, cp) = (&d.chain_dash, &c.chain_dash);
+        assert_eq!((p.v2kc_dodge_link_mult, p.v2kd_link_ramp, p.v2kd_link_ramp_step, p.v2kd_link_ramp_cap, p.v2kd_hop_of_dodge_base), (12.0, true, 0.5, 3.0, true));
+        assert_eq!((p.v2kb_entry_tilt_bonus, p.v2k_alt_bonus, p.v2kc_escape_hold, p.v2k_hop_link_mult), (2.0, 1.5, true, 0.1));
+        assert!(!cp.v2kd_link_ramp && !cp.v2kd_hop_of_dodge_base && cp.v2kc_dodge_link_mult == 2.0, "v2kc_ts4 behaves as before");
+        let same = super::ChainDashParams {
+            v2kc_dodge_link_mult: 2.0,
+            v2kd_link_ramp: false,
+            v2kd_link_ramp_step: cp.v2kd_link_ramp_step,
+            v2kd_link_ramp_cap: cp.v2kd_link_ramp_cap,
+            v2kd_hop_of_dodge_base: false,
+            ..p.clone()
+        };
+        assert_eq!(&same, cp, "guards, pose gates, window and the other bonuses unchanged");
+        assert_eq!(d.weights.chain_dash, c.weights.chain_dash);
+        let _ = d.build();
+    }
 }
