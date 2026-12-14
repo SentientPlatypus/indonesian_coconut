@@ -385,6 +385,7 @@ impl<SI: SharedInfoReport + TickResets> Reward<SI> for CombinedReward {
             // V2e: per-mode reward term shares, and the chain_dash weight regulator (target 1.5%, hard stop 3%).
             let mode = format!("@{0}v{0}", state.cars.len() / 2);
             let mut chain_share = None;
+            let mut chain_abs = 0.0;
             for (t, w) in self.terms.iter().zip(&self.last) {
                 let abs_sum: f64 = w.iter().map(|x| x.abs()).sum();
                 if abs_total > 0.0 {
@@ -392,12 +393,21 @@ impl<SI: SharedInfoReport + TickResets> Reward<SI> for CombinedReward {
                     report[format!("RewardShare/{} {mode}", t.name).as_str()] += AvgTracker::from(share as f32);
                     if t.name == "chain_dash" {
                         chain_share = Some(share);
+                        chain_abs = abs_sum;
                     }
                 }
             }
             if let Some(share) = chain_share {
                 let cfg = crate::v2e::chain_reg_params();
                 crate::rewards::chain_dash::v2e_regulate(share, cfg.0, cfg.1);
+                // V2k-e share limiter (ratio of sums per learner iteration; the scale applies from the next iteration)
+                if crate::rewards::chain_dash::share_limiter_cap() > 0.0 {
+                    let (scale, ema) = crate::rewards::chain_dash::share_limiter_observe(crate::team::global_step(), chain_abs, abs_total);
+                    report["V2h/chain share limiter scale"] += AvgTracker::from(scale as f32);
+                    if let Some(e) = ema {
+                        report["V2h/chain share limiter raw share"] += AvgTracker::from(e as f32);
+                    }
+                }
             }
             report["V2e/Chain regulator mult"] += AvgTracker::from(crate::rewards::chain_dash::v2e_reg_mult() as f32);
         }

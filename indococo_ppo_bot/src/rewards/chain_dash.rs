@@ -159,6 +159,27 @@ pub struct ChainDashParams {
     /// V2k-d: hop-interrupted links pay `v2k_hop_link_mult` x the unramped dodge base (`v2kc_dodge_link_mult`), so "hop links x0.1"
     /// stays 0.1 of a dodge-only first link. false = V2k-c (hop links x `v2k_hop_link_mult` of the unscaled base).
     pub v2kd_hop_of_dodge_base: bool,
+    /// V2k-e (Emmett 2026-12-14, after V2k-d lost its H2H vs 1797194517): a settled link (dodge-only or hop) pays only on a real
+    /// speed gain: v_xy at its settle tick - v_xy just before its dodge >= `v2j_min_gain` (200 uu/s), the same dv the acceleration
+    /// logging reads. The `v2j_escape_speed` clause (touchdown v_xy >= 2000) still keeps a fast link structurally valid (the chain
+    /// goes on, the logging counts it as fast-clause-only) but it pays nothing: no net-gain base (so no link tilt / alternating), no
+    /// V2f flat and no V2h landing bonus. Its high-water gain is still credited (never paid by a later link), and an unpaid
+    /// dodge-only link does not advance the chain-length ramp (the next dodge-only link keeps its k). The V2k-c escape-hold guard
+    /// only acts on fast-clause links, so it no longer changes pay. false = off (V2k-d).
+    pub v2ke_link_gain_only: bool,
+    /// V2k-e hold tier (Gene / Emmett 2026-12-14, off by default): with `v2ke_link_gain_only`, a dodge-only link that misses the gain
+    /// rule but started at v_xy >= `v2ke_hold_min_speed` (2000) pays `v2ke_hold_link_mult` x its normal (ramped) dodge-link pay, incl.
+    /// tilt / alternating / flat bonuses, when it lost no speed (dv_xy >= 0) and the car's horizontal velocity heads toward the ball
+    /// (cos(velocity, car->ball) >= `v2ke_hold_min_cos`, 0.7071 = 45 deg). A hold-paid link advances the ramp like a paid link. Hop links
+    /// are unaffected (strict rule). 0.0 = off, exactly the strict rule (planned value 0.25).
+    /// shortcut: the heading is read from the decision-end state (car vel / ball pos), not the settle tick (the trace has no vel vector).
+    pub v2ke_hold_link_mult: f64,
+    pub v2ke_hold_min_speed: f64,
+    pub v2ke_hold_min_cos: f64,
+    /// V2k-e share limiter: cap on the chain_dash term's share of the summed |weighted| reward (see [`ShareLimiter`]). Above it, all
+    /// chain_dash pay (and the no-dodge cost) is scaled by one factor so the share sits at the cap; below it the factor is exactly 1.
+    /// 0 = off. Must be in [0, 1).
+    pub v2ke_share_cap: f64,
 }
 
 /// V2k-c: speed slack (uu/s) of the escape-clause hold guard (float noise at the 2300 uu/s cap).
@@ -204,6 +225,18 @@ impl ChainDashParams {
             return 1.0;
         }
         (1.0 + self.v2kd_link_ramp_step * (f64::from(k) - 1.0)).min(self.v2kd_link_ramp_cap)
+    }
+
+    /// V2k-e: a settled link that gained `dv` (uu/s, v_xy at the settle tick - v_xy just before its dodge) may be paid. True when
+    /// off (or with no `v2j_min_gain`).
+    fn v2ke_gain_ok(&self, dv: f64) -> bool {
+        !self.v2ke_link_gain_only || self.v2j_min_gain <= 0.0 || dv >= self.v2j_min_gain
+    }
+
+    /// V2k-e hold tier: a link that started at `start` uu/s, gained `dv` and settled with velocity-to-ball cosine `cos` is hold-paid
+    /// (the caller also requires: not a hop, failed the gain rule). False when the tier is off.
+    fn v2ke_hold_ok(&self, start: f64, dv: f64, cos: f64) -> bool {
+        self.v2ke_hold_link_mult > 0.0 && start >= self.v2ke_hold_min_speed && dv >= 0.0 && cos >= self.v2ke_hold_min_cos
     }
 
     /// V2j: any hack-proof guard on.
@@ -285,6 +318,126 @@ pub fn v2e_regulate(share: f64, _target: f64, hard: f64) {
     V2E_REG_MULT.store(m.clamp(0.05, 1.0).to_bits(), Relaxed);
 }
 
+/// V2k-e share limiter: EMA weight of one bucket (one learner iteration, 300k steps). The per-iteration share is already an average
+/// over ~10^5 car-steps; 0.2 (effective window ~9 iterations, ~2.7M steps, half-life ~3 iterations) smooths the mode / setter mix noise
+/// between iterations and still reacts ~100x faster than V2k-d's drift (~200M steps from passing to failing H2H).
+pub const V2KE_SHARE_EMA: f64 = 0.2;
+/// V2k-e: floor of the limiter scale (keeps the unscaling chain / scale finite). shortcut: fixed 0.01, only reached at a raw share of
+/// ~72% with the 2.5% cap; make it a param if a run ever sits there.
+pub const V2KE_MIN_SCALE: f64 = 0.01;
+/// V2k-e: fixed-point units per reward unit of the limiter's bucket sums (integer adds commute, so a bucket's sums do not depend on
+/// the order the env threads report in).
+const V2KE_FIX: f64 = 1e9;
+
+/// V2k-e share limiter (Emmett 2026-12-14): keeps the chain_dash term's share of the summed |weighted| reward at or below `cap`
+/// (`[chain_dash] v2ke_share_cap`).
+/// * share = sum over a bucket of |chain_dash weighted| / sum of |all terms weighted| (ratio of sums: the literal "total chain-dash
+///   reward / total reward"; the per-step mean `V2h/chain pay share total` is dominated by steps with a tiny |reward|).
+/// * bucket = the steps rewarded while the learner's published cumulative step count (`team::global_step`, updated once per
+///   iteration) has one value. When it changes, the closed bucket's raw share (its chain sum unscaled by the bucket's own scale; every
+///   chain_dash pay and the no-dodge cost carry the scale, so this is exact) enters an EMA (`V2KE_SHARE_EMA`), and the next bucket's
+///   scale is [`ShareLimiter::scale_for`] of it: exactly 1 at or below the cap, else the factor that puts that share at the cap.
+/// * deterministic: the scale is constant within a bucket and a pure function of the closed buckets' integer sums.
+///   shortcut: a step that straddles the iteration boundary can land in either bucket (thread timing); one step of ~10^5, ignored.
+/// * no step source (h2h / evals / tests) = one bucket forever = scale 1. A restart starts again at scale 1 (the first iteration).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShareLimiter {
+    cap: f64,
+    key: u64,
+    chain: u64,
+    total: u64,
+    ema: Option<f64>,
+    scale: f64,
+}
+
+impl ShareLimiter {
+    #[must_use]
+    pub const fn new(cap: f64) -> Self {
+        Self { cap, key: 0, chain: 0, total: 0, ema: None, scale: 1.0 }
+    }
+
+    /// Scale that puts a raw (unscaled) chain share `share` at `cap`: m C / (m C + O) = cap with C / O = share / (1 - share), i.e.
+    /// m = cap (1 - share) / ((1 - cap) share). Exactly 1 when off, at or below the cap.
+    #[must_use]
+    pub fn scale_for(cap: f64, share: f64) -> f64 {
+        if cap <= 0.0 || share.is_nan() || share <= cap {
+            return 1.0;
+        }
+        (cap * (1.0 - share) / ((1.0 - cap) * share)).clamp(V2KE_MIN_SCALE, 1.0)
+    }
+
+    fn roll(&mut self, key: u64) {
+        if key == self.key {
+            return;
+        }
+        if self.total > 0 {
+            let chain = self.chain as f64 / V2KE_FIX / self.scale;
+            let other = self.total.saturating_sub(self.chain) as f64 / V2KE_FIX;
+            if chain + other > 0.0 {
+                let raw = chain / (chain + other);
+                let e = self.ema.map_or(raw, |e| e + V2KE_SHARE_EMA * (raw - e));
+                self.ema = Some(e);
+                self.scale = Self::scale_for(self.cap, e);
+            }
+        }
+        self.key = key;
+        self.chain = 0;
+        self.total = 0;
+    }
+
+    /// The scale for a step rewarded at learner step `key`.
+    pub fn scale(&mut self, key: u64) -> f64 {
+        self.roll(key);
+        self.scale
+    }
+
+    /// Adds one step's |chain_dash weighted| and summed |weighted| (all terms, chain_dash included) at learner step `key`.
+    /// Returns (the scale of this bucket, the EMA raw share so far).
+    pub fn observe(&mut self, key: u64, chain_abs: f64, total_abs: f64) -> (f64, Option<f64>) {
+        self.roll(key);
+        let fix = |x: f64| if x.is_finite() && x > 0.0 { (x * V2KE_FIX).round() as u64 } else { 0 };
+        self.chain = self.chain.saturating_add(fix(chain_abs));
+        self.total = self.total.saturating_add(fix(total_abs));
+        (self.scale, self.ema)
+    }
+}
+
+/// V2k-e: the process-wide limiter (all envs share one scale, like the V2e regulator).
+static SHARE_LIMITER: std::sync::Mutex<ShareLimiter> = std::sync::Mutex::new(ShareLimiter::new(0.0));
+
+fn share_limiter() -> std::sync::MutexGuard<'static, ShareLimiter> {
+    SHARE_LIMITER.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// V2k-e: set from the reward config where chain_dash is built (rewards/config.rs). A changed cap restarts the limiter.
+///
+/// # Panics
+/// If `cap` is not in [0, 1) (1 would divide by zero in the scale).
+pub fn set_share_limiter_cap(cap: f64) {
+    assert!((0.0..1.0).contains(&cap), "chain_dash v2ke_share_cap must be in [0, 1), got {cap}");
+    let mut l = share_limiter();
+    if l.cap != cap {
+        *l = ShareLimiter::new(cap);
+    }
+}
+
+/// V2k-e: the configured cap (0 = off).
+#[must_use]
+pub fn share_limiter_cap() -> f64 {
+    share_limiter().cap
+}
+
+/// V2k-e: the chain_dash pay scale at learner step `key` (1 when off).
+#[must_use]
+pub fn share_limiter_scale(key: u64) -> f64 {
+    share_limiter().scale(key)
+}
+
+/// V2k-e: one step's shares into the limiter (combined.rs). See [`ShareLimiter::observe`].
+pub fn share_limiter_observe(key: u64, chain_abs: f64, total_abs: f64) -> (f64, Option<f64>) {
+    share_limiter().observe(key, chain_abs, total_abs)
+}
+
 impl Default for ChainDashParams {
     fn default() -> Self {
         // shortcut: window values reasoned from a ts8 jump/release/dodge cycle
@@ -342,6 +495,11 @@ impl Default for ChainDashParams {
             v2kd_link_ramp_step: 0.5,
             v2kd_link_ramp_cap: 3.0,
             v2kd_hop_of_dodge_base: false,
+            v2ke_link_gain_only: false,
+            v2ke_hold_link_mult: 0.0,
+            v2ke_hold_min_speed: 2000.0,
+            v2ke_hold_min_cos: std::f64::consts::FRAC_1_SQRT_2,
+            v2ke_share_cap: 0.0,
         }
     }
 }
@@ -772,6 +930,8 @@ struct ChainLog {
     dv_hop_n: u32,
     gain_n: u32,
     fast_only_n: u32,
+    /// V2k-e: settled links paid through the hold tier (`v2ke_hold_link_mult` > 0).
+    hold_n: u32,
     /// Ended chains with >= 1 link: summed chain entry speed (v_xy before the entry dodge) and exit speed (v_xy at the
     /// chain's last clean floor touchdown).
     chain_entry_sum: f64,
@@ -1110,6 +1270,8 @@ impl ChainDashTracker {
             };
             let to_ball = (state.ball.pos - c.pos).truncate().normalize_or_zero();
             let toward_ball = c.vel.truncate().dot(to_ball) > 0.0;
+            // V2k-e hold tier: heading of the horizontal velocity vs the car -> ball direction (0 if either is zero)
+            let ball_cos = c.vel.truncate().normalize_or_zero().dot(to_ball);
             if d.pending_link {
                 d.link_max_z = d.link_max_z.max(c.pos.z);
             }
@@ -1255,12 +1417,28 @@ impl ChainDashTracker {
                     let net = (v.hwm - v.start_speed).max(0.0);
                     let inc = (net - v.credited).max(0.0);
                     v.credited += inc;
-                    let base = (inc / CAR_MAX_SPEED).min(1.0) * v.taper * v.dir * p.v2e_link_scale * base_mult;
+                    // V2k-e: a link is paid only on a real speed gain (a fast-clause link keeps the chain, pays nothing, and its
+                    // credited gain is never paid later). Same dv as the acceleration logging below.
+                    let gain_ok = p.v2ke_gain_ok(s.hspeed - pend_start);
+                    // V2k-e hold tier (off at mult 0): a fast dodge-only link that held speed toward the ball pays a fraction
+                    let hold = !gain_ok && !pend_hop && p.v2ke_hold_ok(pend_start, s.hspeed - pend_start, ball_cos);
+                    let link_mult = if gain_ok { 1.0 } else if hold { p.v2ke_hold_link_mult } else { 0.0 };
+                    if link_mult <= 0.0 && !pend_hop {
+                        // an unpaid dodge-only link does not count toward the ramp: undo its k step. If the next dodge already
+                        // registered a dodge-only link this tick (k + 1), that link takes this one's k; a hop (0) or a new chain
+                        // (0) stays 0.
+                        v.ramp_k = v.ramp_k.saturating_sub(1);
+                    }
+                    let base = if link_mult > 0.0 {
+                        (inc / CAR_MAX_SPEED).min(1.0) * v.taper * v.dir * p.v2e_link_scale * base_mult * link_mult
+                    } else {
+                        0.0
+                    };
                     pay.links += base;
-                    // V2k-d logging: settled links by index k, and the ramp of the settled dodge-only ones
+                    // V2k-d logging: settled links by index k, and the ramp of the settled (V2k-e: paid) dodge-only ones
                     if pend_idx >= 1 {
                         self.log.link_k[(pend_idx as usize).min(5) - 1] += 1;
-                        if !pend_hop {
+                        if !pend_hop && link_mult > 0.0 {
                             self.log.ramp_sum += ramp;
                             self.log.ramp_n += 1;
                         }
@@ -1277,6 +1455,7 @@ impl ChainDashTracker {
                         let gained = p.v2j_min_gain <= 0.0 || dv >= p.v2j_min_gain;
                         lg.gain_n += u32::from(gained);
                         lg.fast_only_n += u32::from(!gained && p.v2j_escape_speed > 0.0 && s.hspeed >= p.v2j_escape_speed);
+                        lg.hold_n += u32::from(hold && link_mult > 0.0);
                     }
                     if landed {
                         // V2k: Titan roll-tilt touchdown (x this link's pay) and alternating tilt (dodge-only 2nd+ links)
@@ -1294,18 +1473,20 @@ impl ChainDashTracker {
                     // V2f flat bonus for a 2nd+ link (guards: started below max speed, gained >= min gain; capped)
                     let v2f_bonus = p.v2f_link_bonus * hop_mult;
                     if p.v2f_link_bonus > 0.0
+                        && link_mult > 0.0
                         && pend_idx >= 2
                         && pend_idx <= v.links
                         && pend_start < p.v2f_link_max_speed
                         && s.hspeed - pend_start >= p.v2f_link_min_gain
                         && (p.v2g2_bonus_max_z <= 0.0 || ((landed || s.floor_pose) && d.link_max_z <= p.v2g2_bonus_max_z))
                     {
-                        let b = v2f_bonus.min((p.v2f_link_bonus_cap - v.bonus_paid).max(0.0));
+                        let b = (v2f_bonus * link_mult).min((p.v2f_link_bonus_cap - v.bonus_paid).max(0.0));
                         v.bonus_paid += b;
                         pay.links += b;
                     }
                     // V2h: two-wheel-pose link that settled with the real-link guards
                     if p.v2h_landing_bonus > 0.0
+                        && link_mult > 0.0
                         && pend_two
                         && pend_idx >= 1
                         && pend_idx <= v.links
@@ -1313,7 +1494,7 @@ impl ChainDashTracker {
                         && s.hspeed - pend_start >= p.v2f_link_min_gain
                         && (p.v2g2_bonus_max_z <= 0.0 || ((landed || s.floor_pose) && d.link_max_z <= p.v2g2_bonus_max_z))
                     {
-                        let b = p.v2h_landing_bonus.min((p.v2h_landing_cap - v.landing_paid).max(0.0));
+                        let b = (p.v2h_landing_bonus * link_mult).min((p.v2h_landing_cap - v.landing_paid).max(0.0));
                         v.landing_paid += b;
                         pay.landing += b;
                     }
@@ -1415,6 +1596,7 @@ impl StepReward for ChainDash {
             ("chain exit speed", l.chain_exit_sum / f64::from(l.chain_speed_n.max(1)), l.chain_speed_n > 0),
             ("link speed-gain frac", f64::from(l.gain_n) / f64::from((l.dv_dodge_n + l.dv_hop_n).max(1)), l.dv_dodge_n + l.dv_hop_n > 0),
             ("link fast-clause-only frac", f64::from(l.fast_only_n) / f64::from((l.dv_dodge_n + l.dv_hop_n).max(1)), l.dv_dodge_n + l.dv_hop_n > 0),
+            ("link hold-paid frac", f64::from(l.hold_n) / f64::from((l.dv_dodge_n + l.dv_hop_n).max(1)), l.dv_dodge_n + l.dv_hop_n > 0),
         ]
     }
 
@@ -1427,7 +1609,9 @@ impl StepReward for ChainDash {
                 _ => Vec::new(),
             };
             let p = self.tracker.params.clone();
-            let scale = p.v2e_pay_scale * v2e_reg_mult();
+            // V2k-e: the share limiter's scale multiplies every chain_dash pay and the no-dodge cost (1 when off / at or below the cap)
+            let lim = if p.v2ke_share_cap > 0.0 { share_limiter_scale(crate::team::global_step()) } else { 1.0 };
+            let scale = p.v2e_pay_scale * v2e_reg_mult() * lim;
             // V2k-d: the tracker logs chain ends / link indices into its own ChainLog during the step
             let pays = self.tracker.step_v2e(state, &samples);
             self.log = self.tracker.log;
@@ -1464,7 +1648,7 @@ impl StepReward for ChainDash {
                     // V2f2: only an armed press that also failed raw (no jump / dodge / link edge reached the physics).
                     let armed = !p.v2f_no_dodge_armed_only || self.v2e.as_ref().is_some_and(|v| v.armed_press_failed(i));
                     let cost = if c.jump_dir_choice && !dodged && armed { p.v2e_no_dodge_cost } else { 0.0 };
-                    (x.wavedash + x.links + x.landing + x.tilt + x.entry_tilt + x.alt) * scale - cost
+                    (x.wavedash + x.links + x.landing + x.tilt + x.entry_tilt + x.alt) * scale - cost * lim
                 })
                 .collect();
         }
@@ -2547,6 +2731,7 @@ mod tests {
             sum.dv_hop_n += l.dv_hop_n;
             sum.gain_n += l.gain_n;
             sum.fast_only_n += l.fast_only_n;
+            sum.hold_n += l.hold_n;
             sum.chain_entry_sum += l.chain_entry_sum;
             sum.chain_exit_sum += l.chain_exit_sum;
             sum.chain_speed_n += l.chain_speed_n;
@@ -2632,5 +2817,220 @@ mod tests {
         assert_eq!(hist, [1, 1, 0, 0, 0]);
         assert_eq!(n, 2);
         assert!((ramp / f64::from(n) - 1.25).abs() < 1e-12);
+    }
+    /// V2k-e params (v2ke_ts4.toml): V2k-d fixed + dodge-only link base 4.0, ramp 1 + 0.25 (k-1) capped 2x, links paid only on dv_xy >= 200.
+    fn v2ke_params() -> ChainDashParams {
+        ChainDashParams {
+            v2kc_dodge_link_mult: 4.0,
+            v2kd_link_ramp_step: 0.25,
+            v2kd_link_ramp_cap: 2.0,
+            v2ke_link_gain_only: true,
+            v2ke_share_cap: 0.025,
+            ..v2kd_params()
+        }
+    }
+
+    /// V2k-e defaults are V2k-d: gain rule, hold tier and share limiter all off; the hold tier's gates default to 2000 uu/s / cos 45 deg.
+    #[test]
+    fn v2ke_defaults_are_off() {
+        let d = ChainDashParams::default();
+        assert!(!d.v2ke_link_gain_only && d.v2ke_hold_link_mult == 0.0 && d.v2ke_share_cap == 0.0);
+        assert_eq!((d.v2ke_hold_min_speed, d.v2ke_hold_min_cos), (2000.0, std::f64::consts::FRAC_1_SQRT_2));
+        assert!((d.v2ke_hold_min_cos - 0.7071).abs() < 1e-4);
+        let t = v2k_ticks(&[(16.0, 3.5, 10.0, false), (-16.0, 3.5, 10.0, false), (16.0, 3.5, 10.0, true), (-16.0, 3.5, 10.0, false)]);
+        let off = ChainDashParams { v2ke_link_gain_only: false, v2ke_hold_link_mult: 0.0, v2ke_share_cap: 0.0, ..v2kd_params() };
+        assert_eq!(v2k_steps(&v2kd_params(), &t, 6), v2k_steps(&off, &t, 6));
+    }
+
+    /// V2k-e: entry + 6 dodge-only links (+250 each, all real gains): link k pays 4/2 x (1 + 0.25 (k-1), cap 2) x its V2k-c pay (tilt / alt
+    /// likewise); the entry is unchanged.
+    #[test]
+    fn v2ke_links_base_4_ramp_quarter_cap_2() {
+        assert_eq!((1..=6).map(|k| v2ke_params().v2kd_ramp(k)).collect::<Vec<_>>(), vec![1.0, 1.25, 1.5, 1.75, 2.0, 2.0]);
+        let six: Vec<(f64, f64, f64, bool)> = (0..7).map(|i| (if i % 2 == 0 { 15.0 } else { -16.0 }, 3.5, 0.0, false)).collect();
+        let per_link = |p: &ChainDashParams| -> Vec<(f64, f64, f64)> {
+            v2k_steps(p, &v2k_ticks(&six), 6).iter().filter(|x| x.links != 0.0).map(|x| (x.links, x.tilt, x.alt)).collect()
+        };
+        let (c, e) = (per_link(&v2kc_params()), per_link(&v2ke_params()));
+        assert_eq!((c.len(), e.len()), (6, 6), "{c:?} {e:?}");
+        for (k, r) in [1.0, 1.25, 1.5, 1.75, 2.0, 2.0].iter().enumerate() {
+            let f = 2.0 * r;
+            for (what, a, b) in [("links", c[k].0, e[k].0), ("tilt", c[k].1, e[k].1), ("alt", c[k].2, e[k].2)] {
+                assert!((b - f * a).abs() < 1e-9, "link {} {what}: {a} -> {b}, expected x{f}", k + 1);
+            }
+        }
+        let (cw, ew) = (v2k_run(&v2kc_params(), &six), v2k_run(&v2ke_params(), &six));
+        assert!((cw.wavedash - ew.wavedash).abs() < 1e-12 && (cw.entry_tilt - ew.entry_tilt).abs() < 1e-12, "entry unchanged");
+    }
+
+    /// Cycles (a -> b) from tick 1, 12 ticks each, then a later dodge that ends the chain.
+    fn v2ke_trace(cycles: &[(f64, f64, bool)]) -> Vec<TickSample> {
+        let mut t = Vec::new();
+        for (n, &(a, b, hop)) in cycles.iter().enumerate() {
+            t.extend(v2k_cycle(1 + 12 * n as u64, a, b, 2.0, 0.0, 0.0, hop));
+        }
+        let (last, sp) = (t.last().unwrap().tick, cycles.last().unwrap().1);
+        t.extend(v2k_cycle(last + 121, sp, sp + 250.0, 2.0, 0.0, 0.0, false));
+        t
+    }
+
+    /// v2k_steps with the decision-end car moving at vy (+ = toward the ball at +y, - = away).
+    fn v2ke_steps(p: &ChainDashParams, ticks: &[TickSample], vy: f64) -> Vec<V2ePay> {
+        let mut rw = ChainDashTracker::new(p.clone());
+        rw.reset(&st(0, car(17.0, 600.0, true, false, 1.0)));
+        ticks.chunks(6).flat_map(|d| rw.step_v2e(&st(d.last().unwrap().tick, car(17.0, vy, true, false, 1.0)), &[d.to_vec()])).collect()
+    }
+
+    /// V2k-e: a supersonic-upkeep chain (links +50 at >= 2000 uu/s, escape clause only) pays links in V2k-d and nothing in V2k-e (no base,
+    /// tilt or alt); the acceleration logging still sees both links as fast-clause-only.
+    #[test]
+    fn v2ke_fast_clause_links_pay_nothing_logging_kept() {
+        let t = v2ke_trace(&[(1500.0, 2100.0, false), (2100.0, 2150.0, false), (2150.0, 2200.0, false)]);
+        let d = v2k_sum(&v2k_steps(&v2kd_params(), &t, 6));
+        let e = v2k_sum(&v2k_steps(&v2ke_params(), &t, 6));
+        assert!(d.links > 0.0, "{d:?}");
+        assert_eq!((e.links, e.tilt, e.alt), (0.0, 0.0, 0.0), "{e:?}");
+        assert!((d.wavedash - e.wavedash).abs() < 1e-12, "entry unchanged");
+        let (l, pay) = accel_run(&v2ke_params(), &t);
+        assert_eq!((l.dv_dodge_n, l.gain_n, l.fast_only_n, l.hold_n), (2, 0, 2, 0), "{l:?}");
+        assert_eq!(pay, 0.0);
+    }
+
+    /// V2k-e: entry 1500 -> 1750, link 1 +250 (paid, k 1), link 2 +50 at 2050 (escape clause: unpaid, no ramp step, no V2f flat bonus),
+    /// link 3 +200 (paid as k 2 = x1.25, not k 3). Its credited +50 is never paid later: link 3 pays exactly its own +200 increment.
+    #[test]
+    fn v2ke_unpaid_link_no_ramp_step_no_flat_bonus() {
+        let t = v2ke_trace(&[(1500.0, 1750.0, false), (1750.0, 2000.0, false), (2000.0, 2050.0, false), (2050.0, 2250.0, false)]);
+        let links = |p: &ChainDashParams| -> Vec<f64> { v2k_steps(p, &t, 6).iter().map(|x| x.links).filter(|x| *x != 0.0).collect() };
+        let (c, e) = (links(&v2kc_params()), links(&v2ke_params()));
+        assert_eq!((c.len(), e.len()), (3, 2), "{c:?} {e:?}");
+        assert!((e[0] - 2.0 * c[0]).abs() < 1e-9, "k 1: {c:?} {e:?}");
+        assert!((e[1] - 2.0 * 1.25 * c[2]).abs() < 1e-9, "link 3 is k 2: {c:?} {e:?}");
+        // V2f flat 2nd+ link bonus: paid on the +50 link 2 in V2k-c (gain >= v2f_link_min_gain 50), not in V2k-e
+        let flat = |p: &ChainDashParams| ChainDashParams { v2f_link_bonus: 1.0, v2f_link_bonus_cap: 6.0, ..p.clone() };
+        let (cf, ef) = (links(&flat(&v2kc_params())), links(&flat(&v2ke_params())));
+        assert!((cf[1] - c[1] - 1.0).abs() < 1e-9, "V2k-c link 2 gets the flat bonus: {cf:?}");
+        assert_eq!(ef.len(), 2, "V2k-e link 2 still pays nothing: {ef:?}");
+        assert!((ef[1] - e[1] - 1.0).abs() < 1e-9, "the paid link 3 gets its flat bonus: {ef:?}");
+    }
+
+    /// V2k-e hold tier: the predicate needs the tier on, start >= 2000, no speed loss and heading cos >= 45 deg.
+    #[test]
+    fn v2ke_hold_predicate() {
+        let on = ChainDashParams { v2ke_hold_link_mult: 0.25, ..v2ke_params() };
+        assert!(on.v2ke_hold_ok(2000.0, 0.0, 0.7072) && on.v2ke_hold_ok(2100.0, 150.0, 1.0));
+        assert!(!on.v2ke_hold_ok(1999.0, 50.0, 1.0), "start below 2000");
+        assert!(!on.v2ke_hold_ok(2100.0, -1.0, 1.0), "speed loss");
+        assert!(!on.v2ke_hold_ok(2100.0, 50.0, 0.7070), "heading wider than 45 deg");
+        assert!(!on.v2ke_hold_ok(2100.0, 50.0, -1.0), "away from the ball");
+        assert!(!v2ke_params().v2ke_hold_ok(2100.0, 50.0, 1.0), "off by default");
+    }
+
+    /// V2k-e hold tier on the tracker: a fast link (2100 -> 2150, +50) toward the ball pays 0.25 x its normal pay (the same params with the
+    /// gain rule off) when enabled, 0 by default, 0 moving away from the ball, and 0 as a hop; hold-paid links are logged.
+    #[test]
+    fn v2ke_hold_tier_pays_quarter_toward_ball_only() {
+        let t = v2ke_trace(&[(1500.0, 2100.0, false), (2100.0, 2150.0, false)]);
+        let on = ChainDashParams { v2ke_hold_link_mult: 0.25, ..v2ke_params() };
+        let normal = ChainDashParams { v2ke_link_gain_only: false, ..v2ke_params() };
+        let n = v2k_sum(&v2ke_steps(&normal, &t, 2100.0));
+        let h = v2k_sum(&v2ke_steps(&on, &t, 2100.0));
+        assert!(n.links > 0.0, "{n:?}");
+        assert!((h.links - 0.25 * n.links).abs() < 1e-12 && (h.tilt - 0.25 * n.tilt).abs() < 1e-12, "{n:?} {h:?}");
+        assert_eq!(v2k_sum(&v2ke_steps(&v2ke_params(), &t, 2100.0)).links, 0.0, "off by default = strict");
+        assert_eq!(v2k_sum(&v2ke_steps(&on, &t, -2100.0)).links, 0.0, "moving away from the ball");
+        let th = v2ke_trace(&[(1500.0, 2100.0, false), (2100.0, 2150.0, true)]);
+        assert!(v2k_sum(&v2ke_steps(&normal, &th, 2100.0)).links > 0.0);
+        assert_eq!(v2k_sum(&v2ke_steps(&on, &th, 2100.0)).links, 0.0, "hops keep the strict rule");
+        let mut rw = ChainDashTracker::new(on.clone());
+        rw.reset(&st(0, car(17.0, 600.0, true, false, 1.0)));
+        let mut held = 0;
+        for d in t.chunks(6) {
+            rw.step_v2e(&st(d.last().unwrap().tick, car(17.0, 2100.0, true, false, 1.0)), &[d.to_vec()]);
+            held += rw.log.hold_n;
+        }
+        assert_eq!(held, 1);
+    }
+
+    /// V2k-e hold tier: a link that loses speed (2100 -> 2080, the air hwm 2200 still credits +100) pays with the gain rule off but not as a
+    /// hold link (dv < 0). The escape-hold guard is off here so the touchdown itself stays valid.
+    #[test]
+    fn v2ke_hold_tier_zero_on_speed_loss() {
+        let mut t = v2ke_trace(&[(1500.0, 2100.0, false), (2100.0, 2080.0, false)]);
+        for s in t.iter_mut().filter(|s| (15..=19).contains(&s.tick)) {
+            s.hspeed = 2200.0;
+        }
+        let base = ChainDashParams { v2kc_escape_hold: false, ..v2ke_params() };
+        let on = ChainDashParams { v2ke_hold_link_mult: 0.25, ..base.clone() };
+        let normal = ChainDashParams { v2ke_link_gain_only: false, ..base };
+        assert!(v2k_sum(&v2ke_steps(&normal, &t, 2100.0)).links > 0.0, "the trace credits a gain");
+        assert_eq!(v2k_sum(&v2ke_steps(&on, &t, 2100.0)).links, 0.0, "speed loss: no hold pay");
+    }
+
+    /// Feeds `steps` (chain, total) per bucket key 1..; returns the scale used in each bucket.
+    fn limiter_run(cap: f64, buckets: &[Vec<(f64, f64)>]) -> Vec<f64> {
+        let mut l = ShareLimiter::new(cap);
+        buckets
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let key = 300_000 * (i as u64 + 1);
+                let m = l.scale(key);
+                for &(c, o) in b {
+                    let (m2, _) = l.observe(key, c * m, c * m + o);
+                    assert_eq!(m2, m, "constant within a bucket");
+                }
+                m
+            })
+            .collect()
+    }
+
+    /// V2k-e share limiter: exactly 1 at or below the cap; above it the closed form puts the share exactly at the cap.
+    #[test]
+    fn v2ke_share_limiter_scale_for() {
+        assert_eq!(ShareLimiter::scale_for(0.025, 0.02), 1.0);
+        assert_eq!(ShareLimiter::scale_for(0.025, 0.025), 1.0);
+        assert_eq!(ShareLimiter::scale_for(0.0, 0.5), 1.0, "off");
+        let (cap, share) = (0.025, 0.06);
+        let m = ShareLimiter::scale_for(cap, share);
+        let (c, o) = (share, 1.0 - share);
+        assert!((m * c / (m * c + o) - cap).abs() < 1e-12, "{m}");
+        assert_eq!(ShareLimiter::scale_for(0.025, 0.999), V2KE_MIN_SCALE);
+    }
+
+    /// V2k-e share limiter: a 2% raw share never scales (exactly 1 in every bucket); a 6% raw share is cut from the 2nd bucket on and the
+    /// post-limiter share is the cap; one bucket forever (no step source) stays 1.
+    #[test]
+    fn v2ke_share_limiter_noop_below_cap_holds_above() {
+        let steps = |c: f64| vec![(c, 1.0 - c); 50];
+        let below = limiter_run(0.025, &vec![steps(0.02); 20]);
+        assert!(below.iter().all(|&m| m == 1.0), "{below:?}");
+        let above = limiter_run(0.025, &vec![steps(0.06); 20]);
+        assert_eq!(above[0], 1.0, "first bucket has no history");
+        for &m in &above[1..] {
+            let post = m * 0.06 / (m * 0.06 + 0.94);
+            assert!((post - 0.025).abs() < 1e-6, "{above:?} {post}");
+        }
+        let mut l = ShareLimiter::new(0.025);
+        for _ in 0..100 {
+            l.observe(0, 0.5, 1.0);
+        }
+        assert_eq!(l.scale(0), 1.0, "no step source");
+        // a rise from 2% to 6% is followed by the EMA (0.2 per bucket) and the scale drops monotonically
+        let mut b = vec![steps(0.02); 5];
+        b.extend(vec![steps(0.06); 15]);
+        let r = limiter_run(0.025, &b);
+        assert!(r[..6].iter().all(|&m| m == 1.0) && r[6..].windows(2).all(|w| w[1] <= w[0]) && *r.last().unwrap() < 0.45, "{r:?}");
+    }
+
+    /// V2k-e share limiter: the same steps reported in a different order (another thread interleaving) give a bit-identical scale sequence.
+    #[test]
+    fn v2ke_share_limiter_is_order_independent() {
+        let buckets: Vec<Vec<(f64, f64)>> =
+            (0..12).map(|i| (0..40).map(|j| (0.001 * f64::from((i * 7 + j * 13) % 17), 0.1 + 0.01 * f64::from((i + j) % 9))).collect()).collect();
+        let rev: Vec<Vec<(f64, f64)>> = buckets.iter().map(|b| b.iter().rev().copied().collect()).collect();
+        let (a, b) = (limiter_run(0.025, &buckets), limiter_run(0.025, &rev));
+        assert!(a.iter().any(|&m| m < 1.0), "the test bites: {a:?}");
+        assert_eq!(a.iter().map(|m| m.to_bits()).collect::<Vec<_>>(), b.iter().map(|m| m.to_bits()).collect::<Vec<_>>());
     }
 }

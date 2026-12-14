@@ -273,6 +273,39 @@ escape clause). They are written only by a trainer built from this commit, so th
   links matter. dv_xy is horizontal speed change (not forward speed), and a link that settles at the next dodge measures speed at that dodge tick. Chains still active at an
   episode reset are not counted as ended (same as `links per chain`).
 
+**V2k-e (STAGED, not launched; Emmett's restart spec after V2k-d lost its H2H vs `1797194517`, 2026-12-14; Gene has not approved the restart).**
+Rewards `experiments/v2ke_ts4.toml` (extends `v2kd_ts4.toml`), train template `experiments/train_v2ke_ts4.toml` (= `train_v2kd_ts4.toml` with the reward file and
+`keep_checkpoints` 3 -> 10), launcher `experiments/v2ke_ts4_launch.sh` (run dir `/opt/dlami/nvme/v2/v2ke_ts4` symlinked at `~/ippo_runs/v2ke_ts4`, refuses a run dir off the
+NVMe volume, tmux `v2ke_ts4`, `START_CK` pinned to `v2kc_ts4/checkpoints/1797221072` (76,763.9M, the V2k-c save V2k-d started from) with actor, critic and Adam states,
+`v2kc_ts4` `policy_versions` copied in, binary `/opt/dlami/nvme/v2/ts4_v2ke_bin/indococo-train`), H2H gate `experiments/v2ke_h2h_gate.sh <checkpoint> [out]`.
+- **Link pay**: `v2kc_dodge_link_mult` 12.0 -> 4.0; ramp `v2kd_link_ramp_step` 0.25, `v2kd_link_ramp_cap` 2.0 (1, 1.25, 1.5, 1.75, 2, 2...). Hop links unchanged (V2k-c pay, no ramp,
+  reset `ramp_k`).
+- **Gain-only links** (`v2ke_link_gain_only`, `ChainDashParams::v2ke_gain_ok`): in `step_v2e`'s settle block, dv = v_xy at the settle tick - `pend_start` (the same dv as the
+  acceleration logging). dv >= `v2j_min_gain` (200) -> `link_mult` 1. Otherwise the link stays in the chain (the `v2j_escape_speed` 2000 clause still passes the V2j guard)
+  but `link_mult` 0: no net-gain base (so no link tilt / alternating, which multiply it), no V2f flat and no V2h landing bonus; its high-water increment is still credited, so a
+  later link never pays it; a dodge-only unpaid link undoes its `ramp_k` step (the next dodge-only link keeps its k). `V2h/link fast-clause-only frac` keeps counting such links.
+  The V2k-c escape-hold guard only acts on fast-clause links, so it no longer moves pay.
+- **Hold tier** (off: `v2ke_hold_link_mult` 0.0 = exactly the strict rule; planned 0.25): a dodge-only link that fails the gain rule pays `link_mult` = `v2ke_hold_link_mult`
+  (x its whole normal ramped pay incl. tilt / alt / flat bonuses, and it advances the ramp) when `pend_start` >= `v2ke_hold_min_speed` (2000), dv >= 0, and
+  cos(horizontal car velocity, car -> ball) >= `v2ke_hold_min_cos` (0.7071 = 45 deg; read from the decision-end `StateView`, shortcut: not the settle tick). Hops: strict.
+  Metric `V2h/link hold-paid frac` (hold-paid / settled links).
+- **Share limiter** (`v2ke_share_cap` 0.025, `ShareLimiter` in chain_dash.rs, cap set by `rewards/config.rs` via `set_share_limiter_cap`, asserted in [0, 1)): pipeline
+  `CombinedReward::get_rewards` (v2e chain branch) -> per step |chain_dash weighted| and the summed |weighted| of all terms -> `share_limiter_observe(team::global_step(), ..)`
+  adds them as fixed-point integers to the bucket of the current learner step count (published once per iteration) -> when the step count changes, the closed bucket's raw share
+  (chain sum / that bucket's scale, ratio of sums) enters an EMA (0.2 per iteration) -> next scale = 1 at or below the cap, else cap (1 - s) / ((1 - cap) s) (floor 0.01) ->
+  `ChainDash::get_rewards` multiplies all chain pay and the no-dodge cost by `share_limiter_scale(global_step)`. Deterministic: integer sums commute, the scale is constant within an
+  iteration. No step source (h2h, tests) = scale 1. Metrics `V2h/chain share limiter scale`, `V2h/chain share limiter raw share`.
+- **Kept**: the V2e regulator (`v2e_reg_hard` 0.03, per-step EMA, `V2e/Chain regulator mult`) is inherited unchanged. In V2k-d it held `RewardShare/chain_dash` at ~2.0-2.4%
+  (mult 0.23-0.39 by 77,450M), and it trims even below its cap (0.89 at V2k-c's 1.4%). `V2h/chain pay share total` spiked to 30-60% on single iterations while
+  `RewardShare/chain_dash` stayed ~2%: it ignores `setter_scale` (likely the Galactus drills, where chain pay is zeroed). Read `RewardShare/chain_dash` for the real share.
+- **Step-up** (every mode >= 45% vs 1797194517 at +100M and +200M), config only: `v2kc_dodge_link_mult = 6.0`, `v2ke_share_cap = 0.03`.
+- **Checkpoints**: one save is 182M on EC2 (actor 31M, critic 31M, policy / value Adam 61M each); 10 kept = ~1.8G vs 34G free on `/opt/dlami/nvme` (2026-12-14).
+- **H2H gate**: 3v3, then 1v1, then 2v2, 216 games, 8 threads vs `v2kb_seed/1797194517`, `win_rate_decisive`, stops at the first mode below 45%; exit 0 pass, 1 below, 2 error.
+  It only reads; nothing is wired to stop training.
+- **Tests**: `rewards::chain_dash v2ke_*` (defaults off; base 4 / ramp 0.25 cap 2 vs V2k-c; fast-clause links pay 0 but are logged; an unpaid link takes no ramp step and no flat
+  bonus; hold predicate and tracker: 0.25x toward the ball, 0 by default, away, on speed loss or as a hop; limiter closed form, no-op below the cap, holds the cap above it, order
+  independent), `rewards::config v2ke_ts4_reward_template`, `setters v2ke_ts4_train_template_mix`.
+
 **V2k-c (entry tilt x2, dodge-only links x2, alternating x1.5, escape-clause hold guard; Emmett's spec after the V2k-b pay-share audit, Gene approved the swap, 2026-12-13, hot restart from v2kb_ts4).**
 Rewards `experiments/v2kc_ts4.toml` (extends `v2kb_ts4.toml`), train template `experiments/train_v2kc_ts4.toml` (= `train_v2kb_ts4.toml` with only the reward file changed),
 launcher `experiments/v2kc_ts4_launch.sh` (run dir `/opt/dlami/nvme/v2/v2kc_ts4` symlinked at `~/ippo_runs/v2kc_ts4`, tmux `v2kc_ts4`, `START_CK` = newest numeric

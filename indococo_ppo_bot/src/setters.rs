@@ -3309,4 +3309,13 @@ mod snapshot_format_tests {
         assert_eq!(d.replace("rewards_v2kd_ts4.toml", "rewards_v2kc_ts4.toml"), c, "identical but the reward file");
         assert!(d.contains("reward_config = \"/tmp/r/rewards_v2kd_ts4.toml\"") && d.contains("critic_warmup_steps = 0"));
     }
+    /// V2k-e train template: train_v2kd_ts4 with only the reward file and keep_checkpoints 3 -> 10.
+    #[test]
+    fn v2ke_ts4_train_template_mix() {
+        let body = |f: &str| f.lines().filter(|l| !l.starts_with('#')).collect::<Vec<_>>().join("\n");
+        let e = body(include_str!("../experiments/train_v2ke_ts4.toml"));
+        let d = body(include_str!("../experiments/train_v2kd_ts4.toml"));
+        assert_eq!(e.replace("rewards_v2ke_ts4.toml", "rewards_v2kd_ts4.toml").replace("keep_checkpoints = 10", "keep_checkpoints = 3"), d);
+        assert!(e.contains("keep_checkpoints = 10") && e.contains("critic_warmup_steps = 0"));
+    }
 }

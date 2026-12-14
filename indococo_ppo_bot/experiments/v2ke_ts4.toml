@@ -1,0 +1,26 @@
+# V2k-e (TS4; Emmett's restart spec after V2k-d lost its H2H vs 1797194517 (77,465M: 42.6 / 24.1 / 13.9% in 1v1 / 2v2 / 3v3), Indonesian
+# Coconut 2026-12-14; STAGED, not launched: Gene has not approved the restart) = v2kd_ts4.toml (fixed: hop pay pinned, hops reset the ramp) with:
+#  - dodge-only link base: v2kc_dodge_link_mult 12.0 -> 4.0 (~1 mean entry per first link by the V2k-d sizing: 12.0 was ~3x).
+#  - chain-length ramp 1 + 0.25 (k - 1), capped 2x (was 1 + 0.5 (k - 1) capped 3x). Hops still reset the ramp (ramp_k).
+#  - links paid only on a real speed gain (v2ke_link_gain_only): dv_xy across the link >= v2j_min_gain 200. The v_xy >= 2000 escape clause
+#    (v2j_escape_speed, kept) still keeps a fast link in the chain and in the logging (V2h/link fast-clause-only frac), but it pays nothing
+#    (no base, tilt, alternating, V2f flat or V2h landing pay) and does not advance the ramp. The V2k-c escape-hold guard is moot for pay.
+#  - hop links: unchanged, V2k-c pay (0.1 x the unscaled base, no ramp).
+#  - share limiter (v2ke_share_cap 0.025): the chain_dash term's share of the summed |weighted| reward (ratio of sums per learner iteration,
+#    EMA 0.2 per iteration) above 2.5% scales all chain_dash pay to sit at 2.5% from the next iteration; exactly 1 at or below. Logged as
+#    V2h/chain share limiter scale (+ V2h/chain share limiter raw share).
+#  - kept as inherited: the V2e regulator (v2e_reg_hard 0.03, per-step EMA, V2e/Chain regulator mult). It held V2k-d's actual
+#    RewardShare/chain_dash at ~2.0-2.4% (mult 0.23-0.39 at the end) and also trims below its cap (0.89 at V2k-c's 1.4%). Set
+#    v2e_reg_hard = 1.0 here to make the share limiter the only share control.
+#  - hold tier (v2ke_hold_link_mult, default 0.0 = off, exactly the strict rule above): a dodge-only link starting at >= 2000 uu/s
+#    (v2ke_hold_min_speed) that lost no speed and heads toward the ball (cos >= v2ke_hold_min_cos 0.7071 = 45 deg) pays mult x its normal
+#    link pay; planned value 0.25 (set v2ke_hold_link_mult = 0.25 below to turn it on). Logged as V2h/link hold-paid frac.
+# Planned step-up (Emmett: every mode >= 45% vs 1797194517 at +100M and +200M), config-only: v2kc_dodge_link_mult = 6.0, v2ke_share_cap = 0.03.
+extends = "v2kd_ts4.toml"
+
+[chain_dash]
+v2kc_dodge_link_mult = 4.0
+v2kd_link_ramp_step = 0.25
+v2kd_link_ramp_cap = 2.0
+v2ke_link_gain_only = true
+v2ke_share_cap = 0.025

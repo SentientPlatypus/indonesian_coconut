@@ -734,6 +734,7 @@ impl RewardConfig {
             ("chain_dash", w.chain_dash, {
                 crate::v2e::set_chain_reg_params(self.chain_dash.v2e_reg_target, self.chain_dash.v2e_reg_hard);
                 super::chain_dash::set_tick_metric_guards(&self.chain_dash);
+                super::chain_dash::set_share_limiter_cap(self.chain_dash.v2ke_share_cap);
                 Box::new(ChainDash::new(self.chain_dash.clone()))
             }),
             ("boost_waste", w.boost_waste, Box::new(BoostWaste::new(self.boost_waste.clone()))),
@@ -1745,5 +1746,29 @@ mod extends_tests {
         assert_eq!(&same, cp, "guards, pose gates, window and the other bonuses unchanged");
         assert_eq!(d.weights.chain_dash, c.weights.chain_dash);
         let _ = d.build();
+    }
+    /// V2k-e reward (TS4): v2kd_ts4 with link base 4.0, ramp step 0.25 / cap 2, the gain-only link rule and a 2.5% share limiter; hold tier off
+    /// (mult 0, gates 2000 uu/s / cos 45 deg); every other chain_dash field (incl. the V2e regulator 0.015 / 0.03) and the weights are v2kd_ts4's.
+    #[test]
+    fn v2ke_ts4_reward_template() {
+        let e = RewardConfig::from_file(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/experiments/v2ke_ts4.toml"))).expect("v2ke_ts4.toml");
+        let d = RewardConfig::from_file(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/experiments/v2kd_ts4.toml"))).expect("v2kd_ts4.toml");
+        let (p, dp) = (&e.chain_dash, &d.chain_dash);
+        assert_eq!((p.v2kc_dodge_link_mult, p.v2kd_link_ramp, p.v2kd_link_ramp_step, p.v2kd_link_ramp_cap), (4.0, true, 0.25, 2.0));
+        assert_eq!((p.v2ke_link_gain_only, p.v2ke_share_cap, p.v2ke_hold_link_mult), (true, 0.025, 0.0));
+        assert_eq!((p.v2j_min_gain, p.v2j_escape_speed, p.v2kd_hop_of_dodge_base, p.v2k_hop_link_mult), (200.0, 2000.0, false, 0.1));
+        assert_eq!((p.v2e_reg_target, p.v2e_reg_hard), (0.015, 0.03));
+        assert!(!dp.v2ke_link_gain_only && dp.v2ke_share_cap == 0.0, "v2kd_ts4 behaves as before");
+        let same = super::ChainDashParams {
+            v2kc_dodge_link_mult: 12.0,
+            v2kd_link_ramp_step: 0.5,
+            v2kd_link_ramp_cap: 3.0,
+            v2ke_link_gain_only: false,
+            v2ke_share_cap: 0.0,
+            ..p.clone()
+        };
+        assert_eq!(&same, dp, "guards, pose gates, window and the other bonuses unchanged");
+        assert_eq!(e.weights.chain_dash, d.weights.chain_dash);
+        let _ = e.build();
     }
 }
