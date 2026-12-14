@@ -2818,14 +2818,14 @@ mod tests {
         assert_eq!(n, 2);
         assert!((ramp / f64::from(n) - 1.25).abs() < 1e-12);
     }
-    /// V2k-e params (v2ke_ts4.toml): V2k-d fixed + dodge-only link base 4.0, ramp 1 + 0.25 (k-1) capped 2x, links paid only on dv_xy >= 200.
+    /// V2k-e params (v2ke_ts4.toml): V2k-d fixed + dodge-only link base 2.0, ramp 1 + 0.25 (k-1) capped 2x, links paid only on dv_xy >= 200.
     fn v2ke_params() -> ChainDashParams {
         ChainDashParams {
-            v2kc_dodge_link_mult: 4.0,
+            v2kc_dodge_link_mult: 2.0,
             v2kd_link_ramp_step: 0.25,
             v2kd_link_ramp_cap: 2.0,
             v2ke_link_gain_only: true,
-            v2ke_share_cap: 0.025,
+            v2ke_share_cap: 0.015,
             ..v2kd_params()
         }
     }
@@ -2842,10 +2842,10 @@ mod tests {
         assert_eq!(v2k_steps(&v2kd_params(), &t, 6), v2k_steps(&off, &t, 6));
     }
 
-    /// V2k-e: entry + 6 dodge-only links (+250 each, all real gains): link k pays 4/2 x (1 + 0.25 (k-1), cap 2) x its V2k-c pay (tilt / alt
+    /// V2k-e: entry + 6 dodge-only links (+250 each, all real gains): link k pays 2/2 (= V2k-c's base) x (1 + 0.25 (k-1), cap 2) x its V2k-c pay (tilt / alt
     /// likewise); the entry is unchanged.
     #[test]
-    fn v2ke_links_base_4_ramp_quarter_cap_2() {
+    fn v2ke_links_base_2_ramp_quarter_cap_2() {
         assert_eq!((1..=6).map(|k| v2ke_params().v2kd_ramp(k)).collect::<Vec<_>>(), vec![1.0, 1.25, 1.5, 1.75, 2.0, 2.0]);
         let six: Vec<(f64, f64, f64, bool)> = (0..7).map(|i| (if i % 2 == 0 { 15.0 } else { -16.0 }, 3.5, 0.0, false)).collect();
         let per_link = |p: &ChainDashParams| -> Vec<(f64, f64, f64)> {
@@ -2854,7 +2854,7 @@ mod tests {
         let (c, e) = (per_link(&v2kc_params()), per_link(&v2ke_params()));
         assert_eq!((c.len(), e.len()), (6, 6), "{c:?} {e:?}");
         for (k, r) in [1.0, 1.25, 1.5, 1.75, 2.0, 2.0].iter().enumerate() {
-            let f = 2.0 * r;
+            let f = *r; // base 2.0 / V2k-c 2.0 = 1x, times the ramp
             for (what, a, b) in [("links", c[k].0, e[k].0), ("tilt", c[k].1, e[k].1), ("alt", c[k].2, e[k].2)] {
                 assert!((b - f * a).abs() < 1e-9, "link {} {what}: {a} -> {b}, expected x{f}", k + 1);
             }
@@ -2904,8 +2904,8 @@ mod tests {
         let links = |p: &ChainDashParams| -> Vec<f64> { v2k_steps(p, &t, 6).iter().map(|x| x.links).filter(|x| *x != 0.0).collect() };
         let (c, e) = (links(&v2kc_params()), links(&v2ke_params()));
         assert_eq!((c.len(), e.len()), (3, 2), "{c:?} {e:?}");
-        assert!((e[0] - 2.0 * c[0]).abs() < 1e-9, "k 1: {c:?} {e:?}");
-        assert!((e[1] - 2.0 * 1.25 * c[2]).abs() < 1e-9, "link 3 is k 2: {c:?} {e:?}");
+        assert!((e[0] - c[0]).abs() < 1e-9, "k 1: {c:?} {e:?}");
+        assert!((e[1] - 1.25 * c[2]).abs() < 1e-9, "link 3 is k 2: {c:?} {e:?}");
         // V2f flat 2nd+ link bonus: paid on the +50 link 2 in V2k-c (gain >= v2f_link_min_gain 50), not in V2k-e
         let flat = |p: &ChainDashParams| ChainDashParams { v2f_link_bonus: 1.0, v2f_link_bonus_cap: 6.0, ..p.clone() };
         let (cf, ef) = (links(&flat(&v2kc_params())), links(&flat(&v2ke_params())));

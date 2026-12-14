@@ -1754,8 +1754,8 @@ mod extends_tests {
         let e = RewardConfig::from_file(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/experiments/v2ke_ts4.toml"))).expect("v2ke_ts4.toml");
         let d = RewardConfig::from_file(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/experiments/v2kd_ts4.toml"))).expect("v2kd_ts4.toml");
         let (p, dp) = (&e.chain_dash, &d.chain_dash);
-        assert_eq!((p.v2kc_dodge_link_mult, p.v2kd_link_ramp, p.v2kd_link_ramp_step, p.v2kd_link_ramp_cap), (4.0, true, 0.25, 2.0));
-        assert_eq!((p.v2ke_link_gain_only, p.v2ke_share_cap, p.v2ke_hold_link_mult), (true, 0.025, 0.0));
+        assert_eq!((p.v2kc_dodge_link_mult, p.v2kd_link_ramp, p.v2kd_link_ramp_step, p.v2kd_link_ramp_cap), (2.0, true, 0.25, 2.0));
+        assert_eq!((p.v2ke_link_gain_only, p.v2ke_share_cap, p.v2ke_hold_link_mult), (true, 0.015, 0.0));
         assert_eq!((p.v2j_min_gain, p.v2j_escape_speed, p.v2kd_hop_of_dodge_base, p.v2k_hop_link_mult), (200.0, 2000.0, false, 0.1));
         assert_eq!((p.v2e_reg_target, p.v2e_reg_hard), (0.015, 0.03));
         assert!(!dp.v2ke_link_gain_only && dp.v2ke_share_cap == 0.0, "v2kd_ts4 behaves as before");
