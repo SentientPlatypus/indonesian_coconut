@@ -3328,7 +3328,14 @@ mod snapshot_format_tests {
         let start = e.find("[[state_setters]]\nkind = \"chain_link_drill\"").expect("drill entry");
         let end = start + e[start..].find("timeout_s = 3.0\n").expect("drill entry end") + "timeout_s = 3.0\n".len();
         let rest = format!("{}{}", &e[..start], &e[end..]);
-        assert_eq!(rest.replace("rewards_v2ke_ts4.toml", "rewards_v2kd_ts4.toml").replace("keep_checkpoints = 10", "keep_checkpoints = 3"), d);
+        // launch mix fix: chain_seed 0.164 -> 0.11 is the only other difference
+        let seed_old = "[[state_setters]]\nkind = \"chain_seed\"\nweight = 0.164\n";
+        let seed_new = "[[state_setters]]\nkind = \"chain_seed\"\nweight = 0.11\n";
+        assert!(rest.contains(seed_new) && d.contains(seed_old));
+        assert_eq!(
+            rest.replace("rewards_v2ke_ts4.toml", "rewards_v2kd_ts4.toml").replace("keep_checkpoints = 10", "keep_checkpoints = 3").replace(seed_new, seed_old),
+            d
+        );
         assert!(e.contains("keep_checkpoints = 10") && e.contains("critic_warmup_steps = 0"));
         #[derive(Deserialize)]
         struct Mix {
@@ -3350,6 +3357,21 @@ mod snapshot_format_tests {
             for opp in [None, Some("past"), Some("TM13"), Some("TM3_final"), Some("galactus")] {
                 assert!((0.10..0.13).contains(&share(pt, opp)), "{pt} {opp:?}: {}", share(pt, opp));
             }
+        }
+        // launch mix fix (approved constraint): Titan-seeded episodes (V2g chain_seed + the drill) <= 22% of every self-play mode
+        let seeded = |pt: usize| {
+            let tot: f32 = mix.state_setters.iter().map(|w| w.effective_weight(pt, None)).sum();
+            let titan: f32 = mix
+                .state_setters
+                .iter()
+                .filter(|w| w.kind.label() == "chain_seed" || w.kind.label() == crate::chain_seed::LINK_DRILL)
+                .map(|w| w.effective_weight(pt, None))
+                .sum();
+            titan / tot
+        };
+        for pt in 1..=3 {
+            assert!(seeded(pt) <= 0.22, "{pt}v{pt} self-play Titan-seeded share {}", seeded(pt));
+            assert!(seeded(pt) > 0.20, "{pt}v{pt} self-play Titan-seeded share {} (chain_seed cut too far)", seeded(pt));
         }
     }
 }

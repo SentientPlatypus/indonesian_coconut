@@ -355,9 +355,12 @@ and to `train_v2ke_ts4.toml` the `chain_link_drill` setter entry. All new params
     re-jump's landing, so a jump followed by a dodge is fine) or `STALL_TICKS` 72 ticks after a touchdown with no dodge. Fed from the V2e trace ticks (decision-end state
     without one) in `DrillEnd::is_terminal` / `BotTruncate`; any other episode has no monitor, so normal play is unaffected. Metrics `LinkDrill/rejump end share`,
     `LinkDrill/stall end share`.
-  - Mix: 12% of the self-play mix in every mode, 12% vs past in 1v1 / 3v3 and vs TM13 / TM3_final in 3v3 (weight 0.1478, `mode_weights` 2v2 0.1396, `opp_weights` past
-    0.1574, TM13 / TM3_final 0.1669), taken proportionally from every other entry (selection normalizes by the total); the other opponent contexts land at ~10.7-12.6%. With
-    the V2g `chain_seed` (0.164, ~13.5% after the drill) Titan-seeded episodes are ~25-26% of self-play.
+  - Mix: 12% of the self-play mix in every mode, 12% vs past in 1v1 / 3v3 and vs TM13 / TM3_final in 3v3 (weight 0.1405, `mode_weights` 2v2 0.1323, `opp_weights` past
+    0.15, TM13 / TM3_final 0.1595), taken proportionally from every other entry (selection normalizes by the total); the other opponent contexts land at ~10.7-12.6%.
+  - Launch mix fix (approved cap: Titan-seeded episodes <= 22% of self-play): the V2g `chain_seed` weight 0.164 -> 0.11 in `train_v2ke_ts4.toml` (with 0.164 the
+    seeded share was ~25.3% in 1v1 / 3v3 and ~26.1% in 2v2). Now chain_seed + drill = 21.40% of 1v1 / 3v3 self-play (chain_seed ~9.4%) and 21.98% of 2v2 self-play
+    (chain_seed ~10.0%; 2v2 binds, since its replay entry is off); the drill weights above were re-derived to stay at 12%. `setters v2ke_ts4_train_template_mix`
+    asserts 20% < seeded share <= 22% in every self-play mode. (`train_v2ke_ts4.toml` header wording fixed: link base 2.5 via `v2kc_dodge_link_mult`, share cap 0.02.)
 - **Tests**: `rewards::chain_dash v2ke_rev4_defaults_off_identical`, `v2ke_defer_*` (no link pays 0; paid once on the first paid link; unpaid fast-clause link does not
   release), `v2ke_quick_redodge_mult`, `v2ke_flip_cancelled_dodge_is_never_an_entry`, `v2ke_barrel_roll_after_rejump_pays_nothing`,
   `v2ke_drill_seed_next_dodge_is_a_paid_link`; `chain_seed speed_weighted_pick_slow_3x_deterministic`, `seed_quaternion_is_xyzw`, `link_drill_end_rules`;
