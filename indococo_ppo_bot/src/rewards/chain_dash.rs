@@ -20,7 +20,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::StepReward;
-use crate::consts::{CAR_MAX_SPEED, TICKS_PER_SECOND};
+use crate::consts::{BACK_WALL_Y, CAR_MAX_SPEED, TICKS_PER_SECOND};
 use crate::state::{CarView, StateView};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -169,9 +169,10 @@ pub struct ChainDashParams {
     pub v2ke_link_gain_only: bool,
     /// V2k-e hold tier (Gene / Emmett 2026-12-14, off by default): with `v2ke_link_gain_only`, a dodge-only link that misses the gain
     /// rule but started at v_xy >= `v2ke_hold_min_speed` (2000) pays `v2ke_hold_link_mult` x its normal (ramped) dodge-link pay, incl.
-    /// tilt / alternating / flat bonuses, when it lost no speed (dv_xy >= 0) and the car's horizontal velocity heads toward the ball
-    /// (cos(velocity, car->ball) >= `v2ke_hold_min_cos`, 0.7071 = 45 deg). A hold-paid link advances the ramp like a paid link. Hop links
-    /// are unaffected (strict rule). 0.0 = off, exactly the strict rule (planned value 0.25).
+    /// tilt / alternating / flat bonuses, when it lost no speed (dv_xy >= 0) and the car's horizontal velocity heads toward the ball OR
+    /// toward its own net (team decision 2026-12-14: max(cos(velocity, car->ball), cos(velocity, car->own goal)) >= `v2ke_hold_min_cos`,
+    /// 0.5 = 60 deg; see [`v2ke_hold_cos`]). A hold-paid link advances the ramp like a paid link. Hop links are unaffected (strict rule).
+    /// 0.0 = off, exactly the strict rule (planned value 0.25).
     /// shortcut: the heading is read from the decision-end state (car vel / ball pos), not the settle tick (the trace has no vel vector).
     pub v2ke_hold_link_mult: f64,
     pub v2ke_hold_min_speed: f64,
@@ -186,6 +187,16 @@ pub struct ChainDashParams {
 /// shortcut: fixed 1 uu/s, make it a param if Chiefs' replays show legit supersonic links shedding a few uu/s on touchdown.
 pub const V2KC_HOLD_TOL: f64 = 1.0;
 
+
+/// V2k-e hold tier heading: the best cosine between the car's horizontal velocity and the horizontal directions car -> ball and
+/// car -> its own goal center (x 0, y = -`attack_sign` x `BACK_WALL_Y`: blue defends -5120, orange +5120). 0 for a zero velocity or a car on a target.
+fn v2ke_hold_cos(c: &CarView, state: &StateView) -> f64 {
+    let h = c.vel.truncate().normalize_or_zero();
+    let to_ball = (state.ball.pos - c.pos).truncate().normalize_or_zero();
+    let own_goal_y = -c.attack_sign() * BACK_WALL_Y;
+    let to_net = (glam::DVec2::new(0.0, own_goal_y) - c.pos.truncate()).normalize_or_zero();
+    h.dot(to_ball).max(h.dot(to_net))
+}
 impl ChainDashParams {
     /// V2k: tilt bonus for an entry / link touchdown (V2k-b: entries may have their own; 0 = the link bonus).
     fn v2k_tilt_mult(&self, entry: bool) -> f64 {
@@ -233,7 +244,7 @@ impl ChainDashParams {
         !self.v2ke_link_gain_only || self.v2j_min_gain <= 0.0 || dv >= self.v2j_min_gain
     }
 
-    /// V2k-e hold tier: a link that started at `start` uu/s, gained `dv` and settled with velocity-to-ball cosine `cos` is hold-paid
+    /// V2k-e hold tier: a link that started at `start` uu/s, gained `dv` and settled with heading cosine `cos` ([`v2ke_hold_cos`]) is hold-paid
     /// (the caller also requires: not a hop, failed the gain rule). False when the tier is off.
     fn v2ke_hold_ok(&self, start: f64, dv: f64, cos: f64) -> bool {
         self.v2ke_hold_link_mult > 0.0 && start >= self.v2ke_hold_min_speed && dv >= 0.0 && cos >= self.v2ke_hold_min_cos
@@ -498,7 +509,7 @@ impl Default for ChainDashParams {
             v2ke_link_gain_only: false,
             v2ke_hold_link_mult: 0.0,
             v2ke_hold_min_speed: 2000.0,
-            v2ke_hold_min_cos: std::f64::consts::FRAC_1_SQRT_2,
+            v2ke_hold_min_cos: 0.5,
             v2ke_share_cap: 0.0,
         }
     }
@@ -1270,8 +1281,8 @@ impl ChainDashTracker {
             };
             let to_ball = (state.ball.pos - c.pos).truncate().normalize_or_zero();
             let toward_ball = c.vel.truncate().dot(to_ball) > 0.0;
-            // V2k-e hold tier: heading of the horizontal velocity vs the car -> ball direction (0 if either is zero)
-            let ball_cos = c.vel.truncate().normalize_or_zero().dot(to_ball);
+            // V2k-e hold tier: heading of the horizontal velocity vs car -> ball or car -> own goal (best of the two)
+            let hold_cos = v2ke_hold_cos(c, state);
             if d.pending_link {
                 d.link_max_z = d.link_max_z.max(c.pos.z);
             }
@@ -1420,8 +1431,8 @@ impl ChainDashTracker {
                     // V2k-e: a link is paid only on a real speed gain (a fast-clause link keeps the chain, pays nothing, and its
                     // credited gain is never paid later). Same dv as the acceleration logging below.
                     let gain_ok = p.v2ke_gain_ok(s.hspeed - pend_start);
-                    // V2k-e hold tier (off at mult 0): a fast dodge-only link that held speed toward the ball pays a fraction
-                    let hold = !gain_ok && !pend_hop && p.v2ke_hold_ok(pend_start, s.hspeed - pend_start, ball_cos);
+                    // V2k-e hold tier (off at mult 0): a fast dodge-only link that held speed toward the ball or own net pays a fraction
+                    let hold = !gain_ok && !pend_hop && p.v2ke_hold_ok(pend_start, s.hspeed - pend_start, hold_cos);
                     let link_mult = if gain_ok { 1.0 } else if hold { p.v2ke_hold_link_mult } else { 0.0 };
                     if link_mult <= 0.0 && !pend_hop {
                         // an unpaid dodge-only link does not count toward the ramp: undo its k step. If the next dodge already
@@ -2830,13 +2841,13 @@ mod tests {
         }
     }
 
-    /// V2k-e defaults are V2k-d: gain rule, hold tier and share limiter all off; the hold tier's gates default to 2000 uu/s / cos 45 deg.
+    /// V2k-e defaults are V2k-d: gain rule, hold tier and share limiter all off; the hold tier's gates default to 2000 uu/s / cos 60 deg.
     #[test]
     fn v2ke_defaults_are_off() {
         let d = ChainDashParams::default();
         assert!(!d.v2ke_link_gain_only && d.v2ke_hold_link_mult == 0.0 && d.v2ke_share_cap == 0.0);
-        assert_eq!((d.v2ke_hold_min_speed, d.v2ke_hold_min_cos), (2000.0, std::f64::consts::FRAC_1_SQRT_2));
-        assert!((d.v2ke_hold_min_cos - 0.7071).abs() < 1e-4);
+        assert_eq!((d.v2ke_hold_min_speed, d.v2ke_hold_min_cos), (2000.0, 0.5));
+        assert!((d.v2ke_hold_min_cos - 60f64.to_radians().cos()).abs() < 1e-12);
         let t = v2k_ticks(&[(16.0, 3.5, 10.0, false), (-16.0, 3.5, 10.0, false), (16.0, 3.5, 10.0, true), (-16.0, 3.5, 10.0, false)]);
         let off = ChainDashParams { v2ke_link_gain_only: false, v2ke_hold_link_mult: 0.0, v2ke_share_cap: 0.0, ..v2kd_params() };
         assert_eq!(v2k_steps(&v2kd_params(), &t, 6), v2k_steps(&off, &t, 6));
@@ -2876,9 +2887,17 @@ mod tests {
 
     /// v2k_steps with the decision-end car moving at vy (+ = toward the ball at +y, - = away).
     fn v2ke_steps(p: &ChainDashParams, ticks: &[TickSample], vy: f64) -> Vec<V2ePay> {
+        v2ke_steps_team(p, ticks, vy, 0)
+    }
+
+    /// [`v2ke_steps`] for a car on `team` (0 blue defends y -5120, 1 orange defends +5120); the ball sits at y +3000.
+    fn v2ke_steps_team(p: &ChainDashParams, ticks: &[TickSample], vy: f64, team: u8) -> Vec<V2ePay> {
         let mut rw = ChainDashTracker::new(p.clone());
-        rw.reset(&st(0, car(17.0, 600.0, true, false, 1.0)));
-        ticks.chunks(6).flat_map(|d| rw.step_v2e(&st(d.last().unwrap().tick, car(17.0, vy, true, false, 1.0)), &[d.to_vec()])).collect()
+        rw.reset(&st(0, CarView { team, ..car(17.0, 600.0, true, false, 1.0) }));
+        ticks
+            .chunks(6)
+            .flat_map(|d| rw.step_v2e(&st(d.last().unwrap().tick, CarView { team, ..car(17.0, vy, true, false, 1.0) }), &[d.to_vec()]))
+            .collect()
     }
 
     /// V2k-e: a supersonic-upkeep chain (links +50 at >= 2000 uu/s, escape clause only) pays links in V2k-d and nothing in V2k-e (no base,
@@ -2914,22 +2933,60 @@ mod tests {
         assert!((ef[1] - e[1] - 1.0).abs() < 1e-9, "the paid link 3 gets its flat bonus: {ef:?}");
     }
 
-    /// V2k-e hold tier: the predicate needs the tier on, start >= 2000, no speed loss and heading cos >= 45 deg.
+    /// V2k-e hold tier: the predicate needs the tier on, start >= 2000, no speed loss and heading cos >= 0.5 (60 deg, ball or own net).
     #[test]
     fn v2ke_hold_predicate() {
         let on = ChainDashParams { v2ke_hold_link_mult: 0.25, ..v2ke_params() };
-        assert!(on.v2ke_hold_ok(2000.0, 0.0, 0.7072) && on.v2ke_hold_ok(2100.0, 150.0, 1.0));
+        assert!(on.v2ke_hold_ok(2000.0, 0.0, 0.5) && on.v2ke_hold_ok(2100.0, 150.0, 1.0));
         assert!(!on.v2ke_hold_ok(1999.0, 50.0, 1.0), "start below 2000");
         assert!(!on.v2ke_hold_ok(2100.0, -1.0, 1.0), "speed loss");
-        assert!(!on.v2ke_hold_ok(2100.0, 50.0, 0.7070), "heading wider than 45 deg");
-        assert!(!on.v2ke_hold_ok(2100.0, 50.0, -1.0), "away from the ball");
+        assert!(!on.v2ke_hold_ok(2100.0, 50.0, 0.4999), "heading wider than 60 deg");
+        assert!(!on.v2ke_hold_ok(2100.0, 50.0, -1.0), "away from the ball and own net");
         assert!(!v2ke_params().v2ke_hold_ok(2100.0, 50.0, 1.0), "off by default");
     }
 
-    /// V2k-e hold tier on the tracker: a fast link (2100 -> 2150, +50) toward the ball pays 0.25 x its normal pay (the same params with the
-    /// gain rule off) when enabled, 0 by default, 0 moving away from the ball, and 0 as a hop; hold-paid links are logged.
+    /// Car at the origin with horizontal velocity at `deg` (from +x), ball at `ball` (x, y), on `team`.
+    fn hold_cos_at(team: u8, deg: f64, ball: (f64, f64)) -> f64 {
+        let (sn, cs) = deg.to_radians().sin_cos();
+        let c = CarView { team, pos: DVec3::new(0.0, 0.0, 17.0), vel: DVec3::new(2100.0 * cs, 2100.0 * sn, 0.0), ..car(17.0, 0.0, true, false, 1.0) };
+        let s = StateView { ball: BallView { pos: DVec3::new(ball.0, ball.1, 93.0), ..BallView::default() }, ..st(0, c.clone()) };
+        v2ke_hold_cos(&c, &s)
+    }
+
+    /// V2k-e hold heading (ball OR own net within 60 deg): blue defends y -5120, orange y +5120.
     #[test]
-    fn v2ke_hold_tier_pays_quarter_toward_ball_only() {
+    fn v2ke_hold_cos_ball_or_own_net() {
+        let on = ChainDashParams { v2ke_hold_link_mult: 0.25, ..v2ke_params() };
+        let pass = |cos: f64| on.v2ke_hold_ok(2100.0, 50.0, cos);
+        // blue heading -y at its own net with the ball behind (+y)
+        let c = hold_cos_at(0, -90.0, (0.0, 3000.0));
+        assert!((c - 1.0).abs() < 1e-12 && pass(c), "own net, ball behind: {c}");
+        // 55 deg off the ball (ball +y), net behind: passes on the ball
+        let c = hold_cos_at(0, 90.0 - 55.0, (0.0, 3000.0));
+        assert!((c - 55f64.to_radians().cos()).abs() < 1e-9 && pass(c), "55 deg off the ball: {c}");
+        // ball at 40 deg, blue net at -90 deg, heading -25 deg: 65 deg off both
+        let b = 40f64.to_radians();
+        let c = hold_cos_at(0, -25.0, (3000.0 * b.cos(), 3000.0 * b.sin()));
+        assert!((c - 65f64.to_radians().cos()).abs() < 1e-9 && !pass(c), "65 deg off both: {c}");
+        // blue heading +y at the opponent goal, ball to the side (+x): 90 deg off the ball, 180 off its net
+        let c = hold_cos_at(0, 90.0, (3000.0, 0.0));
+        assert!(c.abs() < 1e-12 && !pass(c), "opponent goal, ball to the side: {c}");
+        // own-net side per team, ball to the side (+x): +y is orange's own net, -y is blue's
+        assert!(pass(hold_cos_at(1, 90.0, (3000.0, 0.0))), "orange own net is +y");
+        assert!(pass(hold_cos_at(0, -90.0, (3000.0, 0.0))), "blue own net is -y");
+        assert!(!pass(hold_cos_at(1, -90.0, (3000.0, 0.0))), "orange heading -y is the opponent goal");
+        // a car off the goal axis: orange car at (2000, 1000) heading straight at (0, 5120), ball behind
+        let to = glam::DVec2::new(-2000.0, 4120.0).normalize();
+        let c2 = CarView { team: 1, pos: DVec3::new(2000.0, 1000.0, 17.0), vel: DVec3::new(to.x, to.y, 0.0) * 2100.0, ..car(17.0, 0.0, true, false, 1.0) };
+        let s2 = StateView { ball: BallView { pos: DVec3::new(2000.0, -3000.0, 93.0), ..BallView::default() }, ..st(0, c2.clone()) };
+        assert!((v2ke_hold_cos(&c2, &s2) - 1.0).abs() < 1e-12);
+    }
+
+    /// V2k-e hold tier on the tracker: a fast link (2100 -> 2150, +50) toward the ball pays 0.25 x its normal pay (the same params with the
+    /// gain rule off) when enabled, 0 by default, the same toward the own net with the ball behind, 0 moving away from both, and 0 as a
+    /// hop; hold-paid links are logged.
+    #[test]
+    fn v2ke_hold_tier_pays_quarter_toward_ball_or_own_net() {
         let t = v2ke_trace(&[(1500.0, 2100.0, false), (2100.0, 2150.0, false)]);
         let on = ChainDashParams { v2ke_hold_link_mult: 0.25, ..v2ke_params() };
         let normal = ChainDashParams { v2ke_link_gain_only: false, ..v2ke_params() };
@@ -2938,7 +2995,9 @@ mod tests {
         assert!(n.links > 0.0, "{n:?}");
         assert!((h.links - 0.25 * n.links).abs() < 1e-12 && (h.tilt - 0.25 * n.tilt).abs() < 1e-12, "{n:?} {h:?}");
         assert_eq!(v2k_sum(&v2ke_steps(&v2ke_params(), &t, 2100.0)).links, 0.0, "off by default = strict");
-        assert_eq!(v2k_sum(&v2ke_steps(&on, &t, -2100.0)).links, 0.0, "moving away from the ball");
+        let net = v2k_sum(&v2ke_steps_team(&on, &t, -2100.0, 0));
+        assert!((net.links - h.links).abs() < 1e-12, "blue heading at its own net (ball behind) pays the same: {net:?} {h:?}");
+        assert_eq!(v2k_sum(&v2ke_steps_team(&on, &t, -2100.0, 1)).links, 0.0, "orange moving away from the ball and its own net");
         let th = v2ke_trace(&[(1500.0, 2100.0, false), (2100.0, 2150.0, true)]);
         assert!(v2k_sum(&v2ke_steps(&normal, &th, 2100.0)).links > 0.0);
         assert_eq!(v2k_sum(&v2ke_steps(&on, &th, 2100.0)).links, 0.0, "hops keep the strict rule");

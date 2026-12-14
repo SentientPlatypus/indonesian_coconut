@@ -287,7 +287,10 @@ NVMe volume, tmux `v2ke_ts4`, `START_CK` pinned to `v2kc_ts4/checkpoints/1797221
   The V2k-c escape-hold guard only acts on fast-clause links, so it no longer moves pay.
 - **Hold tier** (off: `v2ke_hold_link_mult` 0.0 = exactly the strict rule; planned 0.25): a dodge-only link that fails the gain rule pays `link_mult` = `v2ke_hold_link_mult`
   (x its whole normal ramped pay incl. tilt / alt / flat bonuses, and it advances the ramp) when `pend_start` >= `v2ke_hold_min_speed` (2000), dv >= 0, and
-  cos(horizontal car velocity, car -> ball) >= `v2ke_hold_min_cos` (0.7071 = 45 deg; read from the decision-end `StateView`, shortcut: not the settle tick). Hops: strict.
+  the horizontal car velocity heads toward the ball OR its own net: `v2ke_hold_cos` = max(cos(v, car -> ball), cos(v, car -> own goal center (0, -`attack_sign` x `BACK_WALL_Y`):
+  blue y -5120, orange y +5120)) >= `v2ke_hold_min_cos` (0.5 = 60 deg; team decision 2026-12-14, Chiefs' Titan data: ~68.8% of Titan's 2000+ no-speed-loss non-kickoff
+  links vs 44.9% for ball-only 45 deg, `/workspace/replay-analysis/chain_curriculum/titan_highspeed_link_direction/findings.md`; read from the decision-end `StateView`,
+  shortcut: not the settle tick). Hops: strict.
   Metric `V2h/link hold-paid frac` (hold-paid / settled links).
 - **Share limiter** (`v2ke_share_cap` 0.02, just under V2k-d's 2.0-2.4% collapse share, above V2k-c's ~1.4%; a backstop not the guard, `ShareLimiter` in chain_dash.rs, cap set by `rewards/config.rs` via `set_share_limiter_cap`, asserted in [0, 1)): pipeline
   `CombinedReward::get_rewards` (v2e chain branch) -> per step |chain_dash weighted| and the summed |weighted| of all terms -> `share_limiter_observe(team::global_step(), ..)`
@@ -298,12 +301,13 @@ NVMe volume, tmux `v2ke_ts4`, `START_CK` pinned to `v2kc_ts4/checkpoints/1797221
 - **Kept**: the V2e regulator (`v2e_reg_hard` 0.03, per-step EMA, `V2e/Chain regulator mult`) is inherited unchanged. In V2k-d it held `RewardShare/chain_dash` at ~2.0-2.4%
   (mult 0.23-0.39 by 77,450M), and it trims even below its cap (0.89 at V2k-c's 1.4%). `V2h/chain pay share total` spiked to 30-60% on single iterations while
   `RewardShare/chain_dash` stayed ~2%: it ignores `setter_scale` (likely the Galactus drills, where chain pay is zeroed). Read `RewardShare/chain_dash` for the real share.
-- **Step-up** (every mode >= 45% vs 1797194517 at +100M and +200M), config only: `v2kc_dodge_link_mult = 3.0`, then the hold tier (gate pending Chiefs' 2000+ link angles; Emmett prefers toward the ball or own net over strict 45 deg).
+- **Step-up** (every mode >= 45% vs 1797194517 at +100M and +200M), config only: base 3.0 (`v2kc_dodge_link_mult = 3.0`), then the hold tier at 0.25 (`v2ke_hold_link_mult = 0.25`; gate ball or own net within 60 deg).
 - **Checkpoints**: one save is 182M on EC2 (actor 31M, critic 31M, policy / value Adam 61M each); 10 kept = ~1.8G vs 34G free on `/opt/dlami/nvme` (2026-12-14).
 - **H2H gate**: 3v3, then 1v1, then 2v2, 216 games, 8 threads vs `v2kb_seed/1797194517`, `win_rate_decisive`, stops at the first mode below 45%; exit 0 pass, 1 below, 2 error.
   It only reads; nothing is wired to stop training.
 - **Tests**: `rewards::chain_dash v2ke_*` (defaults off; base 2.5 / ramp 0.25 cap 2 vs V2k-c; fast-clause links pay 0 but are logged; an unpaid link takes no ramp step and no flat
-  bonus; hold predicate and tracker: 0.25x toward the ball, 0 by default, away, on speed loss or as a hop; limiter closed form, no-op below the cap, holds the cap above it, order
+  bonus; hold predicate and tracker: 0.25x toward the ball or (ball behind) toward the own net, 0 by default, away from both, on speed loss or as a hop;
+  hold heading: own net with the ball behind passes, 55 deg off the ball passes, 65 deg off both fails, opponent goal with the ball to the side fails, blue -y / orange +y own nets; limiter closed form, no-op below the cap, holds the cap above it, order
   independent), `rewards::config v2ke_ts4_reward_template`, `setters v2ke_ts4_train_template_mix`.
 
 **V2k-c (entry tilt x2, dodge-only links x2, alternating x1.5, escape-clause hold guard; Emmett's spec after the V2k-b pay-share audit, Gene approved the swap, 2026-12-13, hot restart from v2kb_ts4).**

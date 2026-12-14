@@ -13,9 +13,12 @@
 #    RewardShare/chain_dash at ~2.0-2.4% (mult 0.23-0.39 at the end) and also trims below its cap (0.89 at V2k-c's 1.4%). Set
 #    v2e_reg_hard = 1.0 here to make the share limiter the only share control.
 #  - hold tier (v2ke_hold_link_mult, default 0.0 = off, exactly the strict rule above): a dodge-only link starting at >= 2000 uu/s
-#    (v2ke_hold_min_speed) that lost no speed and heads toward the ball (cos >= v2ke_hold_min_cos 0.7071 = 45 deg) pays mult x its normal
-#    link pay; planned value 0.25 (set v2ke_hold_link_mult = 0.25 below to turn it on). Logged as V2h/link hold-paid frac.
-# Planned step-up (Emmett: every mode >= 45% vs 1797194517 at +100M and +200M), config-only: v2kc_dodge_link_mult = 3.0, then the hold tier (Emmett prefers 'toward the ball or own net' over strict 45 deg pending Chiefs' 2000+ link angles).
+#    (v2ke_hold_min_speed) that lost no speed and heads toward the ball OR toward its own net (horizontal velocity within 60 deg of
+#    car->ball or car->own goal: v2ke_hold_min_cos default 0.5) pays mult x its normal link pay. Logged as V2h/link hold-paid frac.
+#    Step-up: set v2ke_hold_link_mult = 0.25 below. Gate = ball or own net within 60 deg (team decision 2026-12-14 10:30; Chiefs' Titan
+#    data: covers ~68.8% of Titan's 2000+ no-speed-loss non-kickoff links vs 44.9% for ball-only 45 deg; source
+#    /workspace/replay-analysis/chain_curriculum/titan_highspeed_link_direction/findings.md).
+# Planned step-up (Emmett: every mode >= 45% vs 1797194517 at +100M and +200M), config-only: base 3.0 (v2kc_dodge_link_mult = 3.0), then the hold tier at 0.25 (v2ke_hold_link_mult = 0.25; gate ball or own net within 60 deg).
 extends = "v2kd_ts4.toml"
 
 [chain_dash]
@@ -24,3 +27,4 @@ v2kd_link_ramp_step = 0.25
 v2kd_link_ramp_cap = 2.0
 v2ke_link_gain_only = true
 v2ke_share_cap = 0.02
+v2ke_hold_link_mult = 0.0  # hold tier OFF until the step-up (then 0.25)

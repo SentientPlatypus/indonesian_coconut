@@ -1748,7 +1748,7 @@ mod extends_tests {
         let _ = d.build();
     }
     /// V2k-e reward (TS4): v2kd_ts4 with link base 4.0, ramp step 0.25 / cap 2, the gain-only link rule and a 2.5% share limiter; hold tier off
-    /// (mult 0, gates 2000 uu/s / cos 45 deg); every other chain_dash field (incl. the V2e regulator 0.015 / 0.03) and the weights are v2kd_ts4's.
+    /// (mult 0, gates 2000 uu/s / ball or own net within cos 60 deg); every other chain_dash field (incl. the V2e regulator 0.015 / 0.03) and the weights are v2kd_ts4's.
     #[test]
     fn v2ke_ts4_reward_template() {
         let e = RewardConfig::from_file(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/experiments/v2ke_ts4.toml"))).expect("v2ke_ts4.toml");
@@ -1756,6 +1756,7 @@ mod extends_tests {
         let (p, dp) = (&e.chain_dash, &d.chain_dash);
         assert_eq!((p.v2kc_dodge_link_mult, p.v2kd_link_ramp, p.v2kd_link_ramp_step, p.v2kd_link_ramp_cap), (2.5, true, 0.25, 2.0));
         assert_eq!((p.v2ke_link_gain_only, p.v2ke_share_cap, p.v2ke_hold_link_mult), (true, 0.02, 0.0));
+        assert_eq!((p.v2ke_hold_min_speed, p.v2ke_hold_min_cos), (2000.0, 0.5));
         assert_eq!((p.v2j_min_gain, p.v2j_escape_speed, p.v2kd_hop_of_dodge_base, p.v2k_hop_link_mult), (200.0, 2000.0, false, 0.1));
         assert_eq!((p.v2e_reg_target, p.v2e_reg_hard), (0.015, 0.03));
         assert!(!dp.v2ke_link_gain_only && dp.v2ke_share_cap == 0.0, "v2kd_ts4 behaves as before");
