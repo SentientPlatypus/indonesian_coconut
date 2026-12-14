@@ -250,6 +250,29 @@ dashes more (the wrong habit); what matters for rare events is the size of each 
   v2kd_fix_hop_link_resets_the_ramp (3 dodge links, hop, 2 dodge links: ramps 1, 1.5, 2, hop, 1, 1.5); v2kd_links_ramp_and_hops_tenth_of_dodge_base and
   rewards::config v2kd_ts4_reward_template updated to the pinned hop pay.
 
+**Chain-dash acceleration logging + dashboard panel (Gene "Also add acceleration to dashboard gui, that will tell us whether we are chaindashing correctly", 2026-12-14).**
+Logging only: no reward pay changes. The metrics show whether chain links speed the car up (real chain dashes) or keep it at top speed (farming the `v_xy >= 2000`
+escape clause). They are written only by a trainer built from this commit, so the running v2kd_ts4 trainer does not log them until its next restart on a new build.
+- **Pipeline**: per-tick trace -> `ChainDashTracker::step_v2e` -> on each settled link (`pend_idx >= 1`, the same set as the V2k-d link k histogram) the tracker adds
+  dv_xy = v_xy at the settle tick - v_xy just before the link's dodge (`pend_start`), signed, to `ChainLog` (dodge-only and hop separately, `pend_hop`); on each chain end
+  (demo, new non-link dodge, failed link guard, dirty touchdown, link-window timeout) `ChainLog::end_chain_speed` records the chain's `start_speed` (v_xy before the entry
+  dodge) and `last_land_speed` (v_xy at the last clean floor touchdown) for chains with >= 1 link -> `ChainDash::extra_metrics` -> `combined.rs` reports `V2h/<key>` as the
+  average over the steps that had such a link / chain -> `metrics.jsonl` -> dashboard `snap.sh` slim extract -> `render_v2.py`.
+- **New metrics** (none of these existed before; the closest were `Player/Speed`, an overall average, and `Events/Chain length`):
+  `V2h/link dv_xy mean`, `V2h/link dv_xy mean dodge`, `V2h/link dv_xy mean hop` (uu/s gained per settled link), `V2h/chain entry speed`, `V2h/chain exit speed` (uu/s),
+  `V2h/link speed-gain frac` (share of settled links with dv_xy >= `v2j_min_gain` 200), `V2h/link fast-clause-only frac` (share with dv_xy < 200 that passed only via
+  v_xy >= `v2j_escape_speed` 2000).
+- **Dashboard** (`/workspace/dash/snap.sh` + `render_v2.py`, not in the repo; backups `*.bak_accel_20261214`): a new row of 3 panels appended below the V2j extra row, same
+  style, canvas 2000x2380; everything above keeps its pixel position, and the hardware strip is unchanged. Panels: "Chain-dash acceleration: speed gained per link (dv_xy)"
+  (all / dodge-only / hop, with 0 and +200 reference lines), "Chain-dash acceleration: chain entry vs exit speed" (twin axis: exit - entry), and "Chain-dash acceleration:
+  real speed-gain vs fast-clause-only links" (%). Until the keys appear, each panel shows "pending next restart". `DASH_ACCEL=0` hides the row. `snap.sh` now also pulls the
+  7 new keys.
+- **Test**: `rewards::chain_dash accel_logging_link_dv_chain_speeds_and_fast_clause` (entry + 2 dodge links +250 each: dv 250, entry 600 -> exit 1350; hopped 2nd link goes to
+  the hop split; supersonic +50 links at >= 2000: dv 50, gain frac 0, fast-only 2/2).
+- Known limits: shortcut: like the other V2h rates, each metric is a per-step mean averaged over steps, not weighted by links per step; weight by counts if steps with many
+  links matter. dv_xy is horizontal speed change (not forward speed), and a link that settles at the next dodge measures speed at that dodge tick. Chains still active at an
+  episode reset are not counted as ended (same as `links per chain`).
+
 **V2k-c (entry tilt x2, dodge-only links x2, alternating x1.5, escape-clause hold guard; Emmett's spec after the V2k-b pay-share audit, Gene approved the swap, 2026-12-13, hot restart from v2kb_ts4).**
 Rewards `experiments/v2kc_ts4.toml` (extends `v2kb_ts4.toml`), train template `experiments/train_v2kc_ts4.toml` (= `train_v2kb_ts4.toml` with only the reward file changed),
 launcher `experiments/v2kc_ts4_launch.sh` (run dir `/opt/dlami/nvme/v2/v2kc_ts4` symlinked at `~/ippo_runs/v2kc_ts4`, tmux `v2kc_ts4`, `START_CK` = newest numeric

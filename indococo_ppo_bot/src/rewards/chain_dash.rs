@@ -763,6 +763,20 @@ struct ChainLog {
     link_k: [u32; 5],
     ramp_sum: f64,
     ramp_n: u32,
+    /// Acceleration logging (2026-12-14, Gene "add acceleration to dashboard"): settled links' dv_xy = v_xy at the settle
+    /// tick - v_xy just before the link's dodge (signed), summed separately for dodge-only and hop links, plus how many
+    /// settled links gained >= v2j_min_gain and how many passed the speed guard only through the v_xy >= escape clause.
+    dv_dodge_sum: f64,
+    dv_dodge_n: u32,
+    dv_hop_sum: f64,
+    dv_hop_n: u32,
+    gain_n: u32,
+    fast_only_n: u32,
+    /// Ended chains with >= 1 link: summed chain entry speed (v_xy before the entry dodge) and exit speed (v_xy at the
+    /// chain's last clean floor touchdown).
+    chain_entry_sum: f64,
+    chain_exit_sum: f64,
+    chain_speed_n: u32,
 }
 
 impl ChainLog {
@@ -770,6 +784,16 @@ impl ChainLog {
     fn end_chain(&mut self, links: u32) {
         self.chains_ended += 1;
         self.chain_links_ended += links;
+    }
+
+    /// Acceleration logging: a chain of `v` ended now (at speed `now`). Only chains with >= 1 link count; the exit speed is
+    /// the chain's last clean floor touchdown (`last_land_speed`), or `now` if none is recorded.
+    fn end_chain_speed(&mut self, v: &V2eChain, now: f64) {
+        if v.links >= 1 {
+            self.chain_entry_sum += v.start_speed;
+            self.chain_exit_sum += v.last_land_speed.unwrap_or(now);
+            self.chain_speed_n += 1;
+        }
     }
 }
 
@@ -1093,6 +1117,7 @@ impl ChainDashTracker {
                 if s.demoed {
                     if d.v2e.active {
                         self.log.end_chain(d.v2e.links);
+                        self.log.end_chain_speed(&d.v2e, s.hspeed);
                     }
                     *d = CarDash::default();
                     continue;
@@ -1196,6 +1221,7 @@ impl ChainDashTracker {
                         // a new (non-link) dodge ends the current chain
                         if v.active {
                             self.log.end_chain(v.links);
+                            self.log.end_chain_speed(v, d.prev_hspeed);
                         }
                         pay.links -= v2f_clawback(&d.v2e, d.prev_hspeed, &p);
                         let (last, last_speed) = (d.v2e.last_floor_land, d.v2e.last_land_speed);
@@ -1221,6 +1247,7 @@ impl ChainDashTracker {
                 if settle_before && v.active && !settle_ok {
                     // V2j: the link's touchdown failed a guard: no pay, the chain ends
                     self.log.end_chain(v.links);
+                    self.log.end_chain_speed(v, s.hspeed);
                     pay.links -= v2f_clawback(v, s.hspeed, &p);
                     v.active = false;
                     d.pending_link = false;
@@ -1237,6 +1264,19 @@ impl ChainDashTracker {
                             self.log.ramp_sum += ramp;
                             self.log.ramp_n += 1;
                         }
+                        // Acceleration logging only (no pay change): signed dv_xy across the link, split dodge / hop
+                        let dv = s.hspeed - pend_start;
+                        let lg = &mut self.log;
+                        if pend_hop {
+                            lg.dv_hop_sum += dv;
+                            lg.dv_hop_n += 1;
+                        } else {
+                            lg.dv_dodge_sum += dv;
+                            lg.dv_dodge_n += 1;
+                        }
+                        let gained = p.v2j_min_gain <= 0.0 || dv >= p.v2j_min_gain;
+                        lg.gain_n += u32::from(gained);
+                        lg.fast_only_n += u32::from(!gained && p.v2j_escape_speed > 0.0 && s.hspeed >= p.v2j_escape_speed);
                     }
                     if landed {
                         // V2k: Titan roll-tilt touchdown (x this link's pay) and alternating tilt (dodge-only 2nd+ links)
@@ -1283,6 +1323,7 @@ impl ChainDashTracker {
                 }
                 if dirty && v.active {
                     self.log.end_chain(v.links);
+                    self.log.end_chain_speed(v, s.hspeed);
                     pay.links -= v2f_clawback(v, s.hspeed, &p);
                     v.active = false;
                     d.pending_link = false;
@@ -1307,6 +1348,7 @@ impl ChainDashTracker {
                     if let Some(l) = v.last_floor_land {
                         if tick.saturating_sub(l) > link_window {
                             self.log.end_chain(v.links);
+                            self.log.end_chain_speed(v, s.hspeed);
                             pay.links -= v2f_clawback(v, s.hspeed, &p);
                             v.active = false;
                         }
@@ -1365,6 +1407,14 @@ impl StepReward for ChainDash {
             ("link k share 4", f64::from(l.link_k[3]) / f64::from(kn), kn > 0),
             ("link k share 5+", f64::from(l.link_k[4]) / f64::from(kn), kn > 0),
             ("mean link ramp mult", l.ramp_sum / f64::from(l.ramp_n.max(1)), l.ramp_n > 0),
+            // Acceleration logging (per step with such a link / chain; combined.rs averages over those steps)
+            ("link dv_xy mean", (l.dv_dodge_sum + l.dv_hop_sum) / f64::from((l.dv_dodge_n + l.dv_hop_n).max(1)), l.dv_dodge_n + l.dv_hop_n > 0),
+            ("link dv_xy mean dodge", l.dv_dodge_sum / f64::from(l.dv_dodge_n.max(1)), l.dv_dodge_n > 0),
+            ("link dv_xy mean hop", l.dv_hop_sum / f64::from(l.dv_hop_n.max(1)), l.dv_hop_n > 0),
+            ("chain entry speed", l.chain_entry_sum / f64::from(l.chain_speed_n.max(1)), l.chain_speed_n > 0),
+            ("chain exit speed", l.chain_exit_sum / f64::from(l.chain_speed_n.max(1)), l.chain_speed_n > 0),
+            ("link speed-gain frac", f64::from(l.gain_n) / f64::from((l.dv_dodge_n + l.dv_hop_n).max(1)), l.dv_dodge_n + l.dv_hop_n > 0),
+            ("link fast-clause-only frac", f64::from(l.fast_only_n) / f64::from((l.dv_dodge_n + l.dv_hop_n).max(1)), l.dv_dodge_n + l.dv_hop_n > 0),
         ]
     }
 
@@ -2480,6 +2530,68 @@ mod tests {
             assert!(c[i] > 0.0 && (d[i] - f * c[i]).abs() < 1e-9, "link {}: {} -> {}, expected x{f}", i + 1, c[i], d[i]);
         }
         assert!(c[3] > 0.0 && (d[3] - c[3]).abs() < 1e-12, "hop link pays V2k-c hop pay");
+    }
+
+    /// Runs a trace (6 ticks per decision) through a fresh tracker; returns the summed acceleration-logging counters and
+    /// the summed link pay.
+    fn accel_run(p: &ChainDashParams, ticks: &[TickSample]) -> (ChainLog, f64) {
+        let mut rw = ChainDashTracker::new(p.clone());
+        rw.reset(&st(0, car(17.0, 600.0, true, false, 1.0)));
+        let (mut sum, mut pay) = (ChainLog::default(), 0.0);
+        for d in ticks.chunks(6) {
+            pay += rw.step_v2e(&st(d.last().unwrap().tick, car(17.0, 0.0, true, false, 1.0)), &[d.to_vec()]).iter().map(|x| x.links).sum::<f64>();
+            let l = rw.log;
+            sum.dv_dodge_sum += l.dv_dodge_sum;
+            sum.dv_dodge_n += l.dv_dodge_n;
+            sum.dv_hop_sum += l.dv_hop_sum;
+            sum.dv_hop_n += l.dv_hop_n;
+            sum.gain_n += l.gain_n;
+            sum.fast_only_n += l.fast_only_n;
+            sum.chain_entry_sum += l.chain_entry_sum;
+            sum.chain_exit_sum += l.chain_exit_sum;
+            sum.chain_speed_n += l.chain_speed_n;
+        }
+        (sum, pay)
+    }
+
+    /// Acceleration logging (2026-12-14): entry + 2 dodge-only links (+250 uu/s each from 600), ended by a later dodge:
+    /// dodge dv mean 250, no hops, gain frac 1, fast-only 0, chain entry 600 -> exit 1350 (last landing). The same chain with
+    /// a hopped 2nd link splits the dv by hop. A supersonic chain whose links gain only +50 at >= 2000 uu/s (escape clause)
+    /// logs dv 50, gain frac 0, fast-only frac 1. Logging only: pay is unchanged by reading it.
+    #[test]
+    fn accel_logging_link_dv_chain_speeds_and_fast_clause() {
+        let later = |mut ticks: Vec<TickSample>, sp: f64| {
+            let last = ticks.last().unwrap().tick;
+            ticks.extend(v2k_cycle(last + 121, sp, sp + 250.0, 2.0, 0.0, 0.0, false));
+            ticks
+        };
+        let p = v2kd_params();
+        let t = later(v2k_ticks(&[(15.0, 3.5, 0.0, false), (-16.0, 3.5, 0.0, false), (15.0, 3.5, 0.0, false)]), 1350.0);
+        let (l, _) = accel_run(&p, &t);
+        assert_eq!((l.dv_dodge_n, l.dv_hop_n), (2, 0), "{l:?}");
+        assert!((l.dv_dodge_sum / 2.0 - 250.0).abs() < 1e-9, "{l:?}");
+        assert_eq!((l.gain_n, l.fast_only_n), (2, 0));
+        assert_eq!(l.chain_speed_n, 1, "{l:?}");
+        assert!((l.chain_entry_sum - 600.0).abs() < 1e-9 && (l.chain_exit_sum - 1350.0).abs() < 1e-9, "{l:?}");
+
+        let th = later(v2k_ticks(&[(15.0, 3.5, 0.0, false), (-16.0, 3.5, 0.0, false), (15.0, 3.5, 0.0, true)]), 1350.0);
+        let (l, _) = accel_run(&p, &th);
+        assert_eq!((l.dv_dodge_n, l.dv_hop_n), (1, 1), "{l:?}");
+        assert!((l.dv_hop_sum - 250.0).abs() < 1e-9, "{l:?}");
+
+        // supersonic upkeep: entry 1500 -> 2100 (a chain must start below v2e_chain_start_max 1600), then two links +50
+        // each (2100 -> 2150 -> 2200), all >= 2000
+        let mut ts_fast = Vec::new();
+        for (n, (a, b)) in [(1500.0, 2100.0), (2100.0, 2150.0), (2150.0, 2200.0)].iter().enumerate() {
+            ts_fast.extend(v2k_cycle(1 + 12 * n as u64, *a, *b, 2.0, 0.0, 0.0, false));
+        }
+        let ts_fast = later(ts_fast, 2200.0);
+        let (l, _) = accel_run(&p, &ts_fast);
+        assert_eq!(l.dv_dodge_n + l.dv_hop_n, 2, "{l:?}");
+        assert!(((l.dv_dodge_sum + l.dv_hop_sum) / 2.0 - 50.0).abs() < 1e-9, "{l:?}");
+        assert_eq!((l.gain_n, l.fast_only_n), (0, 2), "{l:?}");
+        assert_eq!(l.chain_speed_n, 1);
+        assert!((l.chain_entry_sum - 1500.0).abs() < 1e-9 && (l.chain_exit_sum - 2200.0).abs() < 1e-9, "{l:?}");
     }
 
     /// V2k-d defaults are V2k-c: ramp off, hop links as V2k-c.
