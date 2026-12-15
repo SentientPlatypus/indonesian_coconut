@@ -1761,7 +1761,7 @@ mod extends_tests {
         let d = RewardConfig::from_file(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/experiments/v2kd_ts4.toml"))).expect("v2kd_ts4.toml");
         let (p, dp) = (&e.chain_dash, &d.chain_dash);
         assert_eq!((p.v2kc_dodge_link_mult, p.v2kd_link_ramp, p.v2kd_link_ramp_step, p.v2kd_link_ramp_cap), (2.5, true, 0.25, 2.0));
-        assert_eq!((p.v2ke_link_gain_only, p.v2ke_share_cap, p.v2ke_hold_link_mult), (true, 0.02, 0.0));
+        assert_eq!((p.v2ke_link_gain_only, p.v2ke_share_cap, p.v2ke_hold_link_mult), (true, 0.05, 0.0)); // rev 7 live: cap 2% -> 5%
         assert_eq!((p.v2ke_hold_min_speed, p.v2ke_hold_min_cos), (2000.0, 0.5));
         assert_eq!((p.v2j_min_gain, p.v2j_escape_speed, p.v2kd_hop_of_dodge_base, p.v2k_hop_link_mult), (200.0, 2000.0, false, 0.1));
         assert_eq!((p.v2e_reg_target, p.v2e_reg_hard), (0.015, 0.03));

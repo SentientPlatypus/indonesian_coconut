@@ -454,6 +454,9 @@ tmux `v2ke7_ts4` + `v2ke7_gate`, binary `/opt/dlami/nvme/v2/ts4_v2ke7_bin/indoco
   (`$RUN/start_scores.txt`, `<n>v<n> <wr> <wins> <losses>`, from `/opt/dlami/nvme/v2/v2kd_start_h2h/run_seed.sh`), STOP if a save is more than `DROP_ONCE` (0.10) below
   start once, or more than `DROP_TWO` (0.05) below on two gated saves in a row of that mode; PASS lines log the delta vs start. At the first gated save >= resume +
   `RECOVERY_AT` (200M) it logs `RECOVERY CHECK +200M: 3v3 = X% (target Y% = start + 10 pts: MET|BELOW)` once (`RECOVERY_GAIN` 0.10; log only, never a stop). No start file -> the watcher refuses to start.
+- **Live cap change (2026-12-15, team)**: `[chain_dash] v2ke_share_cap` 0.02 -> 0.05 (`v2ke_ts4.toml`; reward config, no Rust / rebuild). The live run got it as a
+  `[chain_dash]` override appended to `$RUN/rewards_v2ke_ts4.toml` (merged over the `extends` chain) and a clean resume from its newest save (all Adam states);
+  at 0.02 the normal-game chain share sat at ~4.5-5.7% and the limiter held chain pay at ~0.34-0.44x. The limiter EMA restarts with the process.
 - **Seed A value-only warm-up** (`train_v2ke_ts4.toml` `critic_warmup_steps = 77480300000`, absolute): seed A pairs V2k-d's 77,465.3M actor with 1797264298's critic and
   value Adam state and a fresh policy Adam. The existing critic-only phase (`plan_phases`: policy LR 0 -> actor and shared-head LR 0, critic at `critic_lr`)
   runs 50 x 300k = 15M steps (77,465.3M -> 77,480.3M), then the main 4000-iteration phase. Seed B (77,565.5M) and resumes past 77,480.3M skip it. The
