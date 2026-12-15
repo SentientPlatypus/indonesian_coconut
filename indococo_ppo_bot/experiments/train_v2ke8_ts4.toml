@@ -3,7 +3,7 @@
 #  - two demo drills inside the drill slice only (src/demo_drill.rs; normal games never draw them, self-play rollouts never draw them):
 #    demo_defense_drill (scripted chaser on the frozen opponent's car vs our car; half Chiefs' Galactus demo seeds with his variance,
 #    half synthetic; 3.5 s; -120 when demoed, +30 once for surviving a real threat window) and demo_offense_drill (our car from rest vs a
-#    scripted target, tiers T0-T4 promoted at >= 50% / demoted < 20% over the last 1000 episodes; +150 + 100 (1 - t / T) on the demo).
+#    scripted target, tiers T0-T5 (T5 = the end target: standstill, boost 0-10, 3.5 s, Titan low-boost seeds) promoted at >= 50% / demoted < 20% over the last 1000 episodes; +150 + 100 (1 - t / T) on the demo).
 #    In a slice game the link drill weighs 1 and each demo drill its weight here (0.125): vs a frozen opponent link 0.8 / defense 0.1 /
 #    offense 0.1 of the slice's episodes (link ~0.10 of all games, as rev 7); in self-play the slice is link-drill only.
 #  - every demo-drill end (demo, timeout, opponent change) is a truncation (bootstraps V(next)); goals stay terminal.
@@ -276,17 +276,22 @@ demote = 0.2
 window = 1000
 t0_dist = [1000.0, 2000.0]
 t0_bearing_deg = 45.0
-t0_boost = [0.0, 33.0]
+t0_boost = [0.0, 50.0]  # Emmett's review: T0 = standstill, boost U[0, 50] (was 0-33)
 t0_timeout_cap = 6.0
 t0_timeout_base = 2.0
 dist = [2000.0, 3000.0]
-boost = [0.0, 10.0]
-timeout_cap = 6.0  # spec min(4, 1.5 + d / 1500) -> probe: >= 3.4 s / ~4.7k uu to supersonic from rest on 0-10 boost at TS4
+boost = [0.0, 33.0]     # Emmett's review: T1+ boost U[0, 33] (was 0-10)
+speed = [1000.0, 1500.0]  # Emmett's review: T1+ our car starts driving forward at 1000-1500 uu/s (was standstill)
+timeout_cap = 6.0  # min(6, 3 + d / 1500) kept after the probe from 1000-1500 uu/s on 0-33 boost (README rev 8)
 timeout_base = 3.0
 timeout_per_uu = 1500.0
 target_speed = [600.0, 1400.0]
 turn_every_s = [0.5, 1.2]
 evade_dist = 500.0
+t5_boost = [0.0, 10.0]  # T5 (final tier): true standstill, boost U[0, 10]
+t5_timeout = 3.5        # Titan hit supersonic in 1.7-2.8 s on < 8 boost with 5-14 links; our ~6 s probe is scripted chaining, not physics
+t5_seed_share = 0.5     # half the T5 starts = Titan's 3 low-boost standstill demos (361 / 426 / 6206 uu) x (1 +- 0.2), half U[361, 6206]
+t5_jitter = 0.2
 
 # V2g Galactus defence drills (frozen-opponent rollouts only). musty: Chiefs' -1.0 / -1.5 s seeds (V2e#5 excluded),
 # spots 30 / 40 / 30 actual / ready / failure (defaults). double_tap: true double taps half the draws, reads off our
@@ -394,7 +399,7 @@ weight = 0.30
 #   gate_dist = 1500.0
 #   ipc = "__RUN__/distill.sock"
 [repress]
-enabled = false
+enabled = true  # Gene approved the build (Emmett review 2026-12-15); code default stays off
 weight = 0.05
 cap_frac = 0.05
 fade_from = 0
@@ -409,6 +414,12 @@ late_weight = 0.0
 pre_rows = true
 window_s = 0.6
 titan_dir_weight = 0.0
+titan_neg = true    # bundled Chiefs negatives (assets/repress/titan_landing_negatives.csv)
+neg_keep = ["jump_aerial", "drove_ge_0.6s", "dodge_after_0.6s"]  # 567 + 363 + 45 = 975; drops resets / kickoffs, demos, flips / wavedashes
+neg_weight = 1.0
+neg_scale = 0.0     # 0 = computed at load: negative weight share = 975 / (6,612 links + 975) = 12.85% (scale ~1.66 on all-mode rows)
+titan_weight = 1.0  # line factor with negatives loaded
+titan_weight_pos_only = 0.5  # line factor if no negatives load (planner line carries it)
 planner_batch = 256
 planner_min_fill = 256
 ring_cap = 20000

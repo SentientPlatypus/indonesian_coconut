@@ -36,6 +36,9 @@ const LINES: [&str; 3] = ["titan_timing", "planner", "titan_dir"];
 const TICKS: f32 = 120.0;
 
 const TITAN_CSV: &str = include_str!("../assets/repress/titan_landing_labels.csv");
+/// Chiefs' 1,185 Titan negatives (titan_landing_teacher_negatives.csv: dash landings with no floor dodge within 0.6 s, chain
+/// ends included; label 0, next_action), trimmed to the positives' columns + label + next_action.
+const TITAN_NEG_CSV: &str = include_str!("../assets/repress/titan_landing_negatives.csv");
 
 /// [repress] of the train config (absent or enabled = false = off: nothing installed, no extra forward).
 #[derive(Clone, Debug, Deserialize)]
@@ -65,6 +68,24 @@ pub struct RepressCfg {
     pub window_s: f32,
     /// Titan direction line factor (0 = off).
     pub titan_dir_weight: f32,
+    /// Titan "don't press" rows (Chiefs' landings with no floor dodge within 0.6 s; label = the no-dodge set): a csv in the
+    /// positives' column layout, read at start ("" = none). A `press` column (1 / 0) in either file overrides the file's
+    /// default label. neg_weight = each negative row's weight (positives' heavy weight is 1).
+    pub titan_neg_csv: String,
+    pub neg_weight: f32,
+    /// Bundled negatives (assets/repress/titan_landing_negatives.csv) on.
+    pub titan_neg: bool,
+    /// Negative rows kept by next_action (empty = all). Default: jump / aerial, kept driving >= 0.6 s, dodged after 0.6 s
+    /// (dropped: goal / kickoff resets, demos, flips / wavedashes "other"). A plain jump is in the no-dodge set, so the
+    /// jump rows are true "don't dodge" labels.
+    pub neg_keep: Vec<String>,
+    /// Negative row weight multiplier; 0 = computed at load so sum(neg w) / sum(all w) = negative landings / (positive links +
+    /// negative landings) (positives give ~2 rows per link and 1 / 0.5 tick weights).
+    pub neg_scale: f32,
+    /// Titan timing line factor with negatives loaded / with positives only (Emmett: 0.5x so the planner line carries
+    /// the timing until the negatives exist).
+    pub titan_weight: f32,
+    pub titan_weight_pos_only: f32,
     /// Online planner rows per mini-batch, ring capacity and the fill before the line starts.
     pub planner_batch: usize,
     pub planner_min_fill: usize,
@@ -89,6 +110,13 @@ impl Default for RepressCfg {
             pre_rows: true,
             window_s: 0.6,
             titan_dir_weight: 0.0,
+            titan_neg_csv: String::new(),
+            neg_weight: 1.0,
+            titan_neg: true,
+            neg_keep: vec!["jump_aerial".into(), "drove_ge_0.6s".into(), "dodge_after_0.6s".into()],
+            neg_scale: 0.0,
+            titan_weight: 1.0,
+            titan_weight_pos_only: 0.5,
             planner_batch: 256,
             planner_min_fill: 256,
             ring_cap: 20_000,
@@ -142,6 +170,60 @@ pub struct TitanLabel {
     pub w: f32,
     pub dir_act: Option<usize>,
     pub pre: bool,
+    /// Source row (the link / landing it came from) within its file.
+    pub link: usize,
+}
+
+/// Mix of kept Titan rows: positive links / negative landings, raw weight sums, and the negative scale that makes the
+/// weight share of negatives equal their landing share.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TitanMix {
+    pub pos_links: usize,
+    pub neg_rows: usize,
+    pub pos_w: f64,
+    pub neg_w: f64,
+}
+
+impl TitanMix {
+    #[must_use]
+    pub fn of<'a>(rows: impl Iterator<Item = &'a TitanLabel>) -> Self {
+        let mut m = Self::default();
+        let mut links = std::collections::HashSet::new();
+        for r in rows {
+            if r.press {
+                links.insert(r.link);
+                m.pos_w += f64::from(r.w);
+            } else {
+                m.neg_rows += 1;
+                m.neg_w += f64::from(r.w);
+            }
+        }
+        m.pos_links = links.len();
+        m
+    }
+
+    /// Landing share of negatives: neg / (links + neg).
+    #[must_use]
+    pub fn target_share(&self) -> f64 {
+        self.neg_rows as f64 / (self.pos_links + self.neg_rows).max(1) as f64
+    }
+
+    /// Scale on negative weights giving target_share as the weight share (1 with no negatives or positives).
+    #[must_use]
+    pub fn scale(&self) -> f32 {
+        let t = self.target_share();
+        if self.neg_w <= 0.0 || self.pos_w <= 0.0 || t >= 1.0 {
+            return 1.0;
+        }
+        (t / (1.0 - t) * self.pos_w / self.neg_w) as f32
+    }
+
+    /// Weight share of negatives with negative weights x scale.
+    #[must_use]
+    pub fn share(&self, scale: f32) -> f64 {
+        let n = self.neg_w * f64::from(scale);
+        n / (self.pos_w + n).max(1e-12)
+    }
 }
 
 /// Nearest action of a dodge toward a direction class (forward / forward_left / ... / back, as Chiefs' *_lr columns).
@@ -166,13 +248,24 @@ pub fn dir_action(class: &str) -> Option<usize> {
 /// Parses the Titan link CSV into labelled states (no obs yet). Skips the non-contiguous pre row's link, rows past the
 /// outer window and, with late_weight 0, late landing rows.
 pub fn parse_titan(text: &str, cfg: &RepressCfg) -> Result<Vec<TitanLabel>, String> {
+    parse_titan_as(text, cfg, true)
+}
+
+/// [parse_titan] with the file's default label: true = positives (Chiefs' links), false = negatives (landings that did not
+/// link). A `press` column (1 / 0, blank = the default) overrides it per row. A negative row is its landing state only, label
+/// the no-dodge set, weight neg_weight; the gap / pre / direction columns are read only for positive rows.
+pub fn parse_titan_as(text: &str, cfg: &RepressCfg, default_press: bool) -> Result<Vec<TitanLabel>, String> {
     let mut lines = text.lines();
     let head: Vec<String> = crate::demo_drill::csv_split(lines.next().ok_or("empty Titan csv")?);
     let col = |name: &str| head.iter().position(|h| h == name).ok_or(format!("Titan csv: no column {name}"));
-    let idx = |name: &str| col(name);
-    let (mode, team, gap, pre_eq, pre_ok, pre_floor) =
-        (idx("mode")?, idx("team")?, idx("gap_land_to_dodge_s")?, idx("pre_equals_land")?, idx("pre_contiguous")?, idx("pre_floor_pose")?);
-    let (tq, imp) = (idx("next_dodge_dir_torque_lr")?, idx("next_dir_lr")?);
+    let (mode, team) = (col("mode")?, col("team")?);
+    let press_col = col("press").or_else(|_| col("label")).ok();
+    let next_action = col("next_action").ok();
+    let pos_cols = || -> Result<[usize; 6], String> {
+        Ok([col("gap_land_to_dodge_s")?, col("pre_equals_land")?, col("pre_contiguous")?, col("pre_floor_pose")?, col("next_dodge_dir_torque_lr")?, col("next_dir_lr")?])
+    };
+    // a negatives file may lack the positive-only columns; a positive row needs them
+    let pos = pos_cols();
     let car_cols = |p: &str| -> Result<Vec<usize>, String> {
         ["x", "y", "z", "vx", "vy", "vz", "wx", "wy", "wz", "qx", "qy", "qz", "qw", "boost"].iter().map(|c| col(&format!("{p}{c}"))).collect()
     };
@@ -183,23 +276,19 @@ pub fn parse_titan(text: &str, cfg: &RepressCfg) -> Result<Vec<TitanLabel>, Stri
             return Err(format!("Titan csv row {}: {} fields, header {}", n + 2, f.len(), head.len()));
         }
         let num = |i: usize| f[i].trim().parse::<f32>().map_err(|e| format!("Titan csv row {} col {}: {e}", n + 2, head[i]));
-        if f[pre_ok].trim() != "1" {
-            continue;
-        }
+        let press = match press_col.map(|i| f[i].trim()) {
+            Some("1" | "true" | "True") => true,
+            Some("0" | "false" | "False") => false,
+            Some("") | None => default_press,
+            Some(v) => return Err(format!("Titan csv row {}: press {v}", n + 2)),
+        };
         let per_team = match f[mode].trim() {
             "1v1" => 1,
             "2v2" => 2,
             "3v3" => 3,
             m => return Err(format!("Titan csv row {}: mode {m}", n + 2)),
         };
-        let gap_s = num(gap)?;
-        if gap_s > cfg.window_s {
-            continue;
-        }
-        // replay frames are 30 fps: ticks = frames x 4 (Chiefs' gap_land_to_dodge_ticks_approx)
-        let ticks = (gap_s * 30.0).round() * (TICKS / 30.0);
         let my_team = num(team)? as usize;
-        let dir_act = dir_action(f[tq].trim()).or_else(|| dir_action(f[imp].trim()));
         let phase = |p: &str| -> Result<ReplayState, String> {
             let car = |pre: &str| -> Result<CarState, String> {
                 let c = car_cols(pre)?;
@@ -243,6 +332,28 @@ pub fn parse_titan(text: &str, cfg: &RepressCfg) -> Result<Vec<TitanLabel>, Stri
             ball.phys.vel = Vec3A::new(b[3], b[4], b[5]);
             Ok(ReplayState { per_team, car: slot(my_team, 0), cars, ball })
         };
+        if !press {
+            // no next_action column = keep every negative
+            let kept = match next_action {
+                Some(i) if !cfg.neg_keep.is_empty() => cfg.neg_keep.iter().any(|k| k == f[i].trim()),
+                _ => true,
+            };
+            if cfg.neg_weight > 0.0 && kept {
+                out.push(TitanLabel { state: phase("land")?, press: false, w: cfg.neg_weight, dir_act: None, pre: false, link: n });
+            }
+            continue;
+        }
+        let [gap, pre_eq, pre_ok, pre_floor, tq, imp] = pos.clone()?;
+        if f[pre_ok].trim() != "1" {
+            continue;
+        }
+        let gap_s = num(gap)?;
+        if gap_s > cfg.window_s {
+            continue;
+        }
+        // replay frames are 30 fps: ticks = frames x 4 (Chiefs' gap_land_to_dodge_ticks_approx)
+        let ticks = (gap_s * 30.0).round() * (TICKS / 30.0);
+        let dir_act = dir_action(f[tq].trim()).or_else(|| dir_action(f[imp].trim()));
         let land_w = if ticks <= cfg.heavy_ticks {
             1.0
         } else if ticks <= cfg.window_ticks {
@@ -251,10 +362,10 @@ pub fn parse_titan(text: &str, cfg: &RepressCfg) -> Result<Vec<TitanLabel>, Stri
             cfg.late_weight
         };
         if land_w > 0.0 {
-            out.push(TitanLabel { state: phase("land")?, press: ticks <= cfg.window_ticks, w: land_w, dir_act, pre: false });
+            out.push(TitanLabel { state: phase("land")?, press: ticks <= cfg.window_ticks, w: land_w, dir_act, pre: false, link: n });
         }
         if cfg.pre_rows && f[pre_eq].trim() == "0" && f[pre_floor].trim() == "1" {
-            out.push(TitanLabel { state: phase("pre")?, press: true, w: 1.0, dir_act, pre: true });
+            out.push(TitanLabel { state: phase("pre")?, press: true, w: 1.0, dir_act, pre: true, link: n });
         }
     }
     Ok(out)
@@ -312,6 +423,9 @@ pub struct Hub {
     pushed: AtomicU64,
     pushed_press: AtomicU64,
     active: AtomicUsize,
+    /// Negative row scale used and the negative weight share (overall, 2100+ uu/s landings).
+    pub neg_scale: f32,
+    pub neg_share: [f64; 2],
     /// Per line: (sum CE, sum eff weight, sum agreement, batches, cap hits, sum w x CE, sum magnitude).
     learn: Mutex<[[f64; 7]; 3]>,
 }
@@ -333,22 +447,46 @@ pub fn install(cfg: RepressCfg, start_steps: u64) -> Result<&'static Hub, String
 impl Hub {
     /// The hub without installing it (Titan rows' obs built here).
     pub fn build(cfg: RepressCfg, start_steps: u64) -> Result<Self, String> {
-    let labels = if cfg.titan { parse_titan(TITAN_CSV, &cfg)? } else { Vec::new() };
+    let mut labels = if cfg.titan { parse_titan(TITAN_CSV, &cfg)? } else { Vec::new() };
+    if cfg.titan && cfg.titan_neg {
+        labels.extend(parse_titan_as(TITAN_NEG_CSV, &cfg, false)?);
+    }
+    if cfg.titan && !cfg.titan_neg_csv.is_empty() {
+        let text = std::fs::read_to_string(&cfg.titan_neg_csv).map_err(|e| format!("titan_neg_csv {}: {e}", cfg.titan_neg_csv))?;
+        labels.extend(parse_titan_as(&text, &cfg, false)?);
+    }
     let mut envs: [Option<crate::env::BotEnv>; 4] = Default::default();
-    let titan: Vec<Row> = labels
+    let built: Vec<(&TitanLabel, Row)> = labels
         .iter()
         .map(|l| {
             let env = envs[l.state.per_team].get_or_insert_with(|| scratch_env(l.state.per_team));
-            Row { obs: replay_obs(env, &l.state), press: l.press, w: l.w, dir_act: l.dir_act }
+            (l, Row { obs: replay_obs(env, &l.state), press: l.press, w: l.w, dir_act: l.dir_act })
         })
         // a team size whose obs width is not the policy's (obs_team off) cannot feed the policy
-        .filter(|r| r.obs.len() == crate::obs::obs_size())
+        .filter(|(_, r)| r.obs.len() == crate::obs::obs_size())
         .collect();
+    // positive : negative weight = links : negative landings (neg_scale 0 = computed), overall and in the 2100+ uu/s band
+    let mix = TitanMix::of(built.iter().map(|(l, _)| *l));
+    let neg_scale = if cfg.neg_scale > 0.0 { cfg.neg_scale } else { mix.scale() };
+    let fast = |l: &TitanLabel| l.state.cars[l.state.car].phys.vel.truncate().length() >= 2100.0;
+    let fast_mix = TitanMix::of(built.iter().map(|(l, _)| *l).filter(|l| fast(l)));
+    let mix_log = (mix, neg_scale, mix.share(neg_scale), fast_mix, fast_mix.share(neg_scale));
+    let titan: Vec<Row> = built.into_iter().map(|(_, mut r)| { if !r.press { r.w *= neg_scale; } r }).collect();
     if cfg.titan && titan.is_empty() {
         return Err(format!("no Titan row has the policy's obs width {}", crate::obs::obs_size()));
     }
     if titan.len() < labels.len() {
         println!("REPRESS: {} of {} Titan rows dropped (obs width != {})", labels.len() - titan.len(), labels.len(), crate::obs::obs_size());
+    }
+    let negatives = titan.iter().filter(|r| !r.press).count();
+    if cfg.titan {
+        let mode = if negatives > 0 { "positives + negatives" } else { "positives only" };
+        println!("REPRESS Titan timing: {} rows, {negatives} negatives ({mode}; line factor {})", titan.len(), if negatives > 0 { cfg.titan_weight } else { cfg.titan_weight_pos_only });
+        let (m, s, share, f, fshare) = mix_log;
+        println!(
+            "REPRESS Titan mix: {} positive links ({:.0} weight) / {} negative landings ({:.0} raw weight); neg scale {s:.4}; negative weight share {share:.4} (target {:.4}); 2100+ uu/s landings: {} links / {} negatives, share {fshare:.4}",
+            m.pos_links, m.pos_w, m.neg_rows, m.neg_w, m.target_share(), f.pos_links, f.neg_rows
+        );
     }
     let from = if cfg.fade_from > 0 { cfg.fade_from } else { start_steps };
     // the planner line uses one ring half (Ring splits its capacity between two streams)
@@ -363,6 +501,8 @@ impl Hub {
         pushed: AtomicU64::new(0),
         pushed_press: AtomicU64::new(0),
         active: AtomicUsize::new(1),
+        neg_scale,
+        neg_share: [mix_log.2, mix_log.4],
         learn: Mutex::new([[0.0; 7]; 3]),
     })
     }
@@ -402,8 +542,19 @@ impl Hub {
         self.titan.len()
     }
 
+    /// Negative ("don't press") Titan rows loaded.
+    #[must_use]
+    pub fn titan_negatives(&self) -> usize {
+        self.titan.iter().filter(|r| !r.press).count()
+    }
+
     fn line_factor(&self, k: usize) -> f32 {
-        if k == LINE_TITAN_DIR { self.cfg.titan_dir_weight } else { 1.0 }
+        match k {
+            LINE_TITAN_DIR => self.cfg.titan_dir_weight,
+            LINE_TITAN if self.titan_negatives() > 0 => self.cfg.titan_weight,
+            LINE_TITAN => self.cfg.titan_weight_pos_only,
+            _ => 1.0,
+        }
     }
 
     /// This mini-batch's batches (lines with rows and a positive weight).
@@ -484,7 +635,12 @@ impl Hub {
         let pushed = self.pushed.load(Relaxed);
         let mut out = vec![
             ("Repress/fade".to_string(), f64::from(self.fade_now())),
-            ("Repress/titan_rows".to_string(), self.titan.len() as f64),
+            ("Repress/titan_timing_rows".to_string(), self.titan.len() as f64),
+            ("Repress/titan_timing_neg_rows".to_string(), self.titan_negatives() as f64),
+            ("Repress/titan_timing_factor".to_string(), f64::from(self.line_factor(LINE_TITAN))),
+            ("Repress/titan_timing_neg_scale".to_string(), f64::from(self.neg_scale)),
+            ("Repress/titan_timing_neg_weight_share".to_string(), self.neg_share[0]),
+            ("Repress/titan_timing_neg_weight_share_2100".to_string(), self.neg_share[1]),
             ("Repress/planner_buf".to_string(), buf as f64),
             ("Repress/planner_labels".to_string(), pushed as f64),
             ("Repress/planner_press_share".to_string(), self.pushed_press.load(Relaxed) as f64 / pushed.max(1) as f64),
@@ -633,7 +789,7 @@ mod tests {
     #[test]
     fn lines_masks_weights_and_metrics() {
         rlgymppo_utils::rocketsim::init(concat!(env!("CARGO_MANIFEST_DIR"), "/../collision_meshes"), true).expect("collision meshes");
-        let h = hub_with(RepressCfg { titan_batch: 64, planner_batch: 32, planner_min_fill: 4, hold_steps: 0, fade_steps: 1000, ..cfg() });
+        let h = hub_with(RepressCfg { titan_neg: false, titan_batch: 64, planner_batch: 32, planner_min_fill: 4, hold_steps: 0, fade_steps: 1000, ..cfg() });
         // test globals: obs_team off, so only the 1v1 rows have the policy's width (the trainer's team obs fits all modes)
         assert!(h.titan_rows() > 1_500, "{}", h.titan_rows());
         let b = h.batches();
@@ -657,14 +813,17 @@ mod tests {
             }
         }
         // two active lines share the cap; fade halves the base at +500 steps past the origin, 0 at +1000
-        assert_eq!(h.line_weight(LINE_TITAN, 0.01, 1.0), 0.05, "base when the cap is loose");
+        // positives only: the Titan line runs at titan_weight_pos_only (0.5x) so the planner line carries the timing
+        assert_eq!(h.titan_negatives(), 0);
+        assert_eq!(h.line_weight(LINE_TITAN, 0.01, 1.0), 0.025, "0.05 x 0.5 when the cap is loose");
+        assert_eq!(h.line_weight(LINE_PLANNER, 0.01, 1.0), 0.05, "planner at the full base");
         assert!((h.line_weight(LINE_TITAN, 1.0, 0.5) - 0.0125).abs() < 1e-6, "cap 0.05 / 2 lines x 0.5 / CE 1");
         tick(0);
         h.steps.store(1500, Relaxed);
         assert!((h.line_weight(LINE_PLANNER, 0.01, 1.0) - 0.025).abs() < 1e-6);
         h.steps.store(2000, Relaxed);
         assert!(h.batches().is_empty(), "faded out: no lines, no extra forward");
-        let hd = hub_with(RepressCfg { titan_dir_weight: 0.2, titan_batch: 16, ..cfg() });
+        let hd = hub_with(RepressCfg { titan_neg: false, titan_dir_weight: 0.2, titan_batch: 16, ..cfg() });
         let b = hd.batches();
         let (_, d) = b.iter().find(|(k, _)| *k == LINE_TITAN_DIR).expect("direction line");
         assert!(d.mask.chunks(N_ACTIONS).all(|m| m.iter().sum::<f32>() == 1.0 && dodge_set()[m.iter().position(|&x| x == 1.0).unwrap()]));
@@ -675,7 +834,95 @@ mod tests {
         assert!((m["Repress/titan_timing_ce"] - 0.7).abs() < 1e-6 && (m["Repress/planner_ce"] - 2.0).abs() < 1e-6);
         assert!((m["Repress/titan_timing_agree"] - 0.6).abs() < 1e-6 && (m["Repress/planner_weight_eff"] - 0.01).abs() < 1e-6);
         assert!(!m.contains_key("Repress/titan_dir_ce"), "a line that did not run has no metric line");
-        assert!(m["Repress/titan_rows"] > 1_500.0 && m.contains_key("Repress/fade") && m.contains_key("Repress/planner_labels"));
+        assert!(m["Repress/titan_timing_rows"] > 1_500.0 && m.contains_key("Repress/fade") && m.contains_key("Repress/planner_labels"));
+    }
+
+    /// Titan negatives: a file in the positives' layout without the positive-only columns parses as "don't press" rows
+    /// (landing state, no-dodge set, neg_weight); a `press` column overrides a file's default label per row; a hub with
+    /// negatives runs the Titan line at the full titan_weight and masks them with the no-dodge set.
+    #[test]
+    fn titan_negatives_load_and_switch_the_line_factor() {
+        rlgymppo_utils::rocketsim::init(concat!(env!("CARGO_MANIFEST_DIR"), "/../collision_meshes"), true).expect("collision meshes");
+        let mut lines = TITAN_CSV.lines();
+        let head = crate::demo_drill::csv_split(lines.next().unwrap());
+        let drop = ["gap_land_to_dodge_s", "pre_equals_land", "pre_contiguous", "pre_floor_pose", "next_dodge_dir_torque_lr", "next_dir_lr"];
+        let keep: Vec<usize> = (0..head.len()).filter(|&i| !drop.contains(&head[i].as_str())).collect();
+        let body: Vec<Vec<String>> = lines.take(40).map(crate::demo_drill::csv_split).collect();
+        let join = |r: &[String], extra: &str| keep.iter().map(|&i| r[i].clone()).collect::<Vec<_>>().join(",") + extra;
+        // negatives file: no positive-only columns, plus Chiefs' "what Titan did instead" column
+        let neg = std::iter::once(join(&head, ",instead")).chain(body.iter().map(|r| join(r, ",drove"))).collect::<Vec<_>>().join("
+");
+        let rows = parse_titan_as(&neg, &cfg(), false).expect("negatives");
+        assert_eq!(rows.len(), 40);
+        assert!(rows.iter().all(|r| !r.press && !r.pre && r.w == 1.0 && r.dir_act.is_none()));
+        assert!(parse_titan_as(&neg, &cfg(), true).is_err(), "a positive row needs the gap / pre columns");
+        // a press column overrides the default: 1 -> positive (full columns), 0 -> negative, blank -> the default
+        let full = std::iter::once(head.join(",") + ",press").chain(body.iter().enumerate().map(|(k, r)| r.join(",") + ["," , ",1", ",0"][k % 3])).collect::<Vec<_>>().join("
+");
+        let mixed = parse_titan_as(&full, &cfg(), true).expect("press column");
+        let nn = mixed.iter().filter(|r| !r.press).count();
+        assert_eq!(nn, body.len() / 3 + usize::from(body.len() % 3 > 2), "every third row is a negative");
+        // the hub: negatives from titan_neg_csv -> full line factor, no-dodge masks on those rows
+        let path = std::env::temp_dir().join(format!("repress_neg_{}.csv", std::process::id()));
+        std::fs::write(&path, &neg).unwrap();
+        let h = Hub::build(RepressCfg { titan_neg: false, titan_neg_csv: path.to_string_lossy().into(), titan_batch: 2048, ..cfg() }, 0).expect("hub");
+        std::fs::remove_file(&path).ok();
+        assert!(h.titan_negatives() > 0, "the 1v1 negatives have the test obs width");
+        assert_eq!(h.line_weight(LINE_TITAN, 0.01, 1.0), 0.05, "full weight with negatives");
+        let b = h.batches();
+        let t = &b.iter().find(|(k, _)| *k == LINE_TITAN).unwrap().1;
+        let negs = t.mask.chunks(N_ACTIONS).filter(|m| *m == set_mask(false).as_slice()).count();
+        assert!(negs > 0 && negs < t.rows, "{negs} negatives of {}", t.rows);
+        let m: std::collections::HashMap<String, f64> = h.report().into_iter().collect();
+        assert!(m["Repress/titan_timing_neg_rows"] > 0.0 && m["Repress/titan_timing_factor"] == 1.0);
+    }
+
+    /// The v2ke8 train toml's [repress] block parses and is the reviewed build (on, 0.05 / 5% cap, 200M + 800M fade, bundled
+    /// negatives with the computed scale).
+    #[test]
+    fn v2ke8_train_toml_repress_block() {
+        #[derive(serde::Deserialize)]
+        struct T {
+            repress: RepressCfg,
+        }
+        #[derive(serde::Deserialize)]
+        struct Outer {
+            #[serde(flatten)]
+            t: T,
+            #[serde(flatten)]
+            _rest: std::collections::HashMap<String, toml::Value>,
+        }
+        let o: Outer = toml::from_str(include_str!("../experiments/train_v2ke8_ts4.toml")).expect("parse");
+        let r = o.t.repress;
+        assert!(r.enabled && r.titan && r.titan_neg && r.neg_scale == 0.0 && r.neg_keep.len() == 3);
+        assert!((r.weight, r.cap_frac, r.hold_steps, r.fade_steps) == (0.05, 0.05, 200_000_000, 800_000_000));
+        assert!(!RepressCfg::default().enabled, "code default stays off");
+    }
+
+    /// Chiefs' bundled negatives: 1,185 rows, the next_action filter keeps jump / aerial + drove >= 0.6 s + dodge after 0.6 s
+    /// (975); the computed negative scale makes the negative weight share = negative landings / (links + negative landings),
+    /// overall (printed with the 2100+ uu/s band).
+    #[test]
+    fn titan_negatives_bundled_filter_and_mix() {
+        let all = parse_titan_as(TITAN_NEG_CSV, &RepressCfg { neg_keep: vec![], ..cfg() }, false).expect("negatives");
+        assert_eq!(all.len(), 1185);
+        let neg = parse_titan_as(TITAN_NEG_CSV, &cfg(), false).expect("negatives");
+        assert_eq!(neg.len(), 975, "567 jump / aerial + 363 drove + 45 dodge after 0.6 s");
+        assert!(neg.iter().all(|r| !r.press && r.w == 1.0 && !r.pre));
+        let pos = parse_titan(TITAN_CSV, &cfg()).expect("positives");
+        let rows: Vec<&TitanLabel> = pos.iter().chain(&neg).collect();
+        let m = TitanMix::of(rows.iter().copied());
+        assert_eq!((m.pos_links, m.neg_rows), (6612, 975), "links with a kept row (10 of 6,622 lose both rows: pre_contiguous 0 / gap past the window) / negatives");
+        let s = m.scale();
+        assert!((m.share(s) - m.target_share()).abs() < 1e-6 && (m.target_share() - 975.0 / 7587.0).abs() < 1e-9);
+        let fast = |l: &&TitanLabel| l.state.cars[l.state.car].phys.vel.truncate().length() >= 2100.0;
+        let f = TitanMix::of(rows.iter().copied().filter(fast));
+        eprintln!(
+            "MIX rows pos {} (w {:.1}) neg {} (w {:.1}); scale {s:.4}; neg weight share {:.4} (row share {:.4}); 2100+: links {} neg {} rows {} share {:.4}",
+            rows.len() - m.neg_rows, m.pos_w, m.neg_rows, m.neg_w, m.share(s), m.neg_rows as f64 / rows.len() as f64,
+            f.pos_links, f.neg_rows, rows.iter().copied().filter(fast).count(), f.share(s)
+        );
+        assert!(s > 1.0, "positives carry ~1.6 weight per link, so negatives scale up: {s}");
     }
 
     /// The fork's set CE (rlgymppo::set_distill::set_ce): -log of the set's mass, weighted over rows; top-1-in-set agreement.
