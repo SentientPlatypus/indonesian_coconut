@@ -363,6 +363,9 @@ struct DrillCar {
     rejump: bool,
     /// This car's own end (sticky); the episode ends once every seeded car has one.
     stop: Option<DrillStop>,
+    /// V2k-e rev 7: a dodge since the last touchdown, and whether one came back down on the floor without a re-jump (a link; sticky).
+    dodge_since_land: bool,
+    linked: bool,
 }
 
 /// V2k-e rev 4 link-drill episode rules (Emmett 2026-12-14), only in `chain_link_drill` episodes (`SharedInfo` holds one from the
@@ -403,6 +406,7 @@ impl LinkDrillMon {
                     d.last_land = None;
                     d.rejump = false;
                     d.acted = true;
+                    d.dodge_since_land = true;
                 }
                 if jump {
                     d.acted = true;
@@ -411,7 +415,10 @@ impl LinkDrillMon {
                 if s.on_floor && !d.prev_floor && d.acted {
                     if d.rejump {
                         d.stop = Some(DrillStop::ReJump);
+                    } else {
+                        d.linked |= d.dodge_since_land;
                     }
+                    d.dodge_since_land = false;
                     d.last_land = Some(s.tick);
                     d.acted = false;
                     d.rejump = false;
@@ -436,6 +443,12 @@ impl LinkDrillMon {
     #[must_use]
     pub fn car_stops(&self) -> Vec<Option<DrillStop>> {
         self.cars.iter().map(|d| d.stop).collect()
+    }
+
+    /// V2k-e rev 7: per seeded car, whether it linked (a dodge that touched down on the floor without a re-jump; paid or not).
+    #[must_use]
+    pub fn car_linked(&self) -> Vec<bool> {
+        self.cars.iter().map(|d| d.linked).collect()
     }
 
     /// Decisions fed so far (metrics: drill episode length).

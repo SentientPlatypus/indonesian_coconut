@@ -739,6 +739,8 @@ impl RewardConfig {
                 assert!((0.0..=1.0).contains(&f), "chain_dash v2ke_entry_pay_now_frac must be in [0, 1], got {f}");
                 let m = self.chain_dash.v2ke_drill_link_mult;
                 assert!(m.is_finite() && m >= 0.0, "chain_dash v2ke_drill_link_mult must be finite and >= 0, got {m}");
+                let d = self.chain_dash.v2ke_drill_env_frac;
+                assert!((0.0..=1.0).contains(&d), "chain_dash v2ke_drill_env_frac must be in [0, 1], got {d}");
                 Box::new(ChainDash::new(self.chain_dash.clone()))
             }),
             ("boost_waste", w.boost_waste, Box::new(BoostWaste::new(self.boost_waste.clone()))),
@@ -1765,13 +1767,16 @@ mod extends_tests {
         assert_eq!((p.v2e_reg_target, p.v2e_reg_hard), (0.015, 0.03));
         assert!(!dp.v2ke_link_gain_only && dp.v2ke_share_cap == 0.0, "v2kd_ts4 behaves as before");
         // rev 4: deferred entry pay, flip-cancel guard, quick re-dodge x1.5 at <= 20 ticks to x1 at 40
-        assert_eq!((p.v2ke_defer_entry_pay, p.v2ke_cancel_guard), (true, true));
+        // rev 7: the entry deferral is off again (entry pay at once, = V2k-c; rev 4-6 had it on)
+        assert_eq!((p.v2ke_defer_entry_pay, p.v2ke_cancel_guard), (false, true));
         assert_eq!((p.v2ke_quick_mult, p.v2ke_quick_full_ticks, p.v2ke_quick_zero_ticks), (1.5, 20.0, 40.0));
         assert!(!dp.v2ke_defer_entry_pay && !dp.v2ke_cancel_guard && dp.v2ke_quick_mult == 1.0);
         // rev 5: 30% of the entry pay now, 70% held for the first paid link
-        assert_eq!((p.v2ke_entry_pay_now_frac, dp.v2ke_entry_pay_now_frac), (0.3, 0.0));
+        assert_eq!((p.v2ke_entry_pay_now_frac, dp.v2ke_entry_pay_now_frac), (0.0, 0.0));
         // rev 6: 2x link pay inside the Titan link drill only
         assert_eq!((p.v2ke_drill_link_mult, dp.v2ke_drill_link_mult), (2.0, 1.0));
+        // rev 7: 10% of every pool's games run the drill back to back
+        assert_eq!((p.v2ke_drill_env_frac, dp.v2ke_drill_env_frac), (0.10, 0.0));
         // rev 4 drill: every weighted term but chain_dash is x0 in chain_link_drill episodes (build() rejects unknown / unweighted keys)
         let weighted: Vec<String> = serde_json::to_value(&e.weights)
             .expect("weights")
@@ -1799,6 +1804,7 @@ mod extends_tests {
             v2ke_cancel_guard: false,
             v2ke_quick_mult: 1.0,
             v2ke_drill_link_mult: 1.0,
+            v2ke_drill_env_frac: 0.0,
             ..p.clone()
         };
         assert_eq!(&same, dp, "guards, pose gates, window and the other bonuses unchanged");

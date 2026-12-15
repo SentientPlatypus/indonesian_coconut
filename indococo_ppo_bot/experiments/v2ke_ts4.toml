@@ -39,6 +39,16 @@
 #    play unchanged. Drill steps stay out of the share limiter (2% cap, normal play) and the V2e regulator. 1.0 = rev 5.
 #  - LinkDrill/learner stall share / learner nonstall share: drill stall share over the learning cars only (code only, no config).
 #  - H2H gate (experiments/v2ke_gate_watch.sh): stop on any mode < 38% on one save or < 42% on two consecutive saves (all modes run).
+# Rev 7 (Emmett 2026-12-14: the drill was 12.3% of episodes but ~0.6% of collected decisions; STAGED, not launched; seed V2k-d):
+#  - v2ke_drill_env_frac 0.10: games 0, 10, 20, ... of every collector pool run only chain_link_drill episodes, back to back (same drill
+#    rules, 3 s, 2x link pay, opponents as the rollout has them); every other game drops chain_link_drill from its mix. Logged as
+#    LinkDrill/step share (share of collected decisions from drill episodes) and LinkDrill/learner link rate @land.
+#  - the share limiter (2% cap) and the V2e regulator now measure AND act on normal-game steps only: drill steps are neither counted
+#    (numerator or denominator) nor scaled (rev 6 counted none but still scaled drill pay). Logged as ChainLimiter/normal-game chain share.
+#  - entry pay back to V2k-c: v2ke_defer_entry_pay false (the whole wavedash + entry tilt pays at the touchdown / tilt-window close).
+#  - drill starts stay Titan land rows only: a sim-built airborne start (scripted jump, flip kept) cannot pay a link under the
+#    link rule (a link's dodge needs a floor wheel), see env.rs air_start_survey. TODO (not in this build): a start ~1 decision before
+#    touchdown.
 extends = "v2kd_ts4.toml"
 
 [chain_dash]
@@ -48,13 +58,13 @@ v2kd_link_ramp_cap = 2.0
 v2ke_link_gain_only = true
 v2ke_share_cap = 0.02
 v2ke_hold_link_mult = 0.0  # hold tier OFF until the step-up (then 0.25)
-v2ke_defer_entry_pay = true
-v2ke_entry_pay_now_frac = 0.3  # rev 5: 30% now, 70% on the first paid link (0.0 = rev 4)
+v2ke_defer_entry_pay = false  # rev 7: entry pay at once again = V2k-c (rev 4-6: true; rev 5-6 paid 30% now via v2ke_entry_pay_now_frac 0.3)
 v2ke_cancel_guard = true
 v2ke_quick_mult = 1.5
 v2ke_quick_full_ticks = 20.0
 v2ke_quick_zero_ticks = 40.0
 v2ke_drill_link_mult = 2.0  # rev 6: 2x link pay inside the Titan link drill only (1.0 = rev 5)
+v2ke_drill_env_frac = 0.10  # rev 7: 10% of every pool's games run only the drill, back to back; the rest drop it (0.0 = rev 6)
 
 # Titan link drill (rev 4): chain_dash only (links, link tilt, alternating, V2h landing / V2f flat bonuses, no-dodge cost, later entries).
 # The drill's steps are also left out of the V2e regulator and the share limiter (src/rewards/combined.rs).

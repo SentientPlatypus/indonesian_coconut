@@ -415,12 +415,18 @@ impl<SI: SharedInfoReport + TickResets> Reward<SI> for CombinedReward {
             if let Some(share) = chain_share.filter(|_| !drill) {
                 let cfg = crate::v2e::chain_reg_params();
                 crate::rewards::chain_dash::v2e_regulate(share, cfg.0, cfg.1);
-                // V2k-e share limiter (ratio of sums per learner iteration; the scale applies from the next iteration)
-                if crate::rewards::chain_dash::share_limiter_cap() > 0.0 {
-                    let (scale, ema) = crate::rewards::chain_dash::share_limiter_observe(crate::team::global_step(), chain_abs, abs_total);
+            }
+            // V2k-e share limiter (ratio of sums per learner iteration; the scale applies from the next iteration). V2k-e rev 7: drill
+            // steps are not counted at all (observe_step: neither numerator nor denominator) and chain_dash never scales their pay.
+            if chain_share.is_some() && crate::rewards::chain_dash::share_limiter_cap() > 0.0 {
+                if let Some((scale, ema)) =
+                    crate::rewards::chain_dash::share_limiter_observe_step(drill, crate::team::global_step(), chain_abs, abs_total)
+                {
                     report["V2h/chain share limiter scale"] += AvgTracker::from(scale as f32);
                     if let Some(e) = ema {
                         report["V2h/chain share limiter raw share"] += AvgTracker::from(e as f32);
+                        // V2k-e rev 7: the same EMA, named for what it measures (normal-game steps only)
+                        report["ChainLimiter/normal-game chain share"] += AvgTracker::from(e as f32);
                     }
                 }
             }

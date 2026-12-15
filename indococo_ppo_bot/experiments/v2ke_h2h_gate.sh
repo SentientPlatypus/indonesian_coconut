@@ -9,7 +9,7 @@
 # JSON in the out dir (default $RUN/h2h/<checkpoint name>). Never stops or kills anything.
 set -uo pipefail
 CK=${1:?usage: v2ke_h2h_gate.sh <checkpoint dir> [out dir]}
-RUN=${RUN:-/home/ubuntu/ippo_runs/v2ke6_ts4}
+RUN=${RUN:-/home/ubuntu/ippo_runs/v2ke7_ts4}
 OUT=${2:-$RUN/h2h/$(basename "$CK")}
 OPP=${OPP:-/opt/dlami/nvme/v2/v2kb_seed/1797194517}
 BIN=${BIN:-$RUN/indococo-train}

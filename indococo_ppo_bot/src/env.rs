@@ -155,6 +155,9 @@ impl SharedInfoProvider for SharedInfo {
             self.metrics["Player/Ball Touch Ratio"] += AvgTracker::from(touched);
         }
         self.count_events(gs);
+        // V2k-e rev 7: share of collected decisions (car-steps) that come from chain_link_drill episodes
+        let n = gs.cars.len() as u64;
+        self.metrics["LinkDrill/step share"] += AvgTracker::new(if self.link_drill.is_some() { n as f64 } else { 0.0 }, n);
         self.critic_extra.update(&StateView::from_game_state(gs));
         if let Some(d) = self.drill.as_mut() {
             d.update(gs);
@@ -359,6 +362,10 @@ impl SetterLog for SharedInfo {
                 self.metrics["LinkDrill/learner stall share"] += AvgTracker::from(s);
                 self.metrics["LinkDrill/learner nonstall share"] += AvgTracker::from(1.0 - s);
             }
+            // V2k-e rev 7: learning cars whose drill had a dodge that came back down on the floor without a re-jump (a link, paid or not)
+            if let Some(r) = learner_link_rate(&m.car_linked(), &self.link_drill_learners) {
+                self.metrics["LinkDrill/learner link rate @land"] += AvgTracker::from(r);
+            }
         }
         self.setter = chosen;
         #[cfg(feature = "train")]
@@ -406,6 +413,12 @@ fn learner_stall_share(stops: &[Option<crate::chain_seed::DrillStop>], learners:
     }
     let stalled = mine.iter().filter(|s| **s == Some(crate::chain_seed::DrillStop::Stall)).count();
     Some(stalled as f64 / mine.len() as f64)
+}
+
+/// V2k-e rev 7: share of the learning seeded cars that linked in their drill (None if no car learns).
+fn learner_link_rate(linked: &[bool], learners: &[bool]) -> Option<f64> {
+    let mine: Vec<bool> = linked.iter().zip(learners).filter(|(_, l)| **l).map(|(k, _)| *k).collect();
+    (!mine.is_empty()).then(|| mine.iter().filter(|k| **k).count() as f64 / mine.len() as f64)
 }
 
 /// Shared info that can hand rewards the step's per-tick flip resets.
@@ -722,7 +735,44 @@ pub fn team_size_for_game(id: Option<usize>) -> usize {
 /// [`create_env`] for game `id` of a collector pool (mode mix aware).
 #[must_use]
 pub fn create_env_for_game(rewards: &RewardConfig, setters: &[WeightedSetter], id: Option<usize>) -> BotEnv {
-    create_env_sized(rewards, setters, team_size_for_game(id))
+    // V2k-e rev 7: the fixed drill slice (`[chain_dash] v2ke_drill_env_frac`; 0 = every game keeps the full mix, rev 6)
+    let frac = rewards.chain_dash.v2ke_drill_env_frac;
+    match id {
+        Some(g) if frac > 0.0 => create_env_sized(rewards, &drill_slice_mix(setters, is_drill_env(g, frac)), team_size_for_game(id)),
+        _ => create_env_sized(rewards, setters, team_size_for_game(id)),
+    }
+}
+
+/// V2k-e rev 7: is collector game `id` one of the drill-slice games at fraction `frac`? True when an integer lies in (id frac - frac, id frac]:
+/// ids 0, ~1/frac, ~2/frac, ... (0, 10, 20, ... at 0.10), so any pool of n >= 1 games has ceil(n frac) of them (at least one) and the
+/// pick is deterministic (same games every run). The mode mix (`team_size_for_game`, golden-ratio draws) is independent of it, so the
+/// drill games get the same 1v1 / 2v2 / 3v3 spread as the rest. False for `frac` <= 0.
+#[must_use]
+pub fn is_drill_env(id: usize, frac: f64) -> bool {
+    let k = id as f64 * frac;
+    frac > 0.0 && (k + 1e-9).floor() > (k - frac + 1e-9).floor()
+}
+
+/// V2k-e rev 7: the setter mix of a drill-slice game (`drill`): only the `chain_link_drill` entries, at weight 1 with no opponent / mode
+/// overrides, so every episode is a drill (back to back, against whatever opponent the rollout has: self-play, past selves, TM13, ...).
+/// Any other game: every entry but `chain_link_drill` (the rest keep their relative weights).
+///
+/// # Panics
+/// If `drill` and `setters` has no `chain_link_drill` entry, or if it leaves a normal game with no entry.
+#[must_use]
+pub fn drill_slice_mix(setters: &[WeightedSetter], drill: bool) -> Vec<WeightedSetter> {
+    let is_drill = |s: &WeightedSetter| s.kind.label() == crate::chain_seed::LINK_DRILL;
+    let mix: Vec<WeightedSetter> = if drill {
+        setters
+            .iter()
+            .filter(|s| is_drill(s))
+            .map(|s| WeightedSetter { weight: 1.0, opp_weights: Default::default(), mode_weights: Default::default(), ..s.clone() })
+            .collect()
+    } else {
+        setters.iter().filter(|s| !is_drill(s)).cloned().collect()
+    };
+    assert!(!mix.is_empty(), "v2ke_drill_env_frac > 0: the {} games' mix is empty (needs a chain_link_drill entry and another setter)", if drill { "drill" } else { "normal" });
+    mix
 }
 
 /// An arena with `per_team` cars per team.
@@ -1224,6 +1274,238 @@ mod tests {
                     want,
                     "car {idx} team (per_team={per_team})"
                 );
+            }
+        }
+    }
+}
+
+
+/// V2k-e rev 7 tests: the fixed drill slice, its metrics, and the air-start survey (ignored).
+#[cfg(test)]
+mod rev7_tests {
+    use rlgymppo_utils::rlgym::rocketsim::{Arena, CarBodyConfig, CarControls, CarState, GameMode, Team, Vec3A, init};
+    use rlgymppo_utils::rlgym::{GameState, StateSetter};
+
+    use super::{create_env_for_game, drill_slice_mix, is_drill_env, learner_link_rate};
+    use crate::chain_seed::{LINK_DRILL, LinkSeed, link_seed_car, link_seeds};
+    use crate::rewards::RewardConfig;
+    use crate::rewards::chain_dash::{ChainDashTracker, TickSample};
+    use crate::setters::WeightedSetter;
+    use crate::state::StateView;
+
+    fn train_mix() -> Vec<WeightedSetter> {
+        #[derive(serde::Deserialize)]
+        struct Mix {
+            state_setters: Vec<WeightedSetter>,
+        }
+        let m: Mix = toml::from_str(include_str!("../experiments/train_v2ke_ts4.toml")).expect("parse");
+        m.state_setters
+    }
+
+    /// The slice picks ids 0, 10, 20, ... at 0.10 (ceil(n / 10) of any n games, at least one), nothing at 0, every game at 1.
+    #[test]
+    fn drill_env_ids_are_a_fixed_tenth() {
+        let ids = |n: usize, f: f64| (0..n).filter(|&g| is_drill_env(g, f)).collect::<Vec<_>>();
+        assert_eq!(ids(35, 0.10), vec![0, 10, 20, 30]);
+        for n in [1usize, 7, 64, 256, 1000, 2048] {
+            let k = ids(n, 0.10).len();
+            assert_eq!(k, n.div_ceil(10), "{n} games -> {k} drill games");
+        }
+        assert!(ids(100, 0.0).is_empty());
+        assert_eq!(ids(9, 1.0).len(), 9);
+        assert_eq!(ids(100, 0.25).len(), 25);
+    }
+
+    /// Drill games: only the chain_link_drill entry, weight 1, no overrides (always drawn, any opponent / mode). Other games: every entry
+    /// but the drill, weights untouched. And create_env_for_game builds a drill game whose episodes are all drills (frac 0: rev 6 mix).
+    #[test]
+    fn drill_slice_mix_splits_the_train_mix() {
+        let all = train_mix();
+        let d = drill_slice_mix(&all, true);
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].kind.label(), LINK_DRILL);
+        assert!(d[0].weight == 1.0 && d[0].opp_weights.is_empty() && d[0].mode_weights.is_empty());
+        let n = drill_slice_mix(&all, false);
+        assert_eq!(n.len(), all.len() - 1);
+        assert!(n.iter().all(|s| s.kind.label() != LINK_DRILL));
+        assert_eq!(n, all.iter().filter(|s| s.kind.label() != LINK_DRILL).cloned().collect::<Vec<_>>());
+        init(concat!(env!("CARGO_MANIFEST_DIR"), "/../collision_meshes"), true).expect("collision meshes");
+        let mut r = RewardConfig::default();
+        r.chain_dash.v2ke_drill_env_frac = 0.10;
+        // shortcut: env build on the drill + chain_seed entries only (galactus_drill needs a run's drill_bank dir)
+        let small: Vec<WeightedSetter> = all.iter().filter(|s| [LINK_DRILL, "chain_seed"].contains(&s.kind.label())).cloned().collect();
+        for (id, want) in [(Some(0usize), true), (Some(3), false), (Some(19), false), (Some(20), true)] {
+            let mut env = create_env_for_game(&r, &small, id);
+            for _ in 0..20 {
+                let mut si = super::SharedInfo::from(5u64);
+                env.state_setter.apply(&mut env.arena, &mut si);
+                assert_eq!(si.setter() == LINK_DRILL, want, "game {id:?}");
+                if !want {
+                    break;
+                }
+            }
+        }
+        // drill games against a frozen opponent too (overrides cleared): weight 1 for every opponent / mode
+        assert_eq!(d[0].effective_weight(3, Some("TM13")), 1.0);
+        assert_eq!(d[0].effective_weight(2, Some("past")), 1.0);
+    }
+
+    /// Learner link rate counts only the learning cars; LinkDrillMon marks a dodge that touches down on the floor without a re-jump.
+    #[test]
+    fn learner_link_rate_counts_learners_and_landed_dodges() {
+        assert_eq!(learner_link_rate(&[true, false], &[true, true]), Some(0.5));
+        assert_eq!(learner_link_rate(&[true, false], &[false, true]), Some(0.0));
+        assert_eq!(learner_link_rate(&[true, false], &[false, false]), None);
+        use crate::chain_seed::{DrillTick, LinkDrillMon};
+        let tick = |t: u64, f: bool, j: bool, floor: bool| DrillTick { tick: t, has_flipped: f, is_jumping: j, on_floor: floor };
+        // car 0: dodge at tick 5, airborne, lands at 20 -> linked; car 1: parks -> not linked
+        let mut m = LinkDrillMon::new(3.0, 2);
+        let c0: Vec<DrillTick> = (1..=24).map(|t| tick(t, t >= 5, false, t < 5 || t >= 20)).collect();
+        let c1: Vec<DrillTick> = (1..=24).map(|t| tick(t, false, false, true)).collect();
+        for k in 0..6 {
+            m.step(&[c0[k * 4..k * 4 + 4].to_vec(), c1[k * 4..k * 4 + 4].to_vec()]);
+        }
+        assert_eq!(m.car_linked(), vec![true, false]);
+        // a plain re-jump landing is not a link
+        let mut r = LinkDrillMon::new(3.0, 1);
+        let j: Vec<DrillTick> = (1..=24).map(|t| tick(t, false, (5..12).contains(&t), t < 5 || t >= 20)).collect();
+        for k in 0..6 {
+            r.step(&[j[k * 4..k * 4 + 4].to_vec()]);
+        }
+        assert_eq!(r.car_linked(), vec![false]);
+    }
+
+    fn sample(tick: u64, c: &CarState) -> TickSample {
+        let w = c.num_wheels_in_contact() as u8;
+        let low = c.phys.pos.z < 60.0;
+        let rot = c.phys.rot_mat;
+        let v = c.phys.vel;
+        TickSample {
+            tick,
+            has_flipped: c.has_flipped,
+            flip_time: f64::from(c.flip_time),
+            on_ground: w >= 3,
+            on_floor: w >= 3 && low,
+            hspeed: f64::from((v.x * v.x + v.y * v.y).sqrt()),
+            forward_speed: f64::from(v.dot(rot.x_axis)),
+            boost: f64::from(c.boost),
+            demoed: c.is_demoed,
+            floor_pose: w >= 1 && low,
+            floor_wheels: if low { w } else { 0 },
+            pos_z: f64::from(c.phys.pos.z),
+            up_z: f64::from(rot.z_axis.z),
+            right_z: f64::from(rot.y_axis.z),
+            roll_rate: f64::from(c.phys.ang_vel.dot(rot.x_axis)),
+            yaw_slip_deg: 0.0,
+            is_jumping: c.is_jumping,
+        }
+    }
+    fn gs(a: &Arena) -> GameState {
+        GameState {
+            game_mode: GameMode::Soccar,
+            tick_count: a.tick_count(),
+            ball: *a.get_ball_state(),
+            cars: (0..a.num_cars())
+                .map(|i| {
+                    let (x, y) = a.get_car_info_and_state(i);
+                    (*x, *y)
+                })
+                .collect(),
+            boost_pads: Vec::new(),
+            events: Vec::new(),
+        }
+    }
+    fn arena(s: &LinkSeed) -> Arena {
+        let mut a = Arena::new(GameMode::Soccar);
+        a.add_car(Team::Blue, CarBodyConfig::OCTANE);
+        a.reset_to_random_kickoff(Some(0));
+        a.set_ball_state(crate::setters::ball_at(Vec3A::new(3000.0, 4000.0, 93.0), Vec3A::ZERO));
+        let dir = Vec3A::new(s.vel.x, s.vel.y, 0.0).normalize_or_zero();
+        a.set_car_state_full(0, link_seed_car(s, Vec3A::new(0.0, -1000.0, 0.0) - dir * 1500.0, dir, 50.0));
+        a
+    }
+    /// One dodge press (the seed's Titan dodge direction, else forward) at decision `at` (4 ticks each), the chain tracker armed at the
+    /// current state as the drill arms it; returns (flipped, links counted, summed link pay) over 40 decisions through the real link rules.
+    fn press(a: &mut Arena, s: &LinkSeed, p: &crate::rewards::chain_dash::ChainDashParams, at: usize) -> (bool, u32, f64) {
+        let mut rw = ChainDashTracker::new(p.clone());
+        let v0 = StateView::from_game_state(&gs(a));
+        rw.reset(&v0);
+        rw.arm_seed(0, &v0);
+        let (pitch, yaw) = if s.dodge_pitch == 0.0 && s.dodge_roll == 0.0 { (-1.0, 0.0) } else { (s.dodge_pitch, s.dodge_roll) };
+        let (mut flipped, mut n, mut pay) = (false, 0u32, 0.0);
+        for dec in 0..40 {
+            let ctl = CarControls { throttle: 1.0, jump: dec == at, pitch: if dec == at { pitch } else { 0.0 }, yaw: if dec == at { yaw } else { 0.0 }, ..CarControls::DEFAULT };
+            a.set_car_controls(0, ctl);
+            let mut smp = Vec::new();
+            for _ in 0..4 {
+                a.step_tick();
+                let c = *a.get_car_state(0);
+                flipped |= c.has_flipped;
+                smp.push(sample(a.tick_count(), &c));
+            }
+            let mut st = gs(a);
+            st.cars[0].1.controls = ctl;
+            for x in rw.step_v2e(&StateView::from_game_state(&st), &[smp]) {
+                n += x.link_n;
+                pay += x.links;
+            }
+        }
+        (flipped, n, pay)
+    }
+
+    /// V2k-e rev 7 air-start survey (run: cargo test --lib air_start_survey -- --ignored --nocapture). On every Titan link row with the
+    /// v2ke_ts4 reward params, 2026-12-14 (CPU RocketGPU):
+    /// * land / pre row, press at decision 0: 1488 / 1488 flip straight from the 2-wheel pose (no jump needed), 1488 count as link 1,
+    ///   paid (gain >= 200 uu/s) 112 land / 359 pre.
+    /// * scripted jump of 3-6 ticks from the land pose: 0 valid handoffs (the press with < 3 wheels down is an air double jump: flip gone).
+    /// * settle onto 3+ wheels first, then jump 3 / 4 / 5 / 6 ticks: 3 / 9 / 95 / 632 valid airborne handoffs (flip kept); the dodge
+    ///   flips in all of them, but 0 count as a link (a link's dodge needs a floor wheel), so 0 paid. So rev 7 ships land starts only.
+    #[test]
+    #[ignore]
+    fn air_start_survey() {
+        init(concat!(env!("CARGO_MANIFEST_DIR"), "/../collision_meshes"), true).expect("meshes");
+        let e = RewardConfig::from_file(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/experiments/v2ke_ts4.toml"))).unwrap();
+        let p = e.chain_dash;
+        let seeds = link_seeds();
+        for (label, pre) in [("land", false), ("pre", true)] {
+            let (mut tot, mut fl, mut ln, mut paid) = (0, 0, 0, 0);
+            for s in seeds.iter().filter(|s| s.pre == pre) {
+                let mut a = arena(s);
+                let (f, n, pay) = press(&mut a, s, &p, 0);
+                tot += 1;
+                fl += usize::from(f);
+                ln += usize::from(n > 0);
+                paid += usize::from(pay > 0.0);
+            }
+            println!("SURVEY {label} press@0: n={tot} flipped={fl} link={ln} paid={paid}");
+        }
+        for settle in [false, true] {
+            for k in [3u32, 4, 5, 6] {
+                let (mut tot, mut valid, mut fl, mut ln, mut paid) = (0, 0, 0, 0, 0);
+                for s in seeds.iter().filter(|s| !s.pre) {
+                    let mut a = arena(s);
+                    let mut t = 0;
+                    while settle && !a.get_car_state(0).is_on_ground() && t < 120 {
+                        a.set_car_controls(0, CarControls { throttle: 1.0, ..CarControls::DEFAULT });
+                        a.step_tick();
+                        t += 1;
+                    }
+                    for t in 0..=k {
+                        a.set_car_controls(0, CarControls { throttle: 1.0, jump: t < k, ..CarControls::DEFAULT });
+                        a.step_tick();
+                    }
+                    let c = *a.get_car_state(0);
+                    let ok = !c.is_on_ground() && c.num_wheels_in_contact() == 0 && c.has_jumped && !c.has_flipped && !c.has_double_jumped && c.air_time_since_jump < 1.0;
+                    tot += 1;
+                    valid += usize::from(ok);
+                    if ok {
+                        let (f, n, pay) = press(&mut a, s, &p, 0);
+                        fl += usize::from(f);
+                        ln += usize::from(n > 0);
+                        paid += usize::from(pay > 0.0);
+                    }
+                }
+                println!("SURVEY air settle={settle} jump{k}: n={tot} valid={valid} flipped={fl} link={ln} paid={paid}");
             }
         }
     }

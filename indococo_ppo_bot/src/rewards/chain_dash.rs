@@ -213,6 +213,11 @@ pub struct ChainDashParams {
     /// bonuses and the no-dodge cost do not. Normal play is never affected. Drill steps stay out of the share limiter / V2e regulator
     /// (combined.rs). 1.0 = rev 5 exactly. Must be finite and >= 0.
     pub v2ke_drill_link_mult: f64,
+    /// V2k-e rev 7 (Emmett 2026-12-14: drill episodes were 12.3% of episodes but ~0.6% of collected decisions, ~30 vs ~578 decisions):
+    /// this fraction of each collector pool's games ([`crate::env::is_drill_env`]: game ids 0, ~1/frac, ~2/frac, ...; at least one game
+    /// when > 0) run only `chain_link_drill` episodes, back to back, and every other game drops `chain_link_drill` from its setter mix
+    /// ([`crate::env::drill_slice_mix`]). 0.0 = rev 6 exactly (the drill stays one weighted entry of every game's mix). Must be in [0, 1].
+    pub v2ke_drill_env_frac: f64,
 }
 
 /// V2k-e rev 4: the decision's queued pitch `pitch` reverses a dodge pressed with pitch `dodge_pitch` (flip cancel). Both must be
@@ -476,6 +481,19 @@ impl ShareLimiter {
         self.total = self.total.saturating_add(fix(total_abs));
         (self.scale, self.ema)
     }
+
+    /// V2k-e rev 7 (Emmett 2026-12-14): [`Self::observe`] for a normal-game step only. A `chain_link_drill` step (`drill`) is not counted at
+    /// all (neither its chain pay nor its total), so drill pay can never move the measured share or the scale. None for a drill step.
+    pub fn observe_step(&mut self, drill: bool, key: u64, chain_abs: f64, total_abs: f64) -> Option<(f64, Option<f64>)> {
+        (!drill).then(|| self.observe(key, chain_abs, total_abs))
+    }
+}
+
+/// V2k-e rev 7: the (V2e regulator mult, share limiter scale) a step's chain_dash pay is multiplied by: both 1 on a `chain_link_drill` step
+/// (`drill`), because both controls measure normal games only and must not act on the drill either.
+#[must_use]
+pub fn drill_free_scales(drill: bool, reg: f64, lim: f64) -> (f64, f64) {
+    if drill { (1.0, 1.0) } else { (reg, lim) }
 }
 
 /// V2k-e: the process-wide limiter (all envs share one scale, like the V2e regulator).
@@ -512,6 +530,11 @@ pub fn share_limiter_scale(key: u64) -> f64 {
 /// V2k-e: one step's shares into the limiter (combined.rs). See [`ShareLimiter::observe`].
 pub fn share_limiter_observe(key: u64, chain_abs: f64, total_abs: f64) -> (f64, Option<f64>) {
     share_limiter().observe(key, chain_abs, total_abs)
+}
+
+/// V2k-e rev 7: one step into the limiter, normal games only ([`ShareLimiter::observe_step`]; None = a drill step, not counted).
+pub fn share_limiter_observe_step(drill: bool, key: u64, chain_abs: f64, total_abs: f64) -> Option<(f64, Option<f64>)> {
+    share_limiter().observe_step(drill, key, chain_abs, total_abs)
 }
 
 impl Default for ChainDashParams {
@@ -583,6 +606,7 @@ impl Default for ChainDashParams {
             v2ke_quick_full_ticks: 20.0,
             v2ke_quick_zero_ticks: 40.0,
             v2ke_drill_link_mult: 1.0,
+            v2ke_drill_env_frac: 0.0,
         }
     }
 }
@@ -1832,8 +1856,11 @@ impl StepReward for ChainDash {
             };
             let p = self.tracker.params.clone();
             // V2k-e: the share limiter's scale multiplies every chain_dash pay and the no-dodge cost (1 when off / at or below the cap)
-            let lim = if p.v2ke_share_cap > 0.0 { share_limiter_scale(crate::team::global_step()) } else { 1.0 };
-            let scale = p.v2e_pay_scale * v2e_reg_mult() * lim;
+            // V2k-e rev 7: neither the limiter nor the V2e regulator scales a chain_link_drill step (both measure normal games only)
+            let drill = self.tracker.drill;
+            let lim = if p.v2ke_share_cap > 0.0 && !drill { share_limiter_scale(crate::team::global_step()) } else { 1.0 };
+            let (reg, lim) = drill_free_scales(drill, v2e_reg_mult(), lim);
+            let scale = p.v2e_pay_scale * reg * lim;
             // V2k-d: the tracker logs chain ends / link indices into its own ChainLog during the step
             let pays = self.tracker.step_v2e(state, &samples);
             self.log = self.tracker.log;
@@ -3623,5 +3650,53 @@ mod tests {
         let (a, b) = (limiter_run(0.025, &buckets), limiter_run(0.025, &rev));
         assert!(a.iter().any(|&m| m < 1.0), "the test bites: {a:?}");
         assert_eq!(a.iter().map(|m| m.to_bits()).collect::<Vec<_>>(), b.iter().map(|m| m.to_bits()).collect::<Vec<_>>());
+    }
+
+    /// V2k-e rev 7: drill steps never enter the share limiter. A limiter fed normal-game steps at a 1% chain share plus drill steps at
+    /// 100% (huge chain pay) measures exactly what one fed only the normal steps does (EMA share 1%, next scale 1); counted, the same
+    /// drill steps would have pushed the share to ~33% and the scale far below 1. Drill steps are also never scaled (both scales 1).
+    #[test]
+    fn v2ke7_limiter_ignores_drill_steps() {
+        let (mut a, mut b, mut counted) = (ShareLimiter::new(0.02), ShareLimiter::new(0.02), ShareLimiter::new(0.02));
+        for key in 1..=5u64 {
+            for _ in 0..100 {
+                assert!(a.observe_step(false, key, 0.01, 1.0).is_some());
+                assert!(b.observe_step(false, key, 0.01, 1.0).is_some());
+                assert!(b.observe_step(true, key, 50.0, 50.0).is_none(), "a drill step is not counted");
+                counted.observe(key, 0.01, 1.0);
+                counted.observe(key, 50.0, 50.0);
+            }
+        }
+        let (sa, ea) = a.observe(6, 0.0, 0.0);
+        let (sb, eb) = b.observe(6, 0.0, 0.0);
+        assert_eq!((sa, ea), (sb, eb), "drill pay moved the measured share / scale");
+        assert!((eb.unwrap() - 0.01).abs() < 1e-9 && sb == 1.0, "{eb:?} {sb}");
+        let (sc, ec) = counted.observe(6, 0.0, 0.0);
+        assert!(ec.unwrap() > 0.3 && sc < 0.1, "control: counted drill steps would scale normal play down ({ec:?}, {sc})");
+        assert_eq!(drill_free_scales(true, 0.3, 0.5), (1.0, 1.0));
+        assert_eq!(drill_free_scales(false, 0.3, 0.5), (0.3, 0.5));
+    }
+
+    /// V2k-e rev 7 (entry pay back to V2k-c): with the v2ke_ts4.toml params a chain entry pays exactly V2k-c's (v2kc_ts4.toml) wavedash +
+    /// entry tilt, on the same steps, for a lone entry and for an entry that links (links themselves differ: 2.5 base, gain-only, ramp).
+    #[test]
+    fn v2ke7_entry_pay_equals_v2kc() {
+        let load = |f: &str| {
+            crate::rewards::RewardConfig::from_file(std::path::Path::new(&format!("{}/experiments/{f}", env!("CARGO_MANIFEST_DIR"))))
+                .expect("reward toml")
+                .chain_dash
+        };
+        let (e, c) = (load("v2ke_ts4.toml"), load("v2kc_ts4.toml"));
+        assert!(!e.v2ke_defer_entry_pay, "rev 7 pays the entry at once");
+        for t in [
+            v2k_ticks(&[(16.0, 3.5, 10.0, false)]),
+            v2k_ticks(&[(16.0, 3.5, 10.0, false), (-16.0, 3.5, 10.0, false), (16.0, 3.5, 10.0, false)]),
+        ] {
+            let (pe, pc) = (v2k_steps(&e, &t, 6), v2k_steps(&c, &t, 6));
+            assert!(v2k_sum(&pc).wavedash > 0.0 && v2k_sum(&pc).entry_tilt > 0.0, "{:?}", v2k_sum(&pc));
+            for (x, y) in pe.iter().zip(&pc) {
+                assert_eq!((x.wavedash, x.entry_tilt), (y.wavedash, y.entry_tilt), "entry pay differs from V2k-c on a step");
+            }
+        }
     }
 }

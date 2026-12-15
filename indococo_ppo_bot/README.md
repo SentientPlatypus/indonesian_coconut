@@ -425,6 +425,41 @@ tmux `v2ke6_ts4` + `v2ke6_gate`, binary `/opt/dlami/nvme/v2/ts4_v2ke6_bin/indoco
   v2ke_ts4_reward_template` (drill mult 2.0, v2kd_ts4 1.0). Gate: `experiments/v2ke_gate_dry_test.sh` scenarios (single 37% -> stop with 1v1 / 2v2 still evaluated; 41 then 41 same mode
   -> stop across a watcher restart; 41 then 44 -> no stop; 41 in 1v1 then 41 in 3v3 -> no stop; an errored mode -> no kill; DRY_RUN; wrong-cmdline PID refused).
 
+**V2k-e rev 7 (STAGED, not launched; Emmett 2026-12-14: rev 6's drill was 12.3% of episodes but ~0.6% of collected decisions, ~30 vs ~578 decisions per episode).**
+Same files; `v2ke_ts4.toml` adds `v2ke_drill_env_frac = 0.10` and sets `v2ke_defer_entry_pay = false`. Run dir `/opt/dlami/nvme/v2/v2ke7_ts4` (`~/ippo_runs/v2ke7_ts4`),
+tmux `v2ke7_ts4` + `v2ke7_gate`, binary `/opt/dlami/nvme/v2/ts4_v2ke7_bin/indococo-train`, launch `~/ippo_runs/launch_rev7.sh` on EC2 (stops rev 6 by exact PID first;
+`SEED=v2kd465` (default: the V2k-d 77,465.3M actor Gene played + V2k-d 1797264298's critic / value Adam, fresh policy and shared-head Adam) or `SEED=v2kd`
+(`v2kd_ts4/checkpoints/1797264298`, 77,565.5M, clean resume) or `SEED=<checkpoint dir>`; v2kd_ts4's `policy_versions` and `opponents/`; `DRY_RUN=1` = checks only).
+- **Fixed drill slice** (`[chain_dash] v2ke_drill_env_frac`, default 0.0 = rev 6 exactly; in [0, 1], asserted in `rewards/config.rs`). Data path: the trainer's env
+  factory `create_env_for_game(rewards, setters, Some(game id))` (one call per game of each collector pool, ids 0 .. games_per_pool - 1; `BatchSim::new`) ->
+  `env::is_drill_env(id, frac)` (an integer in (id frac - frac, id frac]: ids 0, 10, 20, ... at 0.10, ceil(n / 10) of n games, at least 1, same games every run) ->
+  `env::drill_slice_mix`: a drill game's `SetterMix` holds only the `chain_link_drill` entry at weight 1 with its `opp_weights` / `mode_weights` cleared (every
+  reset is a drill, back to back, against whatever opponent the rollout has: self-play, past selves, TM13 / TM3_final); every other game's mix is the train toml's minus
+  `chain_link_drill` (the other entries keep their relative weights). Drill rules unchanged (3 s, chain_dash only, re-jump / 72-tick per-car stops, 2x link pay). The mode
+  mix (`team_size_for_game`) is independent of the slice, so drill games get the same 1v1 / 2v2 / 3v3 spread. `None` ids (evals, h2h) keep the full mix.
+- **Limiter / regulator count normal games only.** Rev 6 already kept drill steps out of what the 2% share limiter and the V2e regulator MEASURE
+  (`combined.rs`: `setter == LINK_DRILL`), but `ChainDash::get_rewards` still multiplied drill pay by both scales. Rev 7: `ShareLimiter::observe_step(drill, ..)`
+  (None for a drill step: neither numerator nor denominator) is the only limiter entry from `combined.rs`, and `get_rewards` uses `drill_free_scales(tracker.drill,
+  reg, lim)` = (1, 1) on drill steps. Logged `ChainLimiter/normal-game chain share` (= the limiter's EMA, also still `V2h/chain share limiter raw share`).
+- **Entry pay back to V2k-c**: `v2ke_defer_entry_pay = false` (the whole wavedash + entry tilt pays at the touchdown / tilt-window close); gain-only links, 2.5 base,
+  flip-cancel guard, quick re-dodge and the 2x drill pay stay.
+- **Metrics** (`env.rs`): `LinkDrill/step share` (per step, cars-weighted: share of collected decisions from drill episodes; ~0.6% in rev 6, ~10% expected) and
+  `LinkDrill/learner link rate @land` (learning seeded cars whose drill had a dodge that touched down on the floor without a re-jump, paid or not;
+  `LinkDrillMon::car_linked`).
+- **Drill starts stay Titan `land` rows.** `env::rev7_tests::air_start_survey` (ignored; v2ke_ts4 params, every row): a dodge press from a `land` or `pre` row flips
+  straight from the 2-wheel pose and is link 1 in 1488 / 1488 rows (paid, i.e. gain >= 200 uu/s, in 112 land / 359 pre); a scripted 3-6 tick jump from the land pose is
+  an air double jump (0 valid airborne-with-flip handoffs); after settling onto 3+ wheels, 3 / 9 / 95 / 632 of 1488 handoffs are valid at 3 / 4 / 5 / 6 jump ticks, but
+  their dodge is never a link (a link's dodge needs a floor wheel), so 0 paid. TODO (not in this build): a start ~1 decision before a touchdown.
+- **H2H gate, rev 7 recovery rule** (`v2ke_gate_watch.sh` `RULE=recovery`, default; `RULE=floor` = rev 6): per mode vs the start save's own gate h2h
+  (`$RUN/start_scores.txt`, `<n>v<n> <wr> <wins> <losses>`, from `/opt/dlami/nvme/v2/v2kd_start_h2h/run_seed.sh`), STOP if a save is more than `DROP_ONCE` (0.10) below
+  start once, or more than `DROP_TWO` (0.05) below on two gated saves in a row of that mode; PASS lines log the delta vs start. At the first gated save >= resume +
+  `RECOVERY_AT` (200M) it logs `RECOVERY CHECK +200M: 3v3 = X% (target ~40%)` once (never a stop). No start file -> the watcher refuses to start.
+- **Tests**: `env::rev7_tests drill_env_ids_are_a_fixed_tenth`, `drill_slice_mix_splits_the_train_mix` (incl. `create_env_for_game` id 0 / 20 always drill, 3 / 19 never),
+  `learner_link_rate_counts_learners_and_landed_dodges`; `rewards::chain_dash v2ke7_limiter_ignores_drill_steps` (drill pay cannot move the measured share or the scale;
+  control: counted it would push 1% -> ~33%), `v2ke7_entry_pay_equals_v2kc` (step-for-step entry pay = v2kc_ts4.toml); `rewards::config v2ke_ts4_reward_template` (defer off,
+  frac 0.10). Gate: `experiments/v2ke_gate_dry_test.sh` (-10.8 once -> stop; -6.2 twice -> stop; -6.2 then -3.9, -6.1 1v1 then -6.2 3v3, -9.0 once -> no stop;
+  recovery line once at +200M; no start file refused; rev 6 floor rule A / B; errors; DRY_RUN; wrong PID).
+
 **V2k-c (entry tilt x2, dodge-only links x2, alternating x1.5, escape-clause hold guard; Emmett's spec after the V2k-b pay-share audit, Gene approved the swap, 2026-12-13, hot restart from v2kb_ts4).**
 Rewards `experiments/v2kc_ts4.toml` (extends `v2kb_ts4.toml`), train template `experiments/train_v2kc_ts4.toml` (= `train_v2kb_ts4.toml` with only the reward file changed),
 launcher `experiments/v2kc_ts4_launch.sh` (run dir `/opt/dlami/nvme/v2/v2kc_ts4` symlinked at `~/ippo_runs/v2kc_ts4`, tmux `v2kc_ts4`, `START_CK` = newest numeric
