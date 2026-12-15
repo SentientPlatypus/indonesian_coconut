@@ -68,6 +68,9 @@ pub mod planner;
 // V2i: search distillation (teacher capture, ring, action mapping, aux-loss cap); README "V2i distillation pipeline".
 #[cfg(feature = "train")]
 pub mod distill;
+// V2k-e rev 8: Titan re-press imitation term (target-set CE after dash landings); README "rev 8 re-press".
+#[cfg(feature = "train")]
+pub mod repress;
 
 /// Collection-thread CUDA stream used when `async_collect` is on.
 /// Registered with `rlgymppo::set_collect_stream_hook`.

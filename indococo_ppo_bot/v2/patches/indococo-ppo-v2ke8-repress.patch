@@ -1,0 +1,134 @@
+--- a/rlgymppo/src/lib.rs
++++ b/rlgymppo/src/lib.rs
+@@ -2379,3 +2379,76 @@
+         SRC.get().copied()
+     }
+ }
++
++
++/// V2k-e rev 8 Titan re-press term (indococo_ppo_bot src/repress.rs): target-SET cross-entropy batches added to every
++/// PPO mini-batch's policy loss next to the V2i term: per batch `w * sum_r rw_r * -log(sum_{a in S_r} pi(a | o_r)) /
++/// sum_r rw_r`, S_r a 0/1 action mask (a singleton = the V2i CE; the dodge set = dodge-vs-no-dodge timing only).
++/// shortcut: a second process-global trait object (as [distill]); upgrade to a config field if a third user appears.
++pub mod set_distill {
++    use std::sync::OnceLock;
++
++    use burn::prelude::*;
++
++    /// One batch of rows: flat obs (rows x width), flat 0/1 masks (rows x actions), per-row weights.
++    pub struct SetBatch {
++        pub obs: Vec<f32>,
++        pub mask: Vec<f32>,
++        pub row_w: Vec<f32>,
++        pub rows: usize,
++    }
++
++    pub trait SetSource: Send + Sync {
++        /// This mini-batch's batches with their line index (one metric line each). Empty = no term.
++        fn sample_sets(&self) -> Vec<(usize, SetBatch)>;
++        /// Weight of line k from its CE and the mini-batch's mean |clipped surrogate|.
++        fn set_weight(&self, k: usize, ce: f32, magnitude: f32) -> f32;
++        /// Line k's CE, weight used, weighted top-1-in-set agreement and the reference (for the metrics).
++        fn set_record(&self, k: usize, ce: f32, w: f32, agree: f32, magnitude: f32);
++        fn set_report(&self) -> Vec<(String, f64)>;
++    }
++
++    static SRC: OnceLock<&'static dyn SetSource> = OnceLock::new();
++
++    pub fn install(s: &'static dyn SetSource) {
++        let _ = SRC.set(s);
++    }
++
++    #[must_use]
++    pub fn source() -> Option<&'static dyn SetSource> {
++        SRC.get().copied()
++    }
++
++    /// (weighted set CE, weighted top-1-in-set agreement) of log-probs lp [rows, A], mask [rows, A], row weights [rows].
++    /// log(p_set + 1e-8) keeps a gradient when the policy gives the set ~0 mass.
++    pub fn set_ce(lp: Tensor<2>, mask: Tensor<2>, row_w: Tensor<1>) -> (Tensor<1>, Tensor<1>) {
++        let wsum = row_w.clone().sum().clamp_min(1e-8);
++        let p_set = (lp.clone().exp() * mask.clone()).sum_dim(1).squeeze_dim::<1>(1);
++        let ce = -((p_set + 1e-8).log() * row_w.clone()).sum() / wsum.clone();
++        let hit = mask.gather(1, lp.detach().argmax(1)).squeeze_dim::<1>(1);
++        let agree = (hit * row_w).sum() / wsum;
++        (ce, agree)
++    }
++
++    #[cfg(test)]
++    mod tests {
++        use super::*;
++
++        /// Set CE = -log of the set's probability mass (weighted mean over rows); a singleton is the plain CE.
++        #[test]
++        fn set_ce_matches_hand_math() {
++            let dev = Default::default();
++            let p = [[0.1f32, 0.2, 0.7], [0.5, 0.25, 0.25]];
++            let lp = Tensor::<2>::from_floats([[p[0][0].ln(), p[0][1].ln(), p[0][2].ln()], [p[1][0].ln(), p[1][1].ln(), p[1][2].ln()]], &dev);
++            let mask = Tensor::<2>::from_floats([[1.0, 1.0, 0.0], [0.0, 0.0, 1.0]], &dev);
++            let w = Tensor::<1>::from_floats([1.0, 3.0], &dev);
++            let (ce, agree) = set_ce(lp, mask, w);
++            let ce = ce.into_data().to_vec::<f32>().unwrap()[0];
++            let agree = agree.into_data().to_vec::<f32>().unwrap()[0];
++            let want = -(0.3f32.ln() + 3.0 * 0.25f32.ln()) / 4.0;
++            assert!((ce - want).abs() < 1e-4, "{ce} vs {want}");
++            // row 0 argmax = action 2 (not in its set), row 1 argmax = action 0 (not in its set)
++            assert!(agree.abs() < 1e-6);
++        }
++    }
++}
+--- a/rlgymppo/src/agent/mod.rs
++++ b/rlgymppo/src/agent/mod.rs
+@@ -1101,6 +1101,11 @@
+                 metrics[k.as_str()] = v.into();
+             }
+         }
++        if let Some(src) = crate::set_distill::source() {
++            for (k, v) in src.set_report() {
++                metrics[k.as_str()] = v.into();
++            }
++        }
+         if self.kl_anchor.is_some() {
+             metrics["PPO/kl_anchor"] = (anchor_data.try_to_vec::<f32>().unwrap()[0] / batch_iters).into();
+         }
+@@ -1250,6 +1255,7 @@
+         }
+         // V2i search distillation: w * CE(pi(teacher obs), teacher action); w from the source, capped against this
+         // mini-batch's policy loss (one 4-scalar readback per mini-batch).
++        let set_mag = surrogate_mag.clone();
+         if let Some(src) = crate::distill::source() {
+             if let Some((obs, acts, rows)) = src.sample() {
+                 let width = obs.len() / rows.max(1);
+@@ -1275,6 +1281,32 @@
+                 src.record(ce_v, w, agree_v, pl_abs, mag);
+             }
+         }
++        // V2k-e rev 8 Titan re-press: target-set CE lines (src/repress.rs), each capped against this mini-batch's
++        // |clipped surrogate| (one 3-scalar readback per line).
++        if let Some(src) = crate::set_distill::source() {
++            for (k, b) in src.sample_sets() {
++                let rows = b.rows.max(1);
++                let (width, na) = (b.obs.len() / rows, b.mask.len() / rows);
++                let x = Tensor::<2>::from_data(TensorData::new(b.obs, [rows, width]), &self.device);
++                let m = Tensor::<2>::from_data(TensorData::new(b.mask, [rows, na]), &self.device);
++                let rw = Tensor::<1>::from_data(TensorData::new(b.row_w, [rows]), &self.device);
++                let lp = net.actor.log_probs_with(net.apply_shared_head(x), None, self.config.precision.policy);
++                let (ce, agree) = crate::set_distill::set_ce(lp, m, rw);
++                let vals: Vec<f32> = Transaction::default()
++                    .register(ce.clone().detach())
++                    .register(set_mag.clone())
++                    .register(agree.detach())
++                    .execute()
++                    .into_iter()
++                    .map(|d| d.convert::<f32>().try_to_vec::<f32>().expect("set distill scalar")[0])
++                    .collect();
++                let w = src.set_weight(k, vals[0], vals[1]);
++                if w > 0.0 {
++                    ppo_loss = ppo_loss + ce * w;
++                }
++                src.set_record(k, vals[0], w, vals[2], vals[1]);
++            }
++        }
+         let critic_loss = MseLoss.forward(value_batch, target_vals_batch, Reduction::Mean);
+ 
+         let metric_entropy = entropy.detach();

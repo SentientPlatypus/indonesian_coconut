@@ -104,6 +104,14 @@ if [[ ${V2I_DISTILL_PATCH:-1} == 1 && ! -e $T/indococo-ppo/.v2i_distill_patched 
   echo "indococo-ppo-v2i-distill.patch $(sha256sum "$P/indococo-ppo-v2i-distill.patch" | cut -c1-12)" > "$T/indococo-ppo/.v2i_distill_patched"
   echo "applied indococo-ppo-v2i-distill.patch"
 fi
+# V2k-e rev 8 Titan re-press (src/repress.rs): rlgymppo::set_distill::SetSource hook; the learner adds capped target-set CE
+# lines (Titan timing / planner / Titan direction) next to the V2i term. On top of the V2i patch; the crate needs it to build
+# (src/repress.rs is compiled with the train feature even when [repress] is off).
+if [[ ${V2I_DISTILL_PATCH:-1} == 1 && ! -e $T/indococo-ppo/.v2ke8_repress_patched ]]; then
+  ( cd "$T/indococo-ppo" && patch -p1 --no-backup-if-mismatch < "$P/indococo-ppo-v2ke8-repress.patch" ) || exit 1
+  echo "indococo-ppo-v2ke8-repress.patch $(sha256sum "$P/indococo-ppo-v2ke8-repress.patch" | cut -c1-12)" > "$T/indococo-ppo/.v2ke8_repress_patched"
+  echo "applied indococo-ppo-v2ke8-repress.patch"
+fi
 # V2j: car z and up.z appended to the V2e per-tick trace (V2eTickSnap / RgV2eSnap), for the chain reward's upright and
 # low-ceiling guards ([chain_dash] v2j_*). Needs the V2e patch; V2J_POSE_PATCH=0 skips it (the trace then reads z = up.z = 0,
 # so leave the v2j guards off on such a tree).

@@ -148,6 +148,9 @@ struct TrainConfig {
     /// V2i search distillation (src/distill.rs; absent or enabled = false = off).
     #[serde(default)]
     distill: Option<indococo_bot::distill::DistillCfg>,
+    /// V2k-e rev 8 Titan re-press term (src/repress.rs; absent or enabled = false = off).
+    #[serde(default)]
+    repress: Option<indococo_bot::repress::RepressCfg>,
 }
 
 /// `[critic]` of the train config (TM12). Default empty = off.
@@ -712,6 +715,13 @@ fn train_cfg(mut cfg: TrainConfig) {
         } else {
             println!("TEAM team_size {}, obs_team {}, shuffle {}", indococo_bot::obs::team_size(), indococo_bot::obs::obs_team(), indococo_bot::obs::obs_shuffle());
         }
+    }
+    // V2k-e rev 8: the re-press hub before the V2i teachers, so their first landing labels reach its planner line
+    if let Some(r) = cfg.repress.clone().filter(|r| r.enabled) {
+        assert!(!rlgymppo_utils::kwi48_dump::fullgpu(), "[repress] needs CPU obs (not the KWI-48 full-GPU backend)");
+        let hub = indococo_bot::repress::install(r, checkpoint_steps(&cfg.checkpoints)).unwrap_or_else(|e| panic!("[repress] {e}"));
+        println!("REPRESS on: {:?}; {} Titan rows, fade {:.3}", hub.cfg, hub.titan_rows(), hub.fade_now());
+        rlgymppo::set_distill::install(hub);
     }
     if let Some(d) = cfg.distill.clone().filter(|d| d.enabled) {
         distill_teachers(d, &cfg.checkpoints);
@@ -3356,7 +3366,12 @@ fn distill_teachers(d: indococo_bot::distill::DistillCfg, ckpts: &Path) {
     assert!(!rlgymppo_utils::kwi48_dump::fullgpu(), "[distill] needs CPU obs (not the KWI-48 full-GPU backend)");
     indococo_bot::distill::check_mode(&d, indococo_bot::distill::cuda_sim_build()).unwrap_or_else(|e| panic!("{e}"));
     let hub = indococo_bot::distill::install(d.clone());
-    rlgymppo::distill::install(hub);
+    // V2k-e rev 8: weight 0 = teachers / labels only (they feed [repress]'s planner line), no V2i aux term
+    if d.weight > 0.0 {
+        rlgymppo::distill::install(hub);
+    } else {
+        println!("DISTILL weight 0: labels only, no V2i aux term");
+    }
     if d.ipc.is_empty() {
         println!("DISTILL on (in-process teachers): {d:?}");
         spawn_teachers(hub, &d, ckpts);
@@ -3421,7 +3436,7 @@ fn wire_obs(snap: &mut indococo_bot::distill::Snap) -> Option<Vec<Vec<f32>>> {
 /// overrides. Labels pair with the trainer's own obs row when the snapshot carries it (IPC), else with obs rebuilt here.
 /// Teachers never touch the GPU; they only block on their own snapshot channel.
 fn spawn_teachers(hub: &'static indococo_bot::distill::Hub, d: &indococo_bot::distill::DistillCfg, ckpts: &Path) {
-    use indococo_bot::distill::{STREAM_CHAIN, STREAM_PLANNER, nearest_action};
+    use indococo_bot::distill::{Kind, STREAM_CHAIN, STREAM_LINK, STREAM_PLANNER, nearest_action};
     use std::sync::{Arc, Mutex};
     let ck = newest_checkpoint(ckpts).expect("[distill] needs a checkpoint for the planner teacher");
     println!("DISTILL teachers: {} chain x {} + {} planner x {} threads; planner weights {}", d.chain_threads, d.chain_pool, d.planner_threads, d.planner_pool, ck.display());
@@ -3439,7 +3454,8 @@ fn spawn_teachers(hub: &'static indococo_bot::distill::Hub, d: &indococo_bot::di
                 hub.searched[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let label = chain_label(snap.kind, &snap.arena, snap.car, snap.base, &pool, &mut scratch[per]);
                 if let (Some(c), Some(o)) = (label, obs.get(snap.car)) {
-                    hub.push_label(STREAM_CHAIN, o.clone(), nearest_action(&c));
+                    // V2k-e rev 8: armed-landing labels carry STREAM_LINK (same ring half; also the re-press planner line)
+                    hub.push_label(if snap.kind == Kind::Link { STREAM_LINK } else { STREAM_CHAIN }, o.clone(), nearest_action(&c));
                 }
                 hub.recycle(snap);
             }
@@ -5099,6 +5115,20 @@ mod tests {
         assert_eq!(sig(&h), sig(&i), "V2h start-state mix unchanged");
         assert!(i.dash_macro && i.obs_wheels && i.epochs == 1 && !i.policy_bf16);
         assert_eq!((h.policy_lr, h.entropy, h.gamma, h.mini_batch_size), (i.policy_lr, i.entropy, i.gamma, i.mini_batch_size));
+    }
+
+    /// V2k-e rev 8 train template: [repress] present with the proposed numbers but OFF, no [distill] (not in any live run).
+    #[test]
+    fn v2ke8_train_template_parses() {
+        let parse = |s: &str| -> TrainConfig { toml::from_str(&fill_train_placeholders(s)).expect("train template") };
+        let (e, e8) = (parse(include_str!("../../experiments/train_v2ke_ts4.toml")), parse(include_str!("../../experiments/train_v2ke8_ts4.toml")));
+        assert!(e.repress.is_none() && e.distill.is_none() && e8.distill.is_none());
+        let r = e8.repress.clone().expect("[repress]");
+        assert!(!r.enabled, "re-press stays off until its own go");
+        assert_eq!((r.weight, r.cap_frac, r.titan_dir_weight), (0.05, 0.05, 0.0));
+        assert_eq!((r.hold_steps, r.fade_steps), (200_000_000, 800_000_000));
+        let d = indococo_bot::repress::RepressCfg::default();
+        assert_eq!((d.enabled, d.heavy_ticks, d.window_ticks, d.tail_weight, d.late_weight), (false, r.heavy_ticks, r.window_ticks, r.tail_weight, r.late_weight));
     }
 
     /// V2i IPC round trip: a trainer env state + its obs -> snapshot frame over a real Unix socket pair -> the teacher

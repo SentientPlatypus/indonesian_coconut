@@ -613,6 +613,10 @@ impl rlgymppo::CriticExtraProvider for SharedInfo {
     fn pre_physics(&mut self, arena: &mut Arena, state: &GameState) -> bool {
         // V2i: offer teacher snapshots (no-op unless [distill] is on; never blocks the collect loop)
         crate::distill::capture(arena, state, self.setter, self.drill.is_some(), &mut self.distill, &mut self.rng);
+        // V2k-e rev 8: the re-press fade clock (agent steps; no-op unless [repress] is on)
+        if !self.distill.off {
+            crate::repress::tick(arena.num_cars());
+        }
         // V2k-e rev 8: a demo drill scripts the frozen opponent's car (controls only, never a state change)
         let demo = self.demo_drill.as_mut().is_some_and(|d| d.pre_physics(arena, state));
         self.drill.as_mut().is_some_and(|d| d.pre_physics(arena, state)) || demo

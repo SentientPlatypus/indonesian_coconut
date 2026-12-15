@@ -479,6 +479,61 @@ Files: `src/demo_drill.rs` (new), `experiments/v2ke8_ts4.toml` (rewards: `extend
   demos_need_supersonic`; `env::rev7_tests v2ke8_slice_mix_self_play_is_link_drill_only`, `demo_drill_end_is_a_truncation`; `rewards::config v2ke8_ts4_reward_template`;
   `rewards::chain_dash v2ke7_limiter_ignores_drill_steps` (+ `set_drill_free`).
 
+**V2k-e rev 8 re-press (STAGED on `v2ke8-demo`, OFF: `[repress] enabled = false` in `train_v2ke8_ts4.toml`; Emmett's conditions + the team's Titan-timing refinement, 2026-12-15).**
+A Titan re-press imitation term through the V2i distill path, acting only on the dodge-or-not press after a dash landing.
+Files: `src/repress.rs` (new, train feature), `assets/repress/titan_landing_labels.csv` (Chiefs' `titan_landing_teacher_labels.csv` trimmed to the
+state / gap / direction columns, 6,622 links), fork patch `v2/patches/indococo-ppo-v2ke8-repress.patch` (on top of the V2i patch; `setup_third_party.sh`
+applies it, marker `.v2ke8_repress_patched`; the crate needs it to build), `src/distill.rs` (`STREAM_LINK`), `src/bin/train.rs` (`[repress]` install,
+landing labels tagged, V2i weight 0 = labels only), `src/env.rs` (fade clock).
+```
+start (train_cfg, before the V2i teachers): repress::install(cfg, checkpoint_steps)
+  -> parse_titan(assets csv): skip the non-contiguous link and gaps > window_s (0.6 s); ticks = round(gap x 30 fps) x 4
+     landing row: "press now" weight 1 if the next dodge came <= heavy_ticks (20) after landing, tail_weight (0.5) to
+       window_ticks (32), else late_weight (0 = skipped; > 0 labels "not yet")       -> 5,282 / 1,006 / 333 links
+     pre-dodge row (a separate frame with Chiefs' floor pose): "press now", weight 1  -> 5,195 rows
+     state: Titan in its team's first slot, teammates / opponents in Chiefs' order, cars without a sample demoed under
+       the field, quaternion via galactus_drill::quat_mat, ball as sampled
+     direction: torque class (*_lr) else impulse class -> dodge control (pitch = -forward, yaw = side) -> nearest_action
+  -> replay_obs: the state into a scratch BotEnv (kickoff mix, capture off), fresh obs builder, the Titan car's row; rows
+     whose width is not obs_size() are dropped (printed)                              -> 11,483 rows (all modes)
+  -> rlgymppo::set_distill::install(hub)
+collect: SharedInfo::pre_physics -> repress::tick(cars)  (fade clock in agent steps, starting at the checkpoint's steps)
+online labels: V2i stream A teacher (chain_label on a Kind::Link snapshot = an armed landing, i.e. grounded at the landing
+  step; Kind::Entry labels are not used) -> push_label(STREAM_LINK) -> (IPC: label frame stream 2) -> trainer Hub::push_label
+  -> V2i ring half A as before + repress::push_planner -> planner ring (ring_cap rows)
+learner, every PPO mini-batch (fork patch, after the V2i term):
+  for each line (k, SetBatch{obs, mask, row_w}) of Hub::batches():
+     titan_timing  (titan_batch rows; mask = the dodge set or its complement)       : timing only, never direction
+     planner       (planner_batch rows once planner_min_fill; a press label = that action, timing + direction;
+                    a no-press label = the no-dodge set, timing only)
+     titan_dir     (only when titan_dir_weight > 0; singleton = Titan's intended direction)
+     ce = sum_r rw_r x -log(sum_{a in S_r} pi(a | o_r) + 1e-8) / sum_r rw_r        (set_distill::set_ce)
+     w  = capped_weight(weight x fade x line factor, cap_frac / active lines, ce, mean |clipped surrogate|)
+     loss += w x ce
+  fade = 1 for hold_steps after fade_from (0 = the start checkpoint's steps), then linear to 0 over fade_steps; 0 = no lines,
+  no extra forward.
+metrics (metrics.jsonl): Repress/fade, titan_rows, planner_buf, planner_labels, planner_press_share, aux_share and per line
+  Repress/{titan_timing,planner,titan_dir}_{ce,weight_eff,agree,batches,cap_hit_rate} (agree = the policy's top action is in
+  the line's target set); separate from Distill/* and DemoDrill/*.
+```
+- **Dodge set** = actions with jump and |pitch| + |yaw| + |roll| >= 0.5 (`dash_macro::link_candidate`, the link trigger's choice).
+- **Online rows need V2i teachers**: `[distill] enabled = true, weight = 0.0` (no V2i aux, labels only), `p_planner = 0`, `planner_threads = 0` and the
+  IPC teacher on the CUDA build (example in the train toml comment). Without `[distill]` only the Titan lines run. The stream A d-gate still applies to
+  landings in regular episodes (`gate_dist` 2500 in V2i, 1500 in V2ib).
+- **V2i for reference** (EC2 `exp_V2i/logs/metrics.jsonl`, 75,462.8M -> 76,215.8M; base 0.05, cap 10%, both streams): CE 13.95 -> 3.06, cap binding on 100%
+  of mini-batches, effective weight 0.005 -> 0.021, top-1 agreement 1.9% -> 14.8%, aux share pinned at 0.10. V2ib (base 0.10, cap 25%, stream A only,
+  -> 75,995.9M): CE 25.1 -> 2.09, weight 0.006 -> 0.078, agreement 2.9% -> 33.5%, cap binding 100%. V2i's 76,064M export: A-links 0.0734 / car-min (V2d 0.116),
+  vs TM13 1v1 60.8% / 2v2 51.7% / 3v3 43.2% (checkpoints_to_test/v2i_76064M.md); not promoted. So the 90-way CE was too hard for a capped aux term to move
+  in ~0.5-0.75B steps, and the cap, not the base weight, set the weight.
+- **Proposed numbers**: weight 0.05, cap_frac 0.05 (whole term, split across active lines), hold 200M, fade 800M, titan 256 + planner 256 rows per
+  mini-batch, titan_dir_weight 0 (if turned on, <= 0.2). The binary timing CE starts near -ln(p_dodge) (~0.3-1.6, not 3-14), so the base weight
+  binds once CE < ~0.6 and the share stays <= half of V2i's; the fade hands the timing back to PPO by +1B steps.
+- **Tests**: `repress::tests` (fade, dodge set partition + direction mapping, Titan parse counts / weights / slots / absent cars / late labels, obs of
+  rebuilt states, lines / masks / weights / cap split / fade-out / per-line metrics, the fork's set CE against hand math), `distill::tests
+  label_frames_round_trip_and_reject_garbage` (stream 2 on the wire), `train.rs v2ke8_train_template_parses` (OFF, proposed numbers).
+- shortcut: the replay has no inputs, so the obs' previous-action block is zero and wheel contacts read on-ground; Titan rows come from 30 fps
+  frames (+-4 ticks). Upgrade by tick-settling the rebuilt car if Titan-row agreement and our own landings' agreement diverge.
+
 **V2k-e rev 7 (launched 2026-12-15 from seed A v2kd465 77,465.3M; Emmett 2026-12-14: rev 6's drill was 12.3% of episodes but ~0.6% of collected decisions, ~30 vs ~578 decisions per episode).**
 Same files; `v2ke_ts4.toml` adds `v2ke_drill_env_frac = 0.10` and sets `v2ke_defer_entry_pay = false`. Run dir `/opt/dlami/nvme/v2/v2ke7_ts4` (`~/ippo_runs/v2ke7_ts4`),
 tmux `v2ke7_ts4` + `v2ke7_gate`, binary `/opt/dlami/nvme/v2/ts4_v2ke7_bin/indococo-train`, launch `~/ippo_runs/launch_rev7.sh` on EC2 (stops rev 6 by exact PID first;

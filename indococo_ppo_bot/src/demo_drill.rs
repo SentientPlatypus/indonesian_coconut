@@ -400,7 +400,7 @@ fn clamp_arena(mut p: Vec3A) -> Vec3A {
 }
 
 /// Splits one CSV line (double-quoted fields may hold commas).
-fn csv_split(line: &str) -> Vec<String> {
+pub(crate) fn csv_split(line: &str) -> Vec<String> {
     let (mut out, mut cur, mut q) = (Vec::new(), String::new(), false);
     for ch in line.chars() {
         match ch {

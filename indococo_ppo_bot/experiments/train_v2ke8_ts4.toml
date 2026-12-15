@@ -368,3 +368,47 @@ weight = 0.20
 name = "TM13"
 checkpoint = "__RUN__/opponents/TM13"
 weight = 0.30
+
+# V2k-e rev 8 Titan re-press imitation term (src/repress.rs, README "rev 8 re-press"; Emmett's conditions, team 2026-12-15).
+# OFF here (enabled = false): switching it on is a separate go. A target-set CE next to PPO that acts only on the
+# dodge-or-not press after a dash landing:
+#  - titan_timing line: 6,622 Titan links (assets/repress/titan_landing_labels.csv) -> landing state (+ the pre-dodge floor
+#    frame) rebuilt in a CPU arena at start, our obs of the Titan car, label "press now" = the dodge SET (no direction).
+#    Row weight 1 for a next dodge <= 20 ticks after landing (79.8% of links), 0.5 to 32 ticks (15.2%), later (5.0%) skipped.
+#  - planner line: V2i stream A chain_search labels on our own armed landings (needs [distill] on, see below); a press
+#    label is the exact action (timing + direction), a no-press label is the no-dodge set.
+#  - titan_dir line: titan_dir_weight x a singleton CE on Titan's torque-class direction (noisy: 61.5% agreement); 0 = off.
+# Proposed numbers (reasoning in the README): V2i (base 0.05, cap 10%) had the cap binding on 100% of mini-batches with
+# 90-way CE 3-14, so the cap, not the base, set the weight (0.005 -> 0.02); this term's CE is binary (~0.3-1.6), so
+# base 0.05 binds once CE < ~0.6 and a 5% whole-term cap (split across active lines) keeps it below half of V2i's
+# share. Hold 200M agent steps, then fade linearly to 0 over 800M (off by +1B): the policy has to own the timing after.
+# Planner rows need [distill] enabled with weight = 0 (labels only, no V2i aux), p_planner = 0, planner_threads = 0 and
+# the IPC teacher on the CUDA build (experiments/v2i_teacher.sh), e.g.:
+#   [distill]
+#   enabled = true
+#   weight = 0.0
+#   p_chain = 0.5
+#   p_planner = 0.0
+#   planner_threads = 0
+#   planner_pool = 0
+#   gate_dist = 1500.0
+#   ipc = "__RUN__/distill.sock"
+[repress]
+enabled = false
+weight = 0.05
+cap_frac = 0.05
+fade_from = 0
+hold_steps = 200000000
+fade_steps = 800000000
+titan = true
+titan_batch = 256
+heavy_ticks = 20.0
+window_ticks = 32.0
+tail_weight = 0.5
+late_weight = 0.0
+pre_rows = true
+window_s = 0.6
+titan_dir_weight = 0.0
+planner_batch = 256
+planner_min_fill = 256
+ring_cap = 20000

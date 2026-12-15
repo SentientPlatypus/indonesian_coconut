@@ -33,6 +33,9 @@ use crate::action::{LookupNoMask, N_ACTIONS};
 
 pub const STREAM_CHAIN: u8 = 0;
 pub const STREAM_PLANNER: u8 = 1;
+/// V2k-e rev 8: a stream A label of an armed landing (Kind::Link). Counted and ringed as stream A; on the trainer it also
+/// feeds the re-press planner line (src/repress.rs). Only on the label wire / push_label, never a ring half.
+pub const STREAM_LINK: u8 = 2;
 
 /// [distill] of the train config. Defaults = Emmett's V2i spec (d2500 gate for stream A on regular episodes, ungated on
 /// chain_seed; planner PLAN_STRIDE 16, K 4, M 2, mix leaf).
@@ -350,7 +353,8 @@ impl Hub {
     }
 
     pub fn push_label(&self, stream: u8, obs: Vec<f32>, act: usize) {
-        self.labels[usize::from(stream.min(1))].fetch_add(1, Relaxed);
+        let ring_stream = if stream == STREAM_LINK { STREAM_CHAIN } else { stream.min(1) };
+        self.labels[usize::from(ring_stream)].fetch_add(1, Relaxed);
         if self.teacher {
             let frame = ipc::encode_label(stream, act, &obs);
             if let Ok(mut out) = self.label_out.lock() {
@@ -360,8 +364,11 @@ impl Hub {
             }
             return;
         }
+        if stream == STREAM_LINK {
+            crate::repress::push_planner(&obs, act);
+        }
         if let Ok(mut r) = self.ring.lock() {
-            r.push(stream, obs, act);
+            r.push(ring_stream, obs, act);
         }
     }
 
@@ -900,7 +907,7 @@ pub mod ipc {
             return None;
         }
         let (stream, act, width) = (r.u8()?, usize::from(r.u16()?), r.u32()? as usize);
-        if stream > 1 || act >= N_ACTIONS || width * 4 > MAX_FRAME {
+        if stream > super::STREAM_LINK || act >= N_ACTIONS || width * 4 > MAX_FRAME {
             return None;
         }
         let obs = (0..width).map(|_| r.f().filter(|x| x.is_finite())).collect::<Option<Vec<_>>>()?;
@@ -1173,6 +1180,9 @@ mod tests {
         assert_eq!(ipc::read_frame(&mut cur).expect("read"), f);
         let mut big = std::io::Cursor::new(((ipc::MAX_FRAME + 1) as u32).to_le_bytes().to_vec());
         assert!(ipc::read_frame(&mut big).is_err(), "oversized frame refused");
+        // V2k-e rev 8: the landing-label stream crosses the wire; anything above it is refused
+        assert_eq!(ipc::decode_label(&ipc::encode_label(STREAM_LINK, 3, &obs)), Some((STREAM_LINK, 3, obs.clone())));
+        assert!(ipc::decode_label(&ipc::encode_label(STREAM_LINK + 1, 3, &obs)).is_none(), "unknown stream");
     }
 
     /// Planner / teacher scratch envs (CaptureState::off) never offer a snapshot, even with capture on and every gate
