@@ -296,6 +296,11 @@ impl CombinedReward {
 impl<SI: SharedInfoReport + TickResets> Reward<SI> for CombinedReward {
     fn reset(&mut self, initial_state: &GameState, shared_info: &mut SI) {
         self.reset_view(&StateView::from_game_state(initial_state));
+        // V2k-e rev 8: drill-slice episodes (link + demo drills) stay out of the chain share limiter / V2e regulator
+        let drill_free = crate::demo_drill::is_drill_setter(shared_info.setter_kind());
+        for t in &mut self.terms {
+            t.reward.set_drill_free(drill_free);
+        }
         // V2k-e rev 4: a chain_link_drill episode starts its seeded cars (0, 1) as already-landed chain entries
         if shared_info.setter_kind() == crate::chain_seed::LINK_DRILL {
             let view = StateView::from_game_state(initial_state);
@@ -411,7 +416,8 @@ impl<SI: SharedInfoReport + TickResets> Reward<SI> for CombinedReward {
             // V2k-e rev 4: chain_link_drill steps pay chain_dash only (share ~1 by construction): kept out of the V2e regulator
             // and the share limiter so the drill cannot scale normal-play chain pay down (still in RewardShare/*)
             // shortcut: RewardShare/* still counts drill steps (only the regulator / limiter skip them); read V2h/chain pay share @other for normal play.
-            let drill = setter == crate::chain_seed::LINK_DRILL;
+            // V2k-e rev 8: every drill-slice setter (link drill and both demo drills)
+            let drill = crate::demo_drill::is_drill_setter(&setter);
             if let Some(share) = chain_share.filter(|_| !drill) {
                 let cfg = crate::v2e::chain_reg_params();
                 crate::rewards::chain_dash::v2e_regulate(share, cfg.0, cfg.1);
@@ -471,6 +477,9 @@ impl<SI: SharedInfoReport + TickResets> Reward<SI> for CombinedReward {
                 *t += b;
             }
             report["Reward/galactus_drill"] += AvgTracker::from((bonus.iter().sum::<f64>() / bonus.len() as f64) as f32);
+            if crate::demo_drill::is_demo_drill(&setter) {
+                report["Reward/demo_drill"] += AvgTracker::from((bonus.iter().sum::<f64>() / bonus.len() as f64) as f32);
+            }
         }
         total.into_iter().map(|x| x as f32).collect()
     }

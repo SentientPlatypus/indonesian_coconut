@@ -25,6 +25,10 @@ impl StepReward for ZeroSum {
         self.inner.arm_chain_seed(cars, initial);
     }
 
+    fn set_drill_free(&mut self, on: bool) {
+        self.inner.set_drill_free(on);
+    }
+
     fn reset(&mut self, initial: &StateView) {
         self.inner.reset(initial);
     }

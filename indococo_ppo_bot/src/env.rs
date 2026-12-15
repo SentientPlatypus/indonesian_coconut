@@ -58,6 +58,8 @@ pub struct SharedInfo {
     link_drill: Option<crate::chain_seed::LinkDrillMon>,
     /// V2k-e rev 6: per seeded drill car, whether the learning policy drives it ([`drill_learners`] at the drill's start).
     link_drill_learners: Vec<bool>,
+    /// V2k-e rev 8: the running demo drill episode (`crate::demo_drill`), until the next episode starts.
+    demo_drill: Option<crate::demo_drill::DemoEp>,
     /// V2i: teacher-snapshot capture state (src/distill.rs; idle unless [distill] is on).
     #[cfg(feature = "train")]
     distill: crate::distill::CaptureState,
@@ -88,6 +90,7 @@ impl From<u64> for SharedInfo {
             drill: None,
             link_drill: None,
             link_drill_learners: Vec::new(),
+            demo_drill: None,
             #[cfg(feature = "train")]
             distill: crate::distill::CaptureState::default(),
         }
@@ -158,6 +161,12 @@ impl SharedInfoProvider for SharedInfo {
         // V2k-e rev 7: share of collected decisions (car-steps) that come from chain_link_drill episodes
         let n = gs.cars.len() as u64;
         self.metrics["LinkDrill/step share"] += AvgTracker::new(if self.link_drill.is_some() { n as f64 } else { 0.0 }, n);
+        // V2k-e rev 8: the same for the demo drills
+        self.metrics["DemoDrill/step share"] += AvgTracker::new(if self.demo_drill.is_some() { n as f64 } else { 0.0 }, n);
+        if let Some(d) = self.demo_drill.as_mut() {
+            d.update(gs);
+        }
+        self.report_demo_drill(false);
         self.critic_extra.update(&StateView::from_game_state(gs));
         if let Some(d) = self.drill.as_mut() {
             d.update(gs);
@@ -346,6 +355,8 @@ impl SetterLog for SharedInfo {
         }
         self.report_drill();
         self.drill = None;
+        self.report_demo_drill(true);
+        self.demo_drill = None;
         if let Some(m) = self.link_drill.take() {
             let stop = m.stop();
             self.metrics["LinkDrill/rejump end share"] += AvgTracker::from(stop == Some(crate::chain_seed::DrillStop::ReJump));
@@ -385,6 +396,10 @@ impl SetterLog for SharedInfo {
     fn start_link_drill(&mut self, timeout_s: f32, cars: usize) {
         self.link_drill = Some(crate::chain_seed::LinkDrillMon::new(timeout_s, cars));
         self.link_drill_learners = drill_learners(cars, crate::setters::with_current_opponent(|o| o.map(|(_, team)| team)));
+    }
+
+    fn start_demo_drill(&mut self, ep: crate::demo_drill::DemoEp) {
+        self.demo_drill = Some(ep);
     }
 
     fn record_opponent_mix(&mut self, opp: Option<&str>, chosen: &'static str) {
@@ -456,6 +471,10 @@ impl TickResets for SharedInfo {
     }
 
     fn drill_bonus(&self) -> &[f64] {
+        // V2k-e rev 8: a demo drill's pay rides the same channel (one drill per episode)
+        if let Some(d) = self.demo_drill.as_ref() {
+            return d.bonus.as_slice();
+        }
         self.drill.as_ref().map_or(&[], |d| d.bonus.as_slice())
     }
 
@@ -486,6 +505,34 @@ impl SharedInfo {
         for (k, v) in d.metrics() {
             self.metrics[k.as_str()] += AvgTracker::from(v);
         }
+    }
+
+    /// V2k-e rev 8: `DemoDrill/*` once per demo drill episode (when it ends, or when the next episode starts; a goal end counts as
+    /// a failed offense episode for the tier rule).
+    fn report_demo_drill(&mut self, episode_over: bool) {
+        let Some(d) = self.demo_drill.as_mut() else { return };
+        if d.reported || (d.end.is_none() && !episode_over) {
+            return;
+        }
+        d.reported = true;
+        for (k, v) in d.metrics() {
+            self.metrics[k.as_str()] += AvgTracker::from(v);
+        }
+        if let Some((tier, demo, cfg)) = d.offense_outcome() {
+            let now = crate::demo_drill::record_offense(tier, demo, cfg);
+            self.metrics["DemoDrill/offense tier now"] += AvgTracker::from(now as f64);
+        }
+    }
+
+    /// V2k-e rev 8: the running demo drill ended (a demo, its timeout, or an opponent change): a truncation.
+    #[must_use]
+    pub fn demo_drill_truncated(&self) -> bool {
+        self.demo_drill.as_ref().is_some_and(crate::demo_drill::DemoEp::truncated)
+    }
+    /// The running demo drill episode (tests / eval).
+    #[must_use]
+    pub fn demo_drill(&self) -> Option<&crate::demo_drill::DemoEp> {
+        self.demo_drill.as_ref()
     }
 
     /// V2g drill: is the running drill episode over (save / clear = terminal; timeout = truncation)?
@@ -566,7 +613,9 @@ impl rlgymppo::CriticExtraProvider for SharedInfo {
     fn pre_physics(&mut self, arena: &mut Arena, state: &GameState) -> bool {
         // V2i: offer teacher snapshots (no-op unless [distill] is on; never blocks the collect loop)
         crate::distill::capture(arena, state, self.setter, self.drill.is_some(), &mut self.distill, &mut self.rng);
-        self.drill.as_mut().is_some_and(|d| d.pre_physics(arena, state))
+        // V2k-e rev 8: a demo drill scripts the frozen opponent's car (controls only, never a state change)
+        let demo = self.demo_drill.as_mut().is_some_and(|d| d.pre_physics(arena, state));
+        self.drill.as_mut().is_some_and(|d| d.pre_physics(arena, state)) || demo
     }
 }
 
@@ -610,7 +659,8 @@ impl rlgymppo_utils::rlgym::Truncate<SharedInfo> for BotTruncate {
     fn should_truncate(&mut self, state: &GameState, shared_info: &mut SharedInfo) -> bool {
         // Both run every step (the no-touch counter must see every state).
         let no_touch = rlgymppo_utils::rlgym::Truncate::<SharedInfo>::should_truncate(&mut self.0, state, shared_info);
-        no_touch || shared_info.drill_timed_out() || shared_info.link_drill_timed_out()
+        // V2k-e rev 8: a demo drill's demo / timeout / opponent change truncates (bootstraps V(next)); goals stay terminal
+        no_touch || shared_info.drill_timed_out() || shared_info.link_drill_timed_out() || shared_info.demo_drill_truncated()
     }
 }
 
@@ -739,7 +789,11 @@ pub fn create_env_for_game(rewards: &RewardConfig, setters: &[WeightedSetter], i
     let frac = rewards.chain_dash.v2ke_drill_env_frac;
     match id {
         Some(g) if frac > 0.0 => create_env_sized(rewards, &drill_slice_mix(setters, is_drill_env(g, frac)), team_size_for_game(id)),
-        _ => create_env_sized(rewards, setters, team_size_for_game(id)),
+        // V2k-e rev 8: without a slice the demo drills never run (they belong to the drill slice only)
+        _ => {
+            let mix: Vec<WeightedSetter> = setters.iter().filter(|s| !crate::demo_drill::is_demo_drill(s.kind.label())).cloned().collect();
+            create_env_sized(rewards, &mix, team_size_for_game(id))
+        }
     }
 }
 
@@ -761,12 +815,17 @@ pub fn is_drill_env(id: usize, frac: f64) -> bool {
 /// If `drill` and `setters` has no `chain_link_drill` entry, or if it leaves a normal game with no entry.
 #[must_use]
 pub fn drill_slice_mix(setters: &[WeightedSetter], drill: bool) -> Vec<WeightedSetter> {
-    let is_drill = |s: &WeightedSetter| s.kind.label() == crate::chain_seed::LINK_DRILL;
+    let is_drill = |s: &WeightedSetter| crate::demo_drill::is_drill_setter(s.kind.label());
     let mix: Vec<WeightedSetter> = if drill {
+        // V2k-e rev 8: the demo drills keep their own weight (relative to the link drill's 1) and are 0 in self-play
+        // (SetterMix), so a self-play slice game is link-drill only
         setters
             .iter()
             .filter(|s| is_drill(s))
-            .map(|s| WeightedSetter { weight: 1.0, opp_weights: Default::default(), mode_weights: Default::default(), ..s.clone() })
+            .map(|s| {
+                let w = if s.kind.label() == crate::chain_seed::LINK_DRILL { 1.0 } else { s.weight };
+                WeightedSetter { weight: w, opp_weights: Default::default(), mode_weights: Default::default(), ..s.clone() }
+            })
             .collect()
     } else {
         setters.iter().filter(|s| !is_drill(s)).cloned().collect()
@@ -1348,6 +1407,93 @@ mod rev7_tests {
         // drill games against a frozen opponent too (overrides cleared): weight 1 for every opponent / mode
         assert_eq!(d[0].effective_weight(3, Some("TM13")), 1.0);
         assert_eq!(d[0].effective_weight(2, Some("past")), 1.0);
+    }
+
+    fn train_mix8() -> Vec<WeightedSetter> {
+        #[derive(serde::Deserialize)]
+        struct Mix {
+            state_setters: Vec<WeightedSetter>,
+        }
+        let m: Mix = toml::from_str(include_str!("../experiments/train_v2ke8_ts4.toml")).expect("parse");
+        m.state_setters
+    }
+
+    /// V2k-e rev 8 slice: a drill game draws link 1 : defense 0.125 : offense 0.125 against a frozen opponent (link 0.8 of the slice
+    /// = 0.10 of games at frac 0.125, as rev 7) and the link drill only in self-play; normal games never draw a drill; without a slice
+    /// (frac 0) the demo drills are dropped too.
+    #[test]
+    fn v2ke8_slice_mix_self_play_is_link_drill_only() {
+        use crate::demo_drill::{DEFENSE, OFFENSE};
+        let all = train_mix8();
+        let d = drill_slice_mix(&all, true);
+        let labels: Vec<&str> = d.iter().map(|s| s.kind.label()).collect();
+        assert_eq!(labels, vec![LINK_DRILL, DEFENSE, OFFENSE]);
+        let tot = |opp: Option<&str>, m: usize| d.iter().map(|s| s.effective_weight(m, opp)).sum::<f32>();
+        for m in 1..=3 {
+            assert_eq!(d[0].effective_weight(m, None) / tot(None, m), 1.0, "self-play: link only");
+            for o in ["TM13", "past", "TM3_final"] {
+                assert!((d[0].effective_weight(m, Some(o)) / tot(Some(o), m) - 0.8).abs() < 1e-6);
+                assert!((d[1].effective_weight(m, Some(o)) / tot(Some(o), m) - 0.1).abs() < 1e-6);
+            }
+        }
+        // link drill games = 0.125 x 0.8 = 0.10 of games vs a frozen opponent
+        assert!((0.125f32 * 0.8 - 0.10).abs() < 1e-7);
+        let n = drill_slice_mix(&all, false);
+        assert!(n.iter().all(|s| !crate::demo_drill::is_drill_setter(s.kind.label())));
+        assert_eq!(n.len(), all.len() - 3);
+        // the built mix: no drill games ever draw a demo drill in self-play
+        let mix = crate::setters::build_mix::<super::SharedInfo>(&d);
+        for m in 1..=3 {
+            let sh = mix.shares(m, None);
+            assert!(sh.iter().all(|(l, w)| *l == LINK_DRILL || *w == 0.0), "{sh:?}");
+            let sh = mix.shares(m, Some("TM13"));
+            assert!(sh.iter().any(|(l, w)| *l == DEFENSE && (*w - 0.1).abs() < 1e-6));
+        }
+        // frac 0: dropped (the drills belong to the slice)
+        init(concat!(env!("CARGO_MANIFEST_DIR"), "/../collision_meshes"), true).expect("collision meshes");
+        let small: Vec<WeightedSetter> = all.iter().filter(|s| [DEFENSE, OFFENSE, "chain_seed"].contains(&s.kind.label())).cloned().collect();
+        let mut env = create_env_for_game(&RewardConfig::default(), &small, Some(0));
+        for _ in 0..50 {
+            let mut si = super::SharedInfo::from(5u64);
+            env.state_setter.apply(&mut env.arena, &mut si);
+            assert_eq!(si.setter(), "chain_seed");
+        }
+    }
+
+    /// V2k-e rev 8: a demo drill's demo (or timeout) truncates through BotTruncate and is never terminal (DrillEnd); the next
+    /// episode's record_setter clears it; the drill pay rides drill_bonus.
+    #[test]
+    fn demo_drill_end_is_a_truncation() {
+        use crate::demo_drill::{DemoDefenseDrill, DemoEp, End};
+        use crate::setters::SetterLog;
+        use rlgymppo_utils::rlgym::{Terminal, Truncate};
+        init(concat!(env!("CARGO_MANIFEST_DIR"), "/../collision_meshes"), true).expect("collision meshes");
+        let env = super::create_env_sized(&RewardConfig::default(), &crate::setters::default_mix(), 1);
+        let gs = GameState {
+            game_mode: GameMode::Soccar,
+            tick_count: 100,
+            ball: *env.arena.get_ball_state(),
+            cars: (0..env.arena.num_cars()).map(|i| { let (a, b) = env.arena.get_car_info_and_state(i); (*a, *b) }).collect(),
+            boost_pads: Vec::new(),
+            events: Vec::new(),
+        };
+        let mut si = super::SharedInfo::from(3u64);
+        si.record_setter(crate::demo_drill::DEFENSE, &[crate::demo_drill::DEFENSE]);
+        si.start_demo_drill(DemoEp::defense(&DemoDefenseDrill::default(), 0, 1, 0, 1));
+        let mut tr = super::BotTruncate::default();
+        let mut te = super::DrillEnd;
+        tr.reset(&gs, &mut si);
+        assert!(!tr.should_truncate(&gs, &mut si) && !te.is_terminal(&gs, &mut si), "running");
+        let mut demoed = gs.clone();
+        demoed.cars[0].1.is_demoed = true;
+        demoed.cars[0].1.demo_respawn_timer = 3.0;
+        rlgymppo_utils::rlgym::SharedInfoProvider::update(&mut si, &demoed);
+        assert_eq!(si.demo_drill().and_then(|d| d.end), Some(End::Demoed));
+        assert!(tr.should_truncate(&demoed, &mut si), "demo -> truncated");
+        assert!(!te.is_terminal(&demoed, &mut si), "never terminal");
+        assert_eq!(crate::env::TickResets::drill_bonus(&si)[0], -120.0);
+        si.record_setter("kickoff", &["kickoff"]);
+        assert!(si.demo_drill().is_none() && !tr.should_truncate(&gs, &mut si));
     }
 
     /// Learner link rate counts only the learning cars; LinkDrillMon marks a dodge that touches down on the floor without a re-jump.

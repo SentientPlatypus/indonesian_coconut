@@ -425,6 +425,60 @@ tmux `v2ke6_ts4` + `v2ke6_gate`, binary `/opt/dlami/nvme/v2/ts4_v2ke6_bin/indoco
   v2ke_ts4_reward_template` (drill mult 2.0, v2kd_ts4 1.0). Gate: `experiments/v2ke_gate_dry_test.sh` scenarios (single 37% -> stop with 1v1 / 2v2 still evaluated; 41 then 41 same mode
   -> stop across a watcher restart; 41 then 44 -> no stop; 41 in 1v1 then 41 in 3v3 -> no stop; an errored mode -> no kill; DRY_RUN; wrong-cmdline PID refused).
 
+**V2k-e rev 8 demo drills (STAGED on local branch `v2ke8-demo`, not launched, not pushed; Gene 2026-12-15 "we get demoed a lot ... demo defense and demo offense with chain dashing"; team spec: Emmett = pay, Chiefs = Galactus demo seeds).**
+Files: `src/demo_drill.rs` (new), `experiments/v2ke8_ts4.toml` (rewards: `extends = "v2ke_ts4.toml"`), `experiments/train_v2ke8_ts4.toml` (copy of `train_v2ke_ts4.toml` + the two entries,
+`reward_config = "__RUN__/rewards_v2ke8_ts4.toml"`), `assets/demo_drill/demo_defense_seeds.csv` (Chiefs' 148 seeds, compiled in). The live `v2ke_ts4.toml` / `v2g.toml` are unchanged.
+- **Where they run (data path).** `create_env_for_game(rewards, setters, Some(id))` -> `is_drill_env(id, v2ke_drill_env_frac)` (0.125 in v2ke8: ids 0, 8, 16, ...) ->
+  `drill_slice_mix`: a slice game holds every drill-slice setter (`demo_drill::is_drill_setter`: `chain_link_drill` at weight 1, `demo_defense_drill` / `demo_offense_drill` at
+  their own toml weight, 0.125 each; opp / mode overrides cleared); a normal game holds none of them; with no slice (frac 0) the demo drills are dropped too. `SetterMix`
+  weighs a demo drill 0 whenever the rollout has no frozen opponent (`MixWeight::frozen_only` / `WeightedSetter::effective_weight`; a mix with one is drawn on the
+  opponent-aware path), so a self-play slice game is link-drill only. Vs a frozen opponent: link 0.8 / defense 0.1 / offense 0.1 of slice episodes = link ~0.10 of games
+  (as rev 7). With `[opponents] chance = 0.50` about half the rollouts are self-play, so the demo drills get ~0.0125 of games on average (not 0.025) and the link drill
+  ~0.1125.
+- **Scripted car = the frozen opponent's car, never a learner.** The setter (`apply_with(.., scripted_team())`) places our car = `1 - opp_team` and the scripted car =
+  `opp_team` (cars 0 / 1, the `drill_learners` rule), then `SetterLog::start_demo_drill(DemoEp)` -> `SharedInfo.demo_drill`. Each decision the env's `pre_physics` hook
+  (after `env.pre_step` set the frozen policy's controls; same hook as the V2g Galactus port; RocketGPU batch envs read the arena's controls) overwrites only that car's
+  controls; it returns false (no state change, no re-upload). If the rollout's opponent changes mid-episode (or becomes self-play) the hook stops scripting at once and
+  ends the episode (`End::OppChanged`, truncation, logged `DemoDrill/opponent changed share`). Cars 2.. in 2v2 / 3v3 go to support spots (`two_car_only`).
+- **Defense** (`demo_defense_drill`, 3.5 s): starts half from Chiefs' seeds (37 Galactus demos on us x 1.0 / 1.5 / 2.0 / 3.0 s before the hit; our car as the replay had it,
+  in our team's frame; attacker gap x U[0.6, 1.6], bearing +-60 deg about our car, x mirror half the time, approach direction +-25 deg, speed +-300 (<= 2300), ball xy +-300;
+  replay cars may sit on walls / in the net, so placement is clamped to the arena, not the floor box), half synthetic (chaser 1600-2300 uu/s heading at us +-10 deg, gap
+  speed x U[1, 3] s clamped 1500-5000, our car grounded 0-1800 uu/s any heading, boost 0-100; ball: 50% a `DemoThreat::ball_threat_state` shot at our net, 50% far and
+  static). Chaser: aim = our state `max_delay` (0-3) decisions old + vel x tau (U[0, 0.6] s) + a lateral offset U[-150, 150] faded to 0 inside 1500 uu (a constant 150 uu
+  offset is wider than the Octane's half width and never connects); steer = clamp(3 x heading error) changed by <= 0.5 per decision; throttle 1; boost within 20 deg;
+  100 boost. Pay (drill only, `drill_bonus` channel, raw units): -120 when our car is demoed (ends: truncation); +30 once when a threat window (chaser supersonic and
+  time to contact < 0.5 s) closes (gap opens or 0.5 s passes) without a demo. Nothing pays for jumping; `DemoDrill/defense jump pressed in threat window` and
+  `airborne in threat window` log the share of in-window decisions with our jump pressed (arena controls at `pre_physics`) / not on the ground.
+- **Offense** (`demo_offense_drill`): our car at < 50 uu/s, random yaw; target = the scripted car, grounded. T0 stationary 1000-2000 uu within +-45 deg of our nose,
+  boost U[0, 33], timeout min(6, 2 + d / 1500); T1 stationary 2000-3000 uu any bearing, boost U[0, 10]; T2 drives straight 600-1400 uu/s; T3 + random steer every
+  0.5-1.2 s; T4 + a jump when we are within 500 uu. T1+ timeout min(6, 3 + d / 1500) (spec min(4, 1.5 + d / 1500) "unless the probe says otherwise", see the probe
+  below). Moving targets steer back to the center near a wall. Ball far and static. Pay +150 + 100 (1 - t / T) once to our car if it was the closest car to the target
+  (ends: truncation). Tiers: one process-wide `TierState` (mutex, like the share limiter): an episode counts only at the current tier; once 1000 are in, demo rate >= 50%
+  promotes, < 20% demotes (T0 .. T4), the window restarts on a change; a goal / unreported end counts as a miss; an opponent change is not counted. Not saved in
+  checkpoints (a resume restarts at T0).
+- **Rewards** (`v2ke8_ts4.toml`): `v2ke_drill_env_frac` 0.125; `[demo] victim_punishment` 0.75 -> 1.0 (Gene "equal": normal-game demo +120 / -120);
+  `[setter_scale.demo_defense_drill]` / `[setter_scale.demo_offense_drill]` = the link drill's list (every weighted term x0 but chain_dash, so the normal demo term never
+  pays in a demo drill). Reported as `Reward/demo_drill` (and the shared `Reward/galactus_drill` bonus line).
+- **Limiter / regulator**: `combined.rs` uses `is_drill_setter(setter)` (was `== LINK_DRILL`) for the V2e regulator and `share_limiter_observe_step`, and
+  `CombinedReward::reset` calls the new `StepReward::set_drill_free(is_drill_setter(kind))` (wrappers forward it) so `ChainDash::get_rewards` uses
+  `drill_free_scales(tracker.drill || drill_free, ..)`: demo-drill steps are neither counted nor scaled. The 2x drill link pay stays link-drill only (`tracker.drill`).
+- **Ends**: demo (either drill), timeout, opponent change -> `BotTruncate` (`SharedInfo::demo_drill_truncated`; GAE bootstraps V(next)); goals stay terminal
+  (`OnGoalCondition`); the link drill's stall / re-jump ends stay terminal (unchanged).
+- **Metrics** (`env.rs` per step / per episode): `DemoDrill/step share`; defense `demoed rate`, `survive rate`, `threat rate`, `seed start share`, `jump pressed in threat
+  window`, `airborne in threat window`; offense `demo rate`, `demo rate @T<k>`, `tier`, `tier now`, `time-to-demo s`; `opponent changed share`.
+- **Probe** (`demo_drill::probe`, ignored: `cargo test --lib demo_drill::probe -- --include-ignored --nocapture`; RocketGPU compat arena = training physics, TS4, no pad
+  pickups, ball away): RocketSim demos need the attacker supersonic (`demos_need_supersonic`: 1400 / 2000 uu/s bump, 2250 demos; enter 2200, kept to 2100 with grace).
+  Time from rest to supersonic (= demo-capable: supersonic and forward speed >= 2100) with throttle + boost (+ a scripted forward-flip cycle starting at the given speed):
+  boost 0: throttle never; flips from rest 6.03 s / 7361 uu, from 1400 uu/s 3.67 s / 4728 uu. Boost 10: throttle never; flips from 1400 3.43 s / 4661 uu, from rest 5.83 s.
+  Boost 33: throttle never; flips from 1000 2.37 s / 3190 uu, from 1400 2.23 s / 3364 uu. Boost 100: throttle 1.60 s / 2103 uu. So a straight run to a 1000-3000 uu
+  target cannot be supersonic at contact on <= 33 boost with this crude script; the policy has to curve its path (or beat the script, as Titan does: median 1.71 s from
+  < 1000 uu/s). T1+ timeouts were raised; T0 distances are flagged for Emmett (not changed).
+- **Tests**: `demo_drill::tests` (labels, seed bank 148 rows / 37 per offset, seed variance in our frame, synthetic defense starts, offense start invariants per tier +
+  timeout formulas, tier promote / demote / stale / bounds, threat window pays once, bonuses pay once through `update` (+30 / -120 / 150 + 100 (1 - t / T), never again),
+  scripted car is the opponent and self-play starts no drill, the chaser demos a parked car in sim: 200 / 200 synthetic starts, mean 1.49 s), `demo_drill::probe
+  demos_need_supersonic`; `env::rev7_tests v2ke8_slice_mix_self_play_is_link_drill_only`, `demo_drill_end_is_a_truncation`; `rewards::config v2ke8_ts4_reward_template`;
+  `rewards::chain_dash v2ke7_limiter_ignores_drill_steps` (+ `set_drill_free`).
+
 **V2k-e rev 7 (launched 2026-12-15 from seed A v2kd465 77,465.3M; Emmett 2026-12-14: rev 6's drill was 12.3% of episodes but ~0.6% of collected decisions, ~30 vs ~578 decisions per episode).**
 Same files; `v2ke_ts4.toml` adds `v2ke_drill_env_frac = 0.10` and sets `v2ke_defer_entry_pay = false`. Run dir `/opt/dlami/nvme/v2/v2ke7_ts4` (`~/ippo_runs/v2ke7_ts4`),
 tmux `v2ke7_ts4` + `v2ke7_gate`, binary `/opt/dlami/nvme/v2/ts4_v2ke7_bin/indococo-train`, launch `~/ippo_runs/launch_rev7.sh` on EC2 (stops rev 6 by exact PID first;

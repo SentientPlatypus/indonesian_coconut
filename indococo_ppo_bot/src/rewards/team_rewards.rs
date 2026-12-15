@@ -811,6 +811,10 @@ impl StepReward for KickoffMask {
         self.inner.arm_chain_seed(cars, initial);
     }
 
+    fn set_drill_free(&mut self, on: bool) {
+        self.inner.set_drill_free(on);
+    }
+
     fn reset(&mut self, initial: &StateView) {
         self.inner.reset(initial);
         self.phase.reset(initial);
@@ -951,6 +955,10 @@ impl StepReward for TeamGate {
 
     fn arm_chain_seed(&mut self, cars: &[usize], initial: &StateView) {
         self.inner.arm_chain_seed(cars, initial);
+    }
+
+    fn set_drill_free(&mut self, on: bool) {
+        self.inner.set_drill_free(on);
     }
 
     fn reset(&mut self, initial: &StateView) {

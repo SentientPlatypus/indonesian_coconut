@@ -1,0 +1,52 @@
+# V2k-e rev 8 (TS4; STAGED, not launched; Gene 2026-12-15 "demo defense and demo offense with chain dashing", team spec: Emmett = pay,
+# Chiefs = Galactus demo seeds, Kenneth = code) = v2ke_ts4.toml (rev 7 as live, share cap 0.05) with:
+#  - v2ke_drill_env_frac 0.10 -> 0.125: the drill slice grows by the two demo drills (train_v2ke8_ts4.toml), so the Titan link drill
+#    keeps ~0.10 of games against a frozen opponent (slice weights link 1 : defense 0.125 : offense 0.125) and the whole 0.125 in
+#    self-play (the demo drills script the frozen opponent's car and are weight 0 in self-play rollouts).
+#  - [demo] victim_punishment 0.75 -> 1.0 (Gene 2026-12-15 "equal"): a normal-game demo is +120 to the attacker and -120 to the victim.
+#    The defense drill's demoed pay (-120, drill_bonus channel, train toml) matches it.
+#  - [setter_scale.demo_defense_drill] / [setter_scale.demo_offense_drill]: as the link drill, every weighted term x0 except chain_dash
+#    (so the normal demo term never pays inside a demo drill; the drill's own pay comes through drill_bonus). Both drills' steps are
+#    kept out of the chain share limiter and the V2e regulator (src/demo_drill.rs is_drill_setter).
+extends = "v2ke_ts4.toml"
+
+[chain_dash]
+v2ke_drill_env_frac = 0.125  # rev 8: link drill 0.10 + demo drills 0.025 (frozen-opponent rollouts); rev 7 = 0.10
+
+[demo]
+victim_punishment = 1.0  # rev 8: equal demo pay (v2g.toml 0.75)
+
+# Demo drills: chain_dash only from the normal terms (every other weighted term x0, the link drill's list).
+[setter_scale.demo_defense_drill]
+air_dribble_carry = 0.0
+boost_waste = 0.0
+demo = 0.0
+double_commit = 0.0
+goal = 0.0
+last_man_goalside = 0.0
+playmaking_bump = 0.0
+playmaking_demo = 0.0
+possession = 0.0
+speed_to_ball = 0.0
+support_role = 0.0
+tandem = 0.0
+teammate_spacing = 0.0
+touch = 0.0
+vel_ball_to_goal = 0.0
+
+[setter_scale.demo_offense_drill]
+air_dribble_carry = 0.0
+boost_waste = 0.0
+demo = 0.0
+double_commit = 0.0
+goal = 0.0
+last_man_goalside = 0.0
+playmaking_bump = 0.0
+playmaking_demo = 0.0
+possession = 0.0
+speed_to_ball = 0.0
+support_role = 0.0
+tandem = 0.0
+teammate_spacing = 0.0
+touch = 0.0
+vel_ball_to_goal = 0.0

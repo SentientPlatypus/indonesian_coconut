@@ -1755,6 +1755,30 @@ mod extends_tests {
     }
     /// V2k-e reward (TS4): v2kd_ts4 with link base 4.0, ramp step 0.25 / cap 2, the gain-only link rule and a 2.5% share limiter; hold tier off
     /// (mult 0, gates 2000 uu/s / ball or own net within cos 60 deg); every other chain_dash field (incl. the V2e regulator 0.015 / 0.03) and the weights are v2kd_ts4's.
+    /// V2k-e rev 8 reward = v2ke_ts4 (rev 7 as live) with only: drill slice 0.125, demo victim 1.0 (equal pay), and the two demo
+    /// drills' setter scales = the link drill's (chain_dash only). The live v2ke_ts4.toml keeps 0.10 / 0.75.
+    #[test]
+    fn v2ke8_ts4_reward_template() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("experiments");
+        let n = RewardConfig::from_file(&dir.join("v2ke8_ts4.toml")).expect("v2ke8_ts4.toml");
+        let e = RewardConfig::from_file(&dir.join("v2ke_ts4.toml")).expect("v2ke_ts4.toml");
+        assert_eq!((n.chain_dash.v2ke_drill_env_frac, e.chain_dash.v2ke_drill_env_frac), (0.125, 0.10));
+        assert_eq!((n.demo.victim_punishment, e.demo.victim_punishment), (1.0, 0.75));
+        assert_eq!((n.weights.demo, n.demo.attacker_reward), (120.0, 1.0), "+120 / -120");
+        let link = &e.setter_scale["chain_link_drill"];
+        assert!(!link.contains_key("chain_dash") && link.contains_key("demo"));
+        for k in [crate::demo_drill::DEFENSE, crate::demo_drill::OFFENSE] {
+            assert_eq!(&n.setter_scale[k], link, "{k}: chain_dash only");
+        }
+        let mut same = n.clone();
+        same.chain_dash.v2ke_drill_env_frac = 0.10;
+        same.demo.victim_punishment = 0.75;
+        same.setter_scale.remove(crate::demo_drill::DEFENSE);
+        same.setter_scale.remove(crate::demo_drill::OFFENSE);
+        assert_eq!(serde_json::to_value(&same).unwrap(), serde_json::to_value(&e).unwrap(), "nothing else changes");
+        let _ = n.build();
+    }
+
     #[test]
     fn v2ke_ts4_reward_template() {
         let e = RewardConfig::from_file(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/experiments/v2ke_ts4.toml"))).expect("v2ke_ts4.toml");

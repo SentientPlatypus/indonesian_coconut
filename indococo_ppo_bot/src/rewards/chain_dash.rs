@@ -1028,6 +1028,8 @@ pub struct ChainDash {
     v2e: Option<crate::v2e::V2eStep>,
     /// V2h logging of the last step (see [`StepReward::extra_metrics`]).
     log: ChainLog,
+    /// V2k-e rev 8: a drill-slice episode (link or demo drill): no share limiter / V2e regulator scaling (set per episode).
+    drill_free: bool,
 }
 
 /// V2h per-step chain pay split and press stats (all cars of the step).
@@ -1117,7 +1119,7 @@ impl ChainLog {
 impl ChainDash {
     #[must_use]
     pub fn new(params: ChainDashParams) -> Self {
-        Self { tracker: ChainDashTracker::new(params), v2e: None, log: ChainLog::default() }
+        Self { tracker: ChainDashTracker::new(params), v2e: None, log: ChainLog::default(), drill_free: false }
     }
 
     /// V2e supersonic headroom: clamp((supersonic - landing speed) / supersonic, 0, 1). The landing speed is the
@@ -1794,6 +1796,10 @@ impl StepReward for ChainDash {
         }
     }
 
+    fn set_drill_free(&mut self, on: bool) {
+        self.drill_free = on;
+    }
+
     fn extra_metrics(&self) -> Vec<(&'static str, f64, bool)> {
         let l = &self.log;
         let kn: u32 = l.link_k.iter().sum();
@@ -1857,7 +1863,8 @@ impl StepReward for ChainDash {
             let p = self.tracker.params.clone();
             // V2k-e: the share limiter's scale multiplies every chain_dash pay and the no-dodge cost (1 when off / at or below the cap)
             // V2k-e rev 7: neither the limiter nor the V2e regulator scales a chain_link_drill step (both measure normal games only)
-            let drill = self.tracker.drill;
+            // V2k-e rev 8: any drill-slice episode (link drill: tracker armed; demo drills: set_drill_free)
+            let drill = self.tracker.drill || self.drill_free;
             let lim = if p.v2ke_share_cap > 0.0 && !drill { share_limiter_scale(crate::team::global_step()) } else { 1.0 };
             let (reg, lim) = drill_free_scales(drill, v2e_reg_mult(), lim);
             let scale = p.v2e_pay_scale * reg * lim;
@@ -3674,6 +3681,17 @@ mod tests {
         let (sc, ec) = counted.observe(6, 0.0, 0.0);
         assert!(ec.unwrap() > 0.3 && sc < 0.1, "control: counted drill steps would scale normal play down ({ec:?}, {sc})");
         assert_eq!(drill_free_scales(true, 0.3, 0.5), (1.0, 1.0));
+        // V2k-e rev 8: both demo drills are drill-slice setters (CombinedReward::reset sets drill_free on them); the flag follows
+        // set_drill_free per episode, and the link drill's own tracker flag is unaffected
+        for k in [crate::demo_drill::DEFENSE, crate::demo_drill::OFFENSE, crate::chain_seed::LINK_DRILL] {
+            assert!(crate::demo_drill::is_drill_setter(k));
+        }
+        let mut cd = ChainDash::new(ChainDashParams::default());
+        assert!(!cd.drill_free);
+        StepReward::set_drill_free(&mut cd, true);
+        assert!(cd.drill_free && !cd.tracker.drill);
+        StepReward::set_drill_free(&mut cd, false);
+        assert!(!cd.drill_free);
         assert_eq!(drill_free_scales(false, 0.3, 0.5), (0.3, 0.5));
     }
 

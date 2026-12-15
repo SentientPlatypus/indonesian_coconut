@@ -72,6 +72,8 @@ pub struct WeightedSetter {
 impl WeightedSetter {
     #[must_use]
     pub fn effective_weight(&self, per_team: usize, opp: Option<&str>) -> f32 {
+        // V2k-e rev 8: the demo drills script the frozen opponent's car, so they never run in self-play
+        if opp.is_none() && crate::demo_drill::is_demo_drill(self.kind.label()) { return 0.0; }
         let mode = self.mode_weights.get(&per_team.to_string()).copied();
         if mode == Some(0.0) { return 0.0; }
         if let Some(w) = opp.and_then(|o| self.opp_weights.get(o)) { return *w; }
@@ -82,6 +84,8 @@ impl WeightedSetter {
 
 #[derive(Clone, Debug)]
 struct MixWeight {
+    /// V2k-e rev 8: weight 0 in self-play (a demo drill).
+    frozen_only: bool,
     weight: f32,
     opp_weights: BTreeMap<String, f32>,
     mode_weights: BTreeMap<String, f32>,
@@ -89,10 +93,11 @@ struct MixWeight {
 
 impl MixWeight {
     fn from_entry(s: &WeightedSetter) -> Self {
-        Self { weight: s.weight, opp_weights: s.opp_weights.clone(), mode_weights: s.mode_weights.clone() }
+        Self { frozen_only: crate::demo_drill::is_demo_drill(s.kind.label()), weight: s.weight, opp_weights: s.opp_weights.clone(), mode_weights: s.mode_weights.clone() }
     }
     #[must_use]
     fn effective_weight(&self, per_team: usize, opp: Option<&str>) -> f32 {
+        if opp.is_none() && self.frozen_only { return 0.0; }
         let mode = self.mode_weights.get(&per_team.to_string()).copied();
         if mode == Some(0.0) { return 0.0; }
         if let Some(w) = opp.and_then(|o| self.opp_weights.get(o)) { return *w; }
@@ -220,6 +225,10 @@ pub enum SetterKind {
     /// V2k-e rev 4: the Titan seeded link drill (`chain_seed` with `timeout_s` / speed weights; its own label so
     /// `setter_scale.chain_link_drill`, the chain tracker's pre-armed entry and the drill end rules apply only to it).
     ChainLinkDrill(crate::chain_seed::ChainSeed),
+    /// V2k-e rev 8: scripted-chaser demo defense drill (drill slice, frozen-opponent rollouts only; `crate::demo_drill`).
+    DemoDefenseDrill(crate::demo_drill::DemoDefenseDrill),
+    /// V2k-e rev 8: demo offense from rest vs a scripted target, tiered (drill slice, frozen-opponent rollouts only).
+    DemoOffenseDrill(crate::demo_drill::DemoOffenseDrill),
 }
 
 impl SetterKind {
@@ -258,6 +267,8 @@ impl SetterKind {
             Self::GalactusDrill(_) => "galactus_drill",
             Self::ChainSeed(_) => "chain_seed",
             Self::ChainLinkDrill(_) => crate::chain_seed::LINK_DRILL,
+            Self::DemoDefenseDrill(_) => crate::demo_drill::DEFENSE,
+            Self::DemoOffenseDrill(_) => crate::demo_drill::OFFENSE,
         }
     }
 
@@ -281,7 +292,9 @@ impl SetterKind {
             | Self::AirDribbleRoof(_)
             | Self::GalactusDrill(_)
             | Self::ChainSeed(_)
-            | Self::ChainLinkDrill(_) => true,
+            | Self::ChainLinkDrill(_)
+            | Self::DemoDefenseDrill(_)
+            | Self::DemoOffenseDrill(_) => true,
             _ => false,
         }
     }
@@ -324,6 +337,8 @@ pub trait SetterLog {
     /// V2k-e rev 4: a `chain_link_drill` episode of `timeout_s` seconds started with cars 0 .. `cars` seeded
     /// (`crate::chain_seed::LinkDrillMon`). Default: ignored.
     fn start_link_drill(&mut self, _timeout_s: f32, _cars: usize) {}
+    /// V2k-e rev 8: a demo drill episode started (`crate::demo_drill`). Default: ignored (no scripting, no pay).
+    fn start_demo_drill(&mut self, _ep: crate::demo_drill::DemoEp) {}
 }
 
 /// The weighted setter mix. Entries with weight 0 are dropped.
@@ -441,7 +456,8 @@ pub fn build_mix<SI: SharedInfoRng + SetterLog + CurriculumLog + 'static>(
             assert!(w.is_finite() && *w >= 0.0, "state_setters[{i}] ({}): mode_weights[{k}] must be finite and >= 0", s.kind.label());
         }
     }
-    let dynamic = used.iter().any(|s| !s.mode_weights.is_empty());
+    // V2k-e rev 8: a demo drill entry makes the mix opponent-aware (dynamic path: weights read per draw, 0 in self-play)
+    let dynamic = used.iter().any(|s| !s.mode_weights.is_empty() || crate::demo_drill::is_demo_drill(s.kind.label()));
     if !dynamic {
         assert!(
             used.iter().any(|s| s.weight > 0.0),
@@ -562,6 +578,12 @@ impl SetterKind {
                 Box::new(s.clone())
             }
             Self::ChainSeed(ref s) | Self::ChainLinkDrill(ref s) => Box::new(s.clone()),
+            Self::DemoDefenseDrill(ref s) => {
+                // parse (and check) the embedded seed bank at startup, not at the first drill episode
+                let _ = crate::demo_drill::seeds();
+                Box::new(s.clone())
+            }
+            Self::DemoOffenseDrill(ref s) => Box::new(s.clone()),
         }
     }
 }
@@ -1227,7 +1249,7 @@ impl DemoThreat {
     /// Speed is chosen from the 1.05–1.95 s window and clamped to
     /// 900–1450 uu/s, so a 3200 uu ball still arrives in ~2.2 s instead of
     /// the 3.5 s a 900 uu/s shot would take.
-    fn ball_threat_state(rng: &mut impl RngExt, goal_y: f32, goal_sign: f32) -> (Vec3A, Vec3A) {
+    pub(crate) fn ball_threat_state(rng: &mut impl RngExt, goal_y: f32, goal_sign: f32) -> (Vec3A, Vec3A) {
         let ball_dist = range(rng, BALL_THREAT_DIST);
         let eta = range(rng, BALL_THREAT_ETA);
         let speed = (ball_dist / eta).clamp(BALL_THREAT_SPEED[0], BALL_THREAT_SPEED[1]);
