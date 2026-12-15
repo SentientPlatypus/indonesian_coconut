@@ -964,13 +964,14 @@ mod tests {
     /// deterministically across 1 and 4 threads.
     #[test]
     fn ground_entry_lands_armed_from_flat_drive() {
-        let mut a = Arena::default_standard();
-        let car = a.add_car(Team::Blue, CarConfig::octane());
+        init(concat!(env!("CARGO_MANIFEST_DIR"), "/../collision_meshes"), true).expect("collision meshes");
+        let mut a = Arena::new(GameMode::Soccar);
+        let car = a.add_car(Team::Blue, CarBodyConfig::OCTANE);
         let mut st = *a.get_car_state(car);
         st.phys.pos = Vec3A::new(0.0, -2000.0, 17.01);
         st.phys.vel = Vec3A::new(0.0, 900.0, 0.0);
-        st.phys.rot_mat = Mat3A::from_cols(Vec3A::Y, Vec3A::NEG_X, Vec3A::Z);
-        a.set_car_state(car, st);
+        st.phys.rot_mat = rlgymppo_utils::rocketsim::Mat3A::from_cols(Vec3A::Y, Vec3A::NEG_X, Vec3A::Z);
+        a.set_car_state_full(car, st);
         for _ in 0..8 {
             a.set_car_controls(car, CarControls { throttle: 1.0, ..CarControls::DEFAULT });
             a.step_tick();
