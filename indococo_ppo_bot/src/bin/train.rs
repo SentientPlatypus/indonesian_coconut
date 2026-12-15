@@ -5117,15 +5117,16 @@ mod tests {
         assert_eq!((h.policy_lr, h.entropy, h.gamma, h.mini_batch_size), (i.policy_lr, i.entropy, i.gamma, i.mini_batch_size));
     }
 
-    /// V2k-e rev 8 train template: [repress] present with the proposed numbers but OFF, no [distill] (not in any live run).
+    /// V2k-e rev 8 train template: [repress] on with the reviewed numbers (code default off), no [distill] (so only the Titan lines run).
     #[test]
     fn v2ke8_train_template_parses() {
         let parse = |s: &str| -> TrainConfig { toml::from_str(&fill_train_placeholders(s)).expect("train template") };
         let (e, e8) = (parse(include_str!("../../experiments/train_v2ke_ts4.toml")), parse(include_str!("../../experiments/train_v2ke8_ts4.toml")));
         assert!(e.repress.is_none() && e.distill.is_none() && e8.distill.is_none());
         let r = e8.repress.clone().expect("[repress]");
-        assert!(!r.enabled, "re-press stays off until its own go");
-        assert_eq!((r.weight, r.cap_frac, r.titan_dir_weight), (0.05, 0.05, 0.0));
+        assert!(r.enabled, "Gene approved the build: the v2ke8 config turns re-press on");
+        assert_eq!((r.weight, r.cap_frac, r.titan_dir_weight, r.neg_scale), (0.05, 0.05, 0.0, 0.0));
+        assert!(r.titan_neg && r.neg_keep.len() == 3);
         assert_eq!((r.hold_steps, r.fade_steps), (200_000_000, 800_000_000));
         let d = indococo_bot::repress::RepressCfg::default();
         assert_eq!((d.enabled, d.heavy_ticks, d.window_ticks, d.tail_weight, d.late_weight), (false, r.heavy_ticks, r.window_ticks, r.tail_weight, r.late_weight));
