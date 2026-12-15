@@ -425,7 +425,7 @@ tmux `v2ke6_ts4` + `v2ke6_gate`, binary `/opt/dlami/nvme/v2/ts4_v2ke6_bin/indoco
   v2ke_ts4_reward_template` (drill mult 2.0, v2kd_ts4 1.0). Gate: `experiments/v2ke_gate_dry_test.sh` scenarios (single 37% -> stop with 1v1 / 2v2 still evaluated; 41 then 41 same mode
   -> stop across a watcher restart; 41 then 44 -> no stop; 41 in 1v1 then 41 in 3v3 -> no stop; an errored mode -> no kill; DRY_RUN; wrong-cmdline PID refused).
 
-**V2k-e rev 7 (STAGED, not launched; Emmett 2026-12-14: rev 6's drill was 12.3% of episodes but ~0.6% of collected decisions, ~30 vs ~578 decisions per episode).**
+**V2k-e rev 7 (launched 2026-12-15 from seed A v2kd465 77,465.3M; Emmett 2026-12-14: rev 6's drill was 12.3% of episodes but ~0.6% of collected decisions, ~30 vs ~578 decisions per episode).**
 Same files; `v2ke_ts4.toml` adds `v2ke_drill_env_frac = 0.10` and sets `v2ke_defer_entry_pay = false`. Run dir `/opt/dlami/nvme/v2/v2ke7_ts4` (`~/ippo_runs/v2ke7_ts4`),
 tmux `v2ke7_ts4` + `v2ke7_gate`, binary `/opt/dlami/nvme/v2/ts4_v2ke7_bin/indococo-train`, launch `~/ippo_runs/launch_rev7.sh` on EC2 (stops rev 6 by exact PID first;
 `SEED=v2kd465` (default: the V2k-d 77,465.3M actor Gene played + V2k-d 1797264298's critic / value Adam, fresh policy and shared-head Adam) or `SEED=v2kd`
@@ -453,7 +453,11 @@ tmux `v2ke7_ts4` + `v2ke7_gate`, binary `/opt/dlami/nvme/v2/ts4_v2ke7_bin/indoco
 - **H2H gate, rev 7 recovery rule** (`v2ke_gate_watch.sh` `RULE=recovery`, default; `RULE=floor` = rev 6): per mode vs the start save's own gate h2h
   (`$RUN/start_scores.txt`, `<n>v<n> <wr> <wins> <losses>`, from `/opt/dlami/nvme/v2/v2kd_start_h2h/run_seed.sh`), STOP if a save is more than `DROP_ONCE` (0.10) below
   start once, or more than `DROP_TWO` (0.05) below on two gated saves in a row of that mode; PASS lines log the delta vs start. At the first gated save >= resume +
-  `RECOVERY_AT` (200M) it logs `RECOVERY CHECK +200M: 3v3 = X% (target ~40%)` once (never a stop). No start file -> the watcher refuses to start.
+  `RECOVERY_AT` (200M) it logs `RECOVERY CHECK +200M: 3v3 = X% (target Y% = start + 10 pts: MET|BELOW)` once (`RECOVERY_GAIN` 0.10; log only, never a stop). No start file -> the watcher refuses to start.
+- **Seed A value-only warm-up** (`train_v2ke_ts4.toml` `critic_warmup_steps = 77480300000`, absolute): seed A pairs V2k-d's 77,465.3M actor with 1797264298's critic and
+  value Adam state and a fresh policy Adam. The existing critic-only phase (`plan_phases`: policy LR 0 -> actor and shared-head LR 0, critic at `critic_lr`)
+  runs 50 x 300k = 15M steps (77,465.3M -> 77,480.3M), then the main 4000-iteration phase. Seed B (77,565.5M) and resumes past 77,480.3M skip it. The
+  train log shows `PHASE policy_lr=0 iterations=Some(50)`; there is no separate `Train/value warmup` metric (no Rust change).
 - **Tests**: `env::rev7_tests drill_env_ids_are_a_fixed_tenth`, `drill_slice_mix_splits_the_train_mix` (incl. `create_env_for_game` id 0 / 20 always drill, 3 / 19 never),
   `learner_link_rate_counts_learners_and_landed_dodges`; `rewards::chain_dash v2ke7_limiter_ignores_drill_steps` (drill pay cannot move the measured share or the scale;
   control: counted it would push 1% -> ~33%), `v2ke7_entry_pay_equals_v2kc` (step-for-step entry pay = v2kc_ts4.toml); `rewards::config v2ke_ts4_reward_template` (defer off,

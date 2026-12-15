@@ -3333,10 +3333,11 @@ mod snapshot_format_tests {
         let seed_new = "[[state_setters]]\nkind = \"chain_seed\"\nweight = 0.11\n";
         assert!(rest.contains(seed_new) && d.contains(seed_old));
         assert_eq!(
-            rest.replace("rewards_v2ke_ts4.toml", "rewards_v2kd_ts4.toml").replace("keep_checkpoints = 10", "keep_checkpoints = 3").replace(seed_new, seed_old),
+            rest.replace("rewards_v2ke_ts4.toml", "rewards_v2kd_ts4.toml").replace("keep_checkpoints = 10", "keep_checkpoints = 3").replace(seed_new, seed_old).replace("critic_warmup_steps = 77480300000", "critic_warmup_steps = 0"),
             d
         );
-        assert!(e.contains("keep_checkpoints = 10") && e.contains("critic_warmup_steps = 0"));
+        // rev 7: seed A value-only warm-up to 77,480.3M (absolute)
+        assert!(e.contains("keep_checkpoints = 10") && e.contains("critic_warmup_steps = 77480300000"));
         #[derive(Deserialize)]
         struct Mix {
             state_setters: Vec<WeightedSetter>,

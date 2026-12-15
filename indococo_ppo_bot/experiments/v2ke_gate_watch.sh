@@ -3,7 +3,7 @@
 # at once): per mode, relative to that mode's START score (the start save's own gate h2h, $START_SCORES: "<n>v<n> <wr> <wins> <losses>" per
 # line, written by /opt/dlami/nvme/v2/v2kd_start_h2h/run_seed.sh and copied into the run dir by launch_rev7.sh), STOP if a save is MORE than
 # DROP_ONCE (0.10) below start once, OR more than DROP_TWO (0.05) below start on two gated saves in a row of that mode. PASS lines carry the
-# delta vs start. At the first gated save >= resume step + RECOVERY_AT (200M) it logs "RECOVERY CHECK +200M: 3v3 = X% (target ~40%)" once
+# delta vs start. At the first gated save >= resume step + RECOVERY_AT (200M) it logs "RECOVERY CHECK +200M: 3v3 = X% (target Y% = start + 10 pts: MET|BELOW)" once
 # (review only, never a stop). RULE=floor = the rev 6 rule below, unchanged.
 # Rev 6 header:
 # V2k-e H2H auto-stop watcher, rev 6 (rule agreed by Emmett 2026-12-14, relative to the V2k-c start save's own score: 3v3 46.3%, 1v1 48.1%,
@@ -40,6 +40,7 @@ START_SCORES=${START_SCORES:-$RUN/start_scores.txt}
 DROP_ONCE=${DROP_ONCE:-0.10}
 DROP_TWO=${DROP_TWO:-0.05}
 RECOVERY_AT=${RECOVERY_AT:-200000000}
+RECOVERY_GAIN=${RECOVERY_GAIN:-0.10}   # +200M review target = the 3v3 start score + 10 pts (log only, never a stop)
 RECOVERY_DONE=${RECOVERY_DONE:-$RUN/h2h/recovery_check.txt}
 POLL=${POLL:-60}
 SETTLE=${SETTLE:-60}
@@ -149,7 +150,8 @@ gate_one() {  # $1 = checkpoint dir; returns 1 if the stop rule tripped
   if [[ $RULE == recovery && ! -s $RECOVERY_DONE && $steps =~ ^[0-9]+$ ]] && (( steps >= START + RECOVERY_AT )); then
     line=$(grep -E "^RESULT [^ ]+ 3v3 " <<< "$out" | tail -1); wr=$(sed -nE 's/.* wr=([0-9.eE+-]+).*/\1/p' <<< "$line")
     if [[ -n $wr ]]; then
-      log "gate: RECOVERY CHECK +$((RECOVERY_AT / 1000000))M: 3v3 = $(pct "$wr") (target ~40%; start $(pct "${SW[3v3]}"), $name step $steps)"
+      tgt=$(awk -v s="${SW[3v3]}" -v g="$RECOVERY_GAIN" 'BEGIN { print s + g }'); verdict=MET; if lt "$wr" "$tgt"; then verdict=BELOW; fi
+      log "gate: RECOVERY CHECK +$((RECOVERY_AT / 1000000))M: 3v3 = $(pct "$wr") (target $(pct "$tgt") = start $(pct "${SW[3v3]}") + $(awk -v g="$RECOVERY_GAIN" 'BEGIN { printf "%g", 100 * g }') pts: $verdict; log only, $name step $steps)"
       echo "$name $steps 3v3 $wr" > "$RECOVERY_DONE"
     fi
   fi

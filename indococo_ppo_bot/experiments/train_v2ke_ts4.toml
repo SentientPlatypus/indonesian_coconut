@@ -69,7 +69,13 @@ critic_bf16 = false
 save_every = 50_000_000
 keep_checkpoints = 10
 iterations = 4000
-critic_warmup_steps = 0
+# rev 7 seed A (v2kd465, 77,465.3M): value-only warm-up via the existing critic_warmup_steps phase (plan_phases: policy_lr 0 ->
+# actor and shared-head LR 0, so no policy weight change; critic trains at critic_lr), then the main phase (iterations 4000).
+# The key is an ABSOLUTE cumulative step: 77,465.3M + 15M = 77,480.3M -> 50 iterations x 300k. Seed B (77,565.5M) and any resume past
+# 77,480.3M skip it (plan_phases returns the main phase only).
+# shortcut: fixed 15M (50 x 300k TS4 iterations, mid of Emmett's 10-20M) instead of a per-run "first N iterations" key; the policy Adam
+# moments still accumulate at LR 0 during the warm-up (no new Rust). Upgrade to a relative key if warm-ups are reused across seeds.
+critic_warmup_steps = 77480300000
 dash_macro = true
 obs_wheels = true
 self_play_old_versions = true

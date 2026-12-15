@@ -42,7 +42,7 @@ setup R5; rc=$(gate 101 "3v3=67-149 1v1=$OK1 2v2=$OK2"); check $rc 0 "rc 0"; che
 echo "R6: RECOVERY CHECK +200M logged once at the first gated save >= start + 200M (never a stop)"
 setup R6; for i in 3 4; do mkdir -p $R/checkpoints/10$i; echo x > $R/checkpoints/10$i/actor.bpk; echo "cumulative_timesteps = 7776$((i*2))500000" > $R/checkpoints/10$i/stats.toml; done
 gate 102 "3v3=$OK3 1v1=$OK1 2v2=$OK2" >/dev/null; check $(grep -c 'RECOVERY CHECK' $R/out_102.txt) 0 "+100M: no line"
-rc=$(gate 103 "3v3=$OK3 1v1=$OK1 2v2=$OK2"); check $rc 0 "rc 0"; check $(grep -c 'RECOVERY CHECK +200M: 3v3 = 39.8% (target ~40%' $R/out_103.txt) 1 "+201M: line logged"
+rc=$(gate 103 "3v3=$OK3 1v1=$OK1 2v2=$OK2"); check $rc 0 "rc 0"; check $(grep -c 'RECOVERY CHECK +200M: 3v3 = 39.8% (target 50.0% = start 40.0% + 10 pts: BELOW; log only' $R/out_103.txt) 1 "+201M: line logged, target = start + 10 pts"
 gate 104 "3v3=$OK3 1v1=$OK1 2v2=$OK2" >/dev/null; check $(grep -c 'RECOVERY CHECK' $R/out_104.txt) 0 "logged only once"; kill $SP
 echo "R7: no start score file -> refuses to start (exit 2), nothing killed"
 setup R7; rm $R/start_scores.txt; rc=$(gate 101 "3v3=0-216 1v1=0-216 2v2=0-216"); check $rc 2 "exit 2"; check $(alive) alive "untouched"; kill $SP
