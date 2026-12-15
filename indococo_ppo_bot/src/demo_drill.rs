@@ -44,13 +44,16 @@ const CAR_Z: f32 = 17.0;
 /// Field box the drills place cars in (inside the walls / goal lines).
 const FIELD_X: f32 = 3800.0;
 const FIELD_Y: f32 = 4800.0;
-/// Highest offense tier (T4 = evasive target).
 /// Last offense tier (T5 = Titan's low-boost standstill demos, the end target).
 pub const MAX_TIER: usize = 5;
 /// Titan's 3 low-boost standstill -> chain -> demo runs (replay-analysis/demo_drills/titan_demo_offense_qualified.csv: < 8 boost
-/// used, 5-14 links, standstill -> supersonic 1.7-2.8 s): victim distance at the standstill end (uu) for G1-91def663 f385
-/// (2.53 s to 2200, 5 links), G2-f03b77cb f811 (1.70 s, 14 links), G4-5276fce7 f1820 (2.83 s, 6 links).
-pub const T5_SEED_DIST: [f32; 3] = [361.0, 426.0, 6206.0];
+/// used, 5-14 links, standstill -> supersonic 1.7-2.8 s): the attacker's path_len_since_standstill (uu; the victim was moving, so
+/// dist_to_victim_at_standstill_end (361 / 426 / 6206) is not where a parked target sits) for G1-91def663 @16.98 s (2.6 s to the
+/// demo, 5 links), G2-f03b77cb @39.89 s (4.63 s, 14 links), G4-5276fce7 @82.61 s (4.37 s, 6 links).
+pub const T5_SEED_DIST: [f32; 3] = [2050.0, 7754.0, 6145.0];
+/// T5 uniform draws: U[max(1800, min seed), T5_UNIFORM_HI] (the target is parked, so the distance is the path Titan drove).
+pub const T5_UNIFORM_LO_MIN: f32 = 1800.0;
+pub const T5_UNIFORM_HI: f32 = 6206.0;
 
 /// Is `label` one of the two demo drills?
 #[must_use]
@@ -184,11 +187,13 @@ pub struct DemoOffenseDrill {
     pub evade_dist: f32,
     /// T5 (the end target, after T4; Emmett / Chiefs): our car at a true standstill (0 uu/s), boost `t5_boost`, timeout `t5_timeout` s;
     /// target distance: `t5_seed_share` of draws one of [T5_SEED_DIST] x U[1 - `t5_jitter`, 1 + `t5_jitter`], the rest U over the seeds'
-    /// range; any bearing; the target behaves as at T4 (drives, turns, evades).
+    /// [max(1800, min seed), 6206]; any bearing; the target is parked (the seeds are Titan's path lengths to a moving victim, i.e. the
+    /// distance a parked target would sit at). `t5_target_moves` = true makes it behave as at T4 (drives, turns, evades).
     pub t5_boost: [f32; 2],
     pub t5_timeout: f32,
     pub t5_seed_share: f32,
     pub t5_jitter: f32,
+    pub t5_target_moves: bool,
 }
 
 impl Default for DemoOffenseDrill {
@@ -217,6 +222,7 @@ impl Default for DemoOffenseDrill {
             t5_timeout: 3.5,
             t5_seed_share: 0.5,
             t5_jitter: 0.2,
+            t5_target_moves: false,
         }
     }
 }
@@ -565,7 +571,7 @@ impl DemoEp {
     /// within `evade_dist`. Every moving tier steers back toward the center near a wall.
     fn target(&mut self, state: &GameState, tier: usize, el: f32) -> CarControls {
         let Some(cfg) = self.offense.clone() else { return CarControls::DEFAULT };
-        if tier < 2 {
+        if tier < 2 || (tier >= 5 && !cfg.t5_target_moves) {
             return CarControls::DEFAULT;
         }
         let t = &state.cars[self.scripted].1;
@@ -929,7 +935,8 @@ impl DemoOffenseDrill {
         let (dr, bearing, boost) = match tier {
             0 => (self.t0_dist, self.t0_bearing_deg.to_radians(), self.t0_boost),
             5.. => {
-                let (lo, hi) = T5_SEED_DIST.iter().fold((f32::MAX, 0.0f32), |(l, h), &d| (l.min(d), h.max(d)));
+                let lo = T5_SEED_DIST.iter().fold(f32::MAX, |l, &d| l.min(d)).max(T5_UNIFORM_LO_MIN);
+                let hi = T5_UNIFORM_HI;
                 let d = if rng.random_range(0.0f32..1.0) < self.t5_seed_share {
                     T5_SEED_DIST[rng.random_range(0..T5_SEED_DIST.len())] * (1.0 + rng.random_range(-1.0f32..1.0) * self.t5_jitter)
                 } else {
@@ -960,7 +967,8 @@ impl DemoOffenseDrill {
         } else {
             grounded_car(us, unit_yaw(face), range(rng, self.speed), range(rng, boost))
         };
-        let speed = if tier >= 2 { range(rng, self.target_speed) } else { 0.0 };
+        let parked = tier < 2 || (tier >= 5 && !self.t5_target_moves);
+        let speed = if parked { 0.0 } else { range(rng, self.target_speed) };
         let target = grounded_car(clamp_field(tp), unit_yaw(rng.random_range(-pi..pi)), speed, 0.0);
         (our, target, d)
     }
@@ -1123,7 +1131,8 @@ mod tests {
                     assert!((cfg.timeout(0, d) - (2.0 + d / 1500.0).min(6.0)).abs() < 1e-5);
                 } else if tier == 5 {
                     let near_seed = T5_SEED_DIST.iter().any(|&s| (d / s - 1.0).abs() <= 0.2 + 1e-4);
-                    assert!(near_seed || (361.0..=6206.0).contains(&d), "T5 distance {d}");
+                    assert!(near_seed || (2050.0..=6206.0).contains(&d), "T5 distance {d}");
+                    assert!(d >= 2050.0 * 0.8 - 1e-2, "T5 never closer than the shortest seed - 20%: {d}");
                     assert!(our.phys.vel.length() == 0.0 && our.boost <= 10.0 && cfg.timeout(5, d) == 3.5);
                 } else {
                     assert!((2000.0..=3000.0).contains(&d) && our.boost <= 33.0);
@@ -1133,10 +1142,11 @@ mod tests {
                 }
                 inside += usize::from((gap - d).abs() < 1.0);
                 let ts = t.phys.vel.length();
-                if tier < 2 { assert_eq!(ts, 0.0) } else { assert!((600.0 - 1e-2..=1400.0 + 1e-2).contains(&ts)) }
+                if tier < 2 || tier == 5 { assert_eq!(ts, 0.0) } else { assert!((600.0 - 1e-2..=1400.0 + 1e-2).contains(&ts)) }
                 assert!(in_field(t.phys.pos));
             }
-            assert!(inside > 990, "tier {tier}: {inside}/1000 targets unclamped");
+            // T5's longest seed (7754 x 1.2 = 9.3k uu) does not always fit after 64 placement tries: clamped (closer) ~2-3%
+            assert!(inside > if tier == 5 { 950 } else { 990 }, "tier {tier}: {inside}/1000 targets unclamped");
         }
     }
 
