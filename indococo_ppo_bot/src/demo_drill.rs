@@ -14,7 +14,8 @@
 //!   episode, truncation); `survive_pay` (+30) once, only after a real threat window (chaser supersonic and time to contact
 //!   < `threat_ttc_s`) that closes (gap opens or `threat_hold_s` passes) without a demo. Nothing pays for jumping; jump-press and
 //!   airborne rates inside the threat window are logged so they can be watched.
-//! * `demo_offense_drill`: our car starts at rest (< 50 uu/s); a target (scripted opponent car) at a tier-dependent distance.
+//! * `demo_offense_drill`: our car starts at rest (< 50 uu/s) at T0, driving 1000-1500 uu/s at T1+ (Emmett's review); a target
+//!   (scripted opponent car) at a tier-dependent distance.
 //!   Pay `demo_pay` + `speed_pay` x (1 - t / timeout) once on the demo (ends the episode, truncation). Tiers T0 .. T4 are global
 //!   ([`offense_tier`]): promote at >= `promote` demo rate over the last `window` episodes of the current tier, demote below
 //!   `demote`.
@@ -44,7 +45,12 @@ const CAR_Z: f32 = 17.0;
 const FIELD_X: f32 = 3800.0;
 const FIELD_Y: f32 = 4800.0;
 /// Highest offense tier (T4 = evasive target).
-pub const MAX_TIER: usize = 4;
+/// Last offense tier (T5 = Titan's low-boost standstill demos, the end target).
+pub const MAX_TIER: usize = 5;
+/// Titan's 3 low-boost standstill -> chain -> demo runs (replay-analysis/demo_drills/titan_demo_offense_qualified.csv: < 8 boost
+/// used, 5-14 links, standstill -> supersonic 1.7-2.8 s): victim distance at the standstill end (uu) for G1-91def663 f385
+/// (2.53 s to 2200, 5 links), G2-f03b77cb f811 (1.70 s, 14 links), G4-5276fce7 f1820 (2.83 s, 6 links).
+pub const T5_SEED_DIST: [f32; 3] = [361.0, 426.0, 6206.0];
 
 /// Is `label` one of the two demo drills?
 #[must_use]
@@ -160,13 +166,14 @@ pub struct DemoOffenseDrill {
     pub t0_boost: [f32; 2],
     pub t0_timeout_cap: f32,
     pub t0_timeout_base: f32,
-    /// T1+: target `dist` uu away at any bearing, boost `boost`, timeout min(`timeout_cap`, `timeout_base` + d / `timeout_per_uu`).
-    /// Spec min(4, 1.5 + d / 1500) "unless the probe says otherwise": the TS4 probe ([`probe`]) needs >= 3.4 s and ~4.7k uu of path
-    /// to reach supersonic from rest on 0-10 boost (scripted forward-flip cycle), so T1+ is min(6, 3 + d / 1500) = 4.3-5 s.
+    /// T1+: target `dist` uu away at any bearing, our car driving forward at `speed` uu/s, boost `boost`, timeout
+    /// min(`timeout_cap`, `timeout_base` + d / `timeout_per_uu`) = min(6, 3 + d / 1500) = 4.3-5 s (Emmett's review, kept after the
+    /// [`probe`] from 1000-1500 uu/s on 0-33 boost: see `time_to_supersonic_from_speed` / README rev 8).
     /// shortcut: the probe's script is a crude flip cycle (a lower bound on what a policy can do; Titan's median from < 1000 uu/s
     /// was 1.71 s); retune from DemoDrill/offense time-to-demo s once tiers move.
     pub dist: [f32; 2],
     pub boost: [f32; 2],
+    pub speed: [f32; 2],
     pub timeout_cap: f32,
     pub timeout_base: f32,
     pub timeout_per_uu: f32,
@@ -175,6 +182,13 @@ pub struct DemoOffenseDrill {
     pub target_speed: [f32; 2],
     pub turn_every_s: [f32; 2],
     pub evade_dist: f32,
+    /// T5 (the end target, after T4; Emmett / Chiefs): our car at a true standstill (0 uu/s), boost `t5_boost`, timeout `t5_timeout` s;
+    /// target distance: `t5_seed_share` of draws one of [T5_SEED_DIST] x U[1 - `t5_jitter`, 1 + `t5_jitter`], the rest U over the seeds'
+    /// range; any bearing; the target behaves as at T4 (drives, turns, evades).
+    pub t5_boost: [f32; 2],
+    pub t5_timeout: f32,
+    pub t5_seed_share: f32,
+    pub t5_jitter: f32,
 }
 
 impl Default for DemoOffenseDrill {
@@ -187,17 +201,22 @@ impl Default for DemoOffenseDrill {
             window: 1000,
             t0_dist: [1000.0, 2000.0],
             t0_bearing_deg: 45.0,
-            t0_boost: [0.0, 33.0],
+            t0_boost: [0.0, 50.0],
             t0_timeout_cap: 6.0,
             t0_timeout_base: 2.0,
             dist: [2000.0, 3000.0],
-            boost: [0.0, 10.0],
+            boost: [0.0, 33.0],
+            speed: [1000.0, 1500.0],
             timeout_cap: 6.0,
             timeout_base: 3.0,
             timeout_per_uu: 1500.0,
             target_speed: [600.0, 1400.0],
             turn_every_s: [0.5, 1.2],
             evade_dist: 500.0,
+            t5_boost: [0.0, 10.0],
+            t5_timeout: 3.5,
+            t5_seed_share: 0.5,
+            t5_jitter: 0.2,
         }
     }
 }
@@ -208,6 +227,8 @@ impl DemoOffenseDrill {
     pub fn timeout(&self, tier: usize, d: f32) -> f32 {
         if tier == 0 {
             self.t0_timeout_cap.min(self.t0_timeout_base + d / self.timeout_per_uu)
+        } else if tier >= 5 {
+            self.t5_timeout
         } else {
             self.timeout_cap.min(self.timeout_base + d / self.timeout_per_uu)
         }
@@ -905,7 +926,19 @@ impl DemoOffenseDrill {
     #[must_use]
     pub fn start(&self, rng: &mut SmallRng, tier: usize) -> (CarState, CarState, f32) {
         let pi = std::f32::consts::PI;
-        let (dr, bearing, boost) = if tier == 0 { (self.t0_dist, self.t0_bearing_deg.to_radians(), self.t0_boost) } else { (self.dist, pi, self.boost) };
+        let (dr, bearing, boost) = match tier {
+            0 => (self.t0_dist, self.t0_bearing_deg.to_radians(), self.t0_boost),
+            5.. => {
+                let (lo, hi) = T5_SEED_DIST.iter().fold((f32::MAX, 0.0f32), |(l, h), &d| (l.min(d), h.max(d)));
+                let d = if rng.random_range(0.0f32..1.0) < self.t5_seed_share {
+                    T5_SEED_DIST[rng.random_range(0..T5_SEED_DIST.len())] * (1.0 + rng.random_range(-1.0f32..1.0) * self.t5_jitter)
+                } else {
+                    rng.random_range(lo..hi)
+                };
+                ([d, d], pi, self.t5_boost)
+            }
+            _ => (self.dist, pi, self.boost),
+        };
         let mut best = (Vec3A::ZERO, 0.0, Vec3A::ZERO, 0.0);
         for _ in 0..64 {
             let us = Vec3A::new(rng.random_range(-3000.0f32..3000.0), rng.random_range(-4000.0f32..4000.0), CAR_Z);
@@ -918,8 +951,15 @@ impl DemoOffenseDrill {
             }
         }
         let (us, face, tp, d) = best;
-        let mut our = grounded_car(us, unit_yaw(face), 0.0, range(rng, boost));
-        our.phys.vel = unit_yaw(rng.random_range(-pi..pi)) * rng.random_range(0.0f32..49.0);
+        let our = if tier >= 5 {
+            grounded_car(us, unit_yaw(face), 0.0, range(rng, boost))
+        } else if tier == 0 {
+            let mut c = grounded_car(us, unit_yaw(face), 0.0, range(rng, boost));
+            c.phys.vel = unit_yaw(rng.random_range(-pi..pi)) * rng.random_range(0.0f32..49.0);
+            c
+        } else {
+            grounded_car(us, unit_yaw(face), range(rng, self.speed), range(rng, boost))
+        };
         let speed = if tier >= 2 { range(rng, self.target_speed) } else { 0.0 };
         let target = grounded_car(clamp_field(tp), unit_yaw(rng.random_range(-pi..pi)), speed, 0.0);
         (our, target, d)
@@ -1061,8 +1101,9 @@ mod tests {
         }
     }
 
-    /// Offense starts: our car at rest (< 50 uu/s) on the ground; T0 target 1000-2000 uu within 45 deg of our nose, boost 0-33;
-    /// T1+ 2000-3000 uu any bearing, boost 0-10; T0 / T1 parked, T2+ moving 600-1400 uu/s; the timeouts follow the formulas.
+    /// Offense starts: our car on the ground; T0 at rest (< 50 uu/s), target 1000-2000 uu within 45 deg of our nose, boost 0-50;
+    /// T1+ driving forward 1000-1500 uu/s, target 2000-3000 uu any bearing, boost 0-33; T0 / T1 parked, T2+ moving 600-1400 uu/s;
+    /// the timeouts follow the formulas.
     #[test]
     fn offense_start_invariants() {
         let cfg = DemoOffenseDrill::default();
@@ -1071,17 +1112,23 @@ mod tests {
             let mut inside = 0;
             for _ in 0..1000 {
                 let (our, t, d) = cfg.start(&mut rng, tier);
-                assert!(our.phys.vel.length() < 50.0 && our.is_on_ground());
+                assert!(our.is_on_ground());
                 let gap = (t.phys.pos - our.phys.pos).truncate().length();
                 if tier == 0 {
-                    assert!((1000.0..=2000.0).contains(&d) && our.boost <= 33.0);
+                    assert!((1000.0..=2000.0).contains(&d) && our.boost <= 50.0 && our.phys.vel.length() < 50.0);
                     if (gap - d).abs() < 1.0 {
                         let b = heading_err(our.phys.rot_mat.x_axis, t.phys.pos - our.phys.pos);
                         assert!(b.abs() <= 45.0f32.to_radians() + 1e-3, "bearing {b}");
                     }
                     assert!((cfg.timeout(0, d) - (2.0 + d / 1500.0).min(6.0)).abs() < 1e-5);
+                } else if tier == 5 {
+                    let near_seed = T5_SEED_DIST.iter().any(|&s| (d / s - 1.0).abs() <= 0.2 + 1e-4);
+                    assert!(near_seed || (361.0..=6206.0).contains(&d), "T5 distance {d}");
+                    assert!(our.phys.vel.length() == 0.0 && our.boost <= 10.0 && cfg.timeout(5, d) == 3.5);
                 } else {
-                    assert!((2000.0..=3000.0).contains(&d) && our.boost <= 10.0);
+                    assert!((2000.0..=3000.0).contains(&d) && our.boost <= 33.0);
+                    let v = our.phys.vel.length();
+                    assert!((1000.0 - 1e-2..=1500.0 + 1e-2).contains(&v) && our.phys.vel.dot(our.phys.rot_mat.x_axis) > 0.99 * v, "forward {v}");
                     assert!((cfg.timeout(tier, d) - (3.0 + d / 1500.0).min(6.0)).abs() < 1e-5);
                 }
                 inside += usize::from((gap - d).abs() < 1.0);
@@ -1115,7 +1162,7 @@ mod tests {
         for _ in 0..1000 {
             top.record(MAX_TIER, true, 1000, 0.5, 0.2);
         }
-        assert_eq!(top.tier, MAX_TIER, "never above T4");
+        assert_eq!(top.tier, MAX_TIER, "never above T5");
         let mut mid = TierState { tier: 2, window: VecDeque::new() };
         for i in 0..3000 {
             mid.record(2, i % 3 == 0, 1000, 0.5, 0.2);
@@ -1315,9 +1362,14 @@ mod probe {
     /// jump + pitch -1, then wait for touchdown + 1 decision); boost held while the nose is level and boost lasts.
     /// Returns (s to 2200 uu/s = supersonic, s to demo-capable = supersonic and forward speed >= 2100, distance at that point).
     fn run(boost: f32, flips: bool, min_flip_speed: f32) -> (Option<f32>, Option<f32>, f32) {
+        run_from(0.0, boost, flips, min_flip_speed)
+    }
+
+    /// [run] with our car already driving forward at `v0` uu/s.
+    fn run_from(v0: f32, boost: f32, flips: bool, min_flip_speed: f32) -> (Option<f32>, Option<f32>, f32) {
         let mut a = arena(1);
         a.reset_to_random_kickoff(Some(2));
-        put(&mut a, 0, grounded_car(Vec3A::new(0.0, -4000.0, CAR_Z), Vec3A::Y, 0.0, boost));
+        put(&mut a, 0, grounded_car(Vec3A::new(0.0, -4000.0, CAR_Z), Vec3A::Y, v0, boost));
         a.set_ball_state(far_ball(Vec3A::new(-1.0, -1.0, 0.0), Vec3A::ZERO));
         let p0 = a.get_car_state(0).phys.pos;
         // no pad pickups: the car only spends its start boost
@@ -1373,6 +1425,20 @@ mod probe {
             for (name, flips, min) in [("throttle+boost", false, 0.0), ("flips from rest", true, 0.0), ("flips from 1000", true, 1000.0), ("flips from 1400", true, 1400.0)] {
                 let (ss, demo, d) = run(boost, flips, min);
                 eprintln!("PROBE boost {boost:>5}: {name:<16} supersonic {ss:?} s, demo-capable {demo:?} s, at {d:.0} uu");
+            }
+        }
+    }
+
+    /// Emmett's T1+ starts: driving 1000-1500 uu/s on 0-33 boost. Run: `cargo test --lib demo_drill::probe -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "probe: prints time-to-supersonic numbers"]
+    fn time_to_supersonic_from_speed() {
+        for v0 in [1000.0f32, 1250.0, 1500.0] {
+            for boost in [0.0f32, 10.0, 20.0, 33.0] {
+                for (name, flips) in [("throttle+boost", false), ("flips", true)] {
+                    let (ss, demo, d) = run_from(v0, boost, flips, v0.min(1000.0));
+                    eprintln!("PROBE v0 {v0:>5} boost {boost:>4}: {name:<15} supersonic {ss:?} s, demo-capable {demo:?} s, at {d:.0} uu");
+                }
             }
         }
     }
