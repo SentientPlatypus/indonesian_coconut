@@ -18,6 +18,14 @@ Headless evals use seed 424242, the air-time clamp on (as deployed), a fresh eng
 
 
 
+### v2ke7_ts4_78031M.bpk
+
+| | |
+|---|---|
+| Lineage | V2k-e rev 7 live mid-run checkpoint (`v2ke7_ts4/checkpoints/1797344012`, 78,031.4M steps; seeded from V2k-d 77,465.3M; 10% drill slice; normal-game chain cap 5% since 77,630M; 270-wide obs, dash macro + wheel obs on). **TS4 (30 Hz) only**: play it with [`rlbot_indococo_ppo_ts4/`](../rlbot_indococo_ppo_ts4/), not the TS8 pack. **Not promoted**: team_best stays TM13 62386.1M. Testing notes: [`v2ke7_ts4_78031M.md`](v2ke7_ts4_78031M.md). |
+| H2H | Recovery gate vs `1797194517` (v2kb_seed, the rev 7 gate opponent) (2026-12-15 9:42 AM ET): 29.2% 3v3 (63-153) / 36.6% 1v1 (79-137) / 25.5% 2v2 (55-161), PASS. |
+| md5 / sha256 | `d0d10998759b1d42e8ecccd2bb43ec9f` / `e873f249f2e3b38fb3833cf9ad6eaf3b5b035f830d18845b2545862a79c353ea` |
+
 ### v2kd_ts4_77465M.bpk
 
 | | |
