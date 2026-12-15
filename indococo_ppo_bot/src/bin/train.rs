@@ -5127,6 +5127,9 @@ mod tests {
         assert!(r.enabled, "Gene approved the build: the v2ke8 config turns re-press on");
         assert_eq!((r.weight, r.cap_frac, r.titan_dir_weight, r.neg_scale), (0.05, 0.05, 0.0, 0.0));
         assert!(r.titan_neg && r.neg_keep.len() == 3);
+        // Emmett item 2: an absolute origin (the rev 7 gate-passed save rev 8 starts from), never 0
+        assert_eq!(r.fade_from, 78_131_600_000);
+        assert!(indococo_bot::repress::check_fade_from(&r, 78_131_600_000).is_ok());
         assert_eq!((r.hold_steps, r.fade_steps), (200_000_000, 800_000_000));
         let d = indococo_bot::repress::RepressCfg::default();
         assert_eq!((d.enabled, d.heavy_ticks, d.window_ticks, d.tail_weight, d.late_weight), (false, r.heavy_ticks, r.window_ticks, r.tail_weight, r.late_weight));

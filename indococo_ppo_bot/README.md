@@ -425,7 +425,7 @@ tmux `v2ke6_ts4` + `v2ke6_gate`, binary `/opt/dlami/nvme/v2/ts4_v2ke6_bin/indoco
   v2ke_ts4_reward_template` (drill mult 2.0, v2kd_ts4 1.0). Gate: `experiments/v2ke_gate_dry_test.sh` scenarios (single 37% -> stop with 1v1 / 2v2 still evaluated; 41 then 41 same mode
   -> stop across a watcher restart; 41 then 44 -> no stop; 41 in 1v1 then 41 in 3v3 -> no stop; an errored mode -> no kill; DRY_RUN; wrong-cmdline PID refused).
 
-**V2k-e rev 8 demo drills (STAGED on local branch `v2ke8-demo`, not launched, not pushed; Gene 2026-12-15 "we get demoed a lot ... demo defense and demo offense with chain dashing"; team spec: Emmett = pay, Chiefs = Galactus demo seeds).**
+**V2k-e rev 8 demo drills (on `indococo-ppo-V2`; Gene approved build + launch, team code review before the start; Gene 2026-12-15 "we get demoed a lot ... demo defense and demo offense with chain dashing"; team spec: Emmett = pay, Chiefs = Galactus demo seeds).**
 Files: `src/demo_drill.rs` (new), `experiments/v2ke8_ts4.toml` (rewards: `extends = "v2ke_ts4.toml"`), `experiments/train_v2ke8_ts4.toml` (copy of `train_v2ke_ts4.toml` + the two entries,
 `reward_config = "__RUN__/rewards_v2ke8_ts4.toml"`), `assets/demo_drill/demo_defense_seeds.csv` (Chiefs' 148 seeds, compiled in). The live `v2ke_ts4.toml` / `v2g.toml` are unchanged.
 - **Where they run (data path).** `create_env_for_game(rewards, setters, Some(id))` -> `is_drill_env(id, v2ke_drill_env_frac)` (0.125 in v2ke8: ids 0, 8, 16, ...) ->
@@ -439,7 +439,12 @@ Files: `src/demo_drill.rs` (new), `experiments/v2ke8_ts4.toml` (rewards: `extend
   `opp_team` (cars 0 / 1, the `drill_learners` rule), then `SetterLog::start_demo_drill(DemoEp)` -> `SharedInfo.demo_drill`. Each decision the env's `pre_physics` hook
   (after `env.pre_step` set the frozen policy's controls; same hook as the V2g Galactus port; RocketGPU batch envs read the arena's controls) overwrites only that car's
   controls; it returns false (no state change, no re-upload). If the rollout's opponent changes mid-episode (or becomes self-play) the hook stops scripting at once and
-  ends the episode (`End::OppChanged`, truncation, logged `DemoDrill/opponent changed share`). Cars 2.. in 2v2 / 3v3 go to support spots (`two_car_only`).
+  ends the episode (`End::OppChanged`, truncation, logged `DemoDrill/opponent changed share`). Cars 2.. in 2v2 / 3v3 sit the drill out
+  (`park_others`, Emmett review item 5): demoed with a respawn timer past the episode's timeout (out of play, no collisions; a learning teammate's
+  actions do nothing meanwhile). Only demos by the scripted car (on our car, defense: -120 + end) or by our car (on the target, offense: pay + tier
+  success) count; the attacker = the nearest other car to the victim's last position (`demoed_by`). A third car's demo ends the episode unpaid
+  (`End::OtherDemo`, truncation, not a tier result, `DemoDrill/third-car demo share`); our car demoing the chaser ends a defense episode unpaid
+  (`End::CounterDemo`, `DemoDrill/counter-demo share`).
 - **Defense** (`demo_defense_drill`, 3.5 s): starts half from Chiefs' seeds (37 Galactus demos on us x 1.0 / 1.5 / 2.0 / 3.0 s before the hit; our car as the replay had it,
   in our team's frame; attacker gap x U[0.6, 1.6], bearing +-60 deg about our car, x mirror half the time, approach direction +-25 deg, speed +-300 (<= 2300), ball xy +-300;
   replay cars may sit on walls / in the net, so placement is clamped to the arena, not the floor box), half synthetic (chaser 1600-2300 uu/s heading at us +-10 deg, gap
@@ -449,22 +454,27 @@ Files: `src/demo_drill.rs` (new), `experiments/v2ke8_ts4.toml` (rewards: `extend
   100 boost. Pay (drill only, `drill_bonus` channel, raw units): -120 when our car is demoed (ends: truncation); +30 once when a threat window (chaser supersonic and
   time to contact < 0.5 s) closes (gap opens or 0.5 s passes) without a demo. Nothing pays for jumping; `DemoDrill/defense jump pressed in threat window` and
   `airborne in threat window` log the share of in-window decisions with our jump pressed (arena controls at `pre_physics`) / not on the ground.
-- **Offense** (`demo_offense_drill`; Emmett's review 2026-12-15): target = the scripted car, grounded. T0: our car at a standstill (< 50 uu/s), random yaw,
-  target stationary 1000-2000 uu within +-45 deg of our nose, boost U[0, 50], timeout min(6, 2 + d / 1500). T1-T4: our car starts driving forward at
-  U[1000, 1500] uu/s, boost U[0, 33]; T1 target stationary 2000-3000 uu any bearing; T2 drives straight 600-1400 uu/s; T3 + random steer every
-  0.5-1.2 s; T4 + a jump when we are within 500 uu. **T5 (final tier, the end target)**: our car at a true standstill, boost U[0, 10], timeout 3.5 s,
-  parked target any bearing (`t5_target_moves` false; true = T4 behavior); distance: `t5_seed_share` (0.5) of starts = the attacker's
-  `path_len_since_standstill` in Titan's 3 low-boost standstill demos (`titan_demo_offense_qualified.csv` G1-91def663 @16.98 s 2050 uu,
-  G2-f03b77cb @39.89 s 7754 uu, G4-5276fce7 @82.61 s 6145 uu; `T5_SEED_DIST`) x (1 +- `t5_jitter` 0.2), the rest U[max(1800, 2050), 6206].
-  (`dist_to_victim_at_standstill_end` 361 / 426 / 6206 was the first seed set; the victims were moving at 1577-2299 uu/s, so it is not
-  where a parked target sits.) ~2-3% of starts (long G2 seeds, up to 9.3k uu) do not fit in the field and are clamped closer. Titan took
-  2.6 / 4.63 / 4.37 s from the standstill to the demo, longer than the 3.5 s timeout for the G2 / G4 seeds. Titan reached supersonic
-  in 1.7-2.8 s on < 8 boost with 5-14 links, so the probe's ~6 s from rest below is our scripted forward-flip chaining, not physics; it is not a ceiling
-  and T5 keeps 3.5 s. T1-T4 timeout min(6, 3 + d / 1500) (spec min(4, 1.5 + d / 1500) "unless the probe says otherwise", see the probe
-  below). Moving targets steer back to the center near a wall. Ball far and static. Pay +150 + 100 (1 - t / T) once to our car if it was the closest car to the target
+- **Offense** (`demo_offense_drill`; Emmett's reviews 2026-12-15): target = the scripted car, grounded. T0: our car at a standstill (< 50 uu/s), random yaw,
+  target parked 1000-2000 uu within +-45 deg of our nose, boost U[0, 50], timeout min(6, 3 + d / 1500) (review item 6: T1's formula; the probe below
+  could not make T0 demo-capable inside min(6, 2 + d / 1500) from rest, so T0's targets stay near and its timeout went to T1's). T1-T4: our car starts
+  driving forward at U[1000, 1500] uu/s, boost U[0, 33]; T1 target parked 2000-3000 uu any bearing; T2 drives straight 600-1400 uu/s; T3 + random steer
+  every 0.5-1.2 s; T4 + a jump when we are within 500 uu. T1-T4 timeout min(6, 3 + d / 1500). **T5 (final tier, the end target)**: our car at a true
+  standstill, boost U[0, 10]; the target stays parked at the seed spot (`t5_target_moves` false: the simpler option, chosen by the team; Titan's victims
+  were moving). Seeds (`assets/demo_drill/t5_seed_geometry.csv` = Chiefs' `replay-analysis/demo_drills/t5_seed_geometry.csv`, `t5_seeds()`): the
+  straight line from Titan's standstill spot to the victim at the hit and its bearing off Titan's heading at the standstill end, and Titan's time:
+  G1-91def663 @16.98 s 1097.5 uu / +160.5 deg / 2.60 s; G2-f03b77cb @39.89 s 6991.7 uu / -87.9 deg / 4.63 s; G4-5276fce7 @82.61 s 4983.6 uu / -154.6 deg /
+  4.37 s (not path length, not Titan's own spot at the hit). Draws: `t5_seed_share` (0.5) take a seed; `t5_exact_share` (0.5) of those at its exact
+  distance and bearing (mirrored left / right at random), timeout min(6, 1.2 x Titan's time) = 3.12 / 5.56 / 5.24 s; the rest at dist x (1 +- 0.2), same
+  bearing, timeout min(6, max(3.5, 1.2 d / v)) with the seed's straight-line speed v = 422 / 1509 / 1142 uu/s. Non-seed draws: U[1800, 6992] uu, any
+  bearing, the nearest seed's v. ~2-3% of starts (long G2 draws, up to 8.4k uu) do not fit in the field and are clamped closer. Titan reached supersonic
+  in 1.7-2.8 s on < 8 boost with 5-14 links, so the probe's ~6 s from rest below is our scripted forward-flip chaining, not physics; it is not a ceiling.
+  Moving targets steer back to the center near a wall. Ball far and static. Pay +150 + 100 (1 - t / T) once to our car if it demoed the target
   (ends: truncation). Tiers: one process-wide `TierState` (mutex, like the share limiter): an episode counts only at the current tier; once 1000 are in, demo rate >= 50%
-  promotes, < 20% demotes (T0 .. T5), the window restarts on a change; a goal / unreported end counts as a miss; an opponent change is not counted. Not saved in
-  checkpoints (a resume restarts at T0).
+  promotes, < 20% demotes (T0 .. T5), the window restarts on a change; a goal / unreported end counts as a miss; an opponent change or a third-car demo is
+  not counted. Not saved in checkpoints (a resume restarts at T0).
+- **Known limits (recorded, not changed; review 2026-12-15)**: defense seed variance is partial: no 400-3200 uu distance clamp, attacker speed clamped
+  0-2300, the chaser always gets 100 boost, no +-400 uu/s on our speed, no +-500 uu joint shift, no ball-velocity jitter. T0's timeout base is 3.0 s
+  (review item 6). The offense tier state is process-wide and not saved in checkpoints (a resume restarts at T0).
 - **Rewards** (`v2ke8_ts4.toml`): `v2ke_drill_env_frac` 0.125; `[demo] victim_punishment` 0.75 -> 1.0 (Gene "equal": normal-game demo +120 / -120);
   `[setter_scale.demo_defense_drill]` / `[setter_scale.demo_offense_drill]` = the link drill's list (every weighted term x0 but chain_dash, so the normal demo term never
   pays in a demo drill). Reported as `Reward/demo_drill` (and the shared `Reward/galactus_drill` bonus line).
@@ -481,7 +491,9 @@ Files: `src/demo_drill.rs` (new), `experiments/v2ke8_ts4.toml` (rewards: `extend
   boost 0: throttle never; flips from rest 6.03 s / 7361 uu, from 1400 uu/s 3.67 s / 4728 uu. Boost 10: throttle never; flips from 1400 3.43 s / 4661 uu, from rest 5.83 s.
   Boost 33: throttle never; flips from 1000 2.37 s / 3190 uu, from 1400 2.23 s / 3364 uu. Boost 100: throttle 1.60 s / 2103 uu. So a straight run to a 1000-3000 uu
   target cannot be supersonic at contact on <= 33 boost with this crude script; the policy has to curve its path (or beat the script, as Titan does: median 1.71 s from
-  < 1000 uu/s). Rerun for the reviewed T1+ starts (1000-1500 uu/s, boost 0-33; `time_to_supersonic_from_speed`): from 1000 uu/s flips 3.2 s / ~5.8k uu at every boost
+  < 1000 uu/s). T0's real starts (review item 6, `probe::t0_standstill_starts`: standstill, boost 0 / 25 / 50): throttle + boost never; flips 6.03 /
+  5.80 / 5.80 s at 7.4k / 8.0k / 8.0k uu, so no T0 draw (1000-2000 uu, 2.67-3.33 s) is reachable for the script; T0 took T1's timeout (3.67-4.33 s) and
+  kept its near targets (Titan's G1: 1.1k uu straight line in 2.6 s on a curved 2.05k uu path). Rerun for the reviewed T1+ starts (1000-1500 uu/s, boost 0-33; `time_to_supersonic_from_speed`): from 1000 uu/s flips 3.2 s / ~5.8k uu at every boost
   (throttle + boost never); from 1250 flips 1.43 s / 2.5k uu (boost >= 10; 3.2 s on 0), throttle + 33 boost 0.93 s / 1.6k uu; from 1500 flips 1.43 s /
   2.7-2.9k uu, throttle + 33 boost 0.73 s / 1.4k uu. Worst case 3.2 s < min(6, 3 + d / 1500) = 4.3-5.0 s at 2000-3000 uu, so that timeout is kept. These are script numbers, not physics limits (Titan: 1.7-2.8 s on < 8 boost).
 - **Tests**: `demo_drill::tests` (labels, seed bank 148 rows / 37 per offset, seed variance in our frame, synthetic defense starts, offense start invariants per tier +
@@ -490,12 +502,13 @@ Files: `src/demo_drill.rs` (new), `experiments/v2ke8_ts4.toml` (rewards: `extend
   demos_need_supersonic`; `env::rev7_tests v2ke8_slice_mix_self_play_is_link_drill_only`, `demo_drill_end_is_a_truncation`; `rewards::config v2ke8_ts4_reward_template`;
   `rewards::chain_dash v2ke7_limiter_ignores_drill_steps` (+ `set_drill_free`).
 
-**V2k-e rev 8 re-press (STAGED on `v2ke8-demo`, not launched; `[repress] enabled = true` in `train_v2ke8_ts4.toml` (Gene approved the build), code default off; Emmett's conditions + the team's Titan-timing refinement, 2026-12-15).**
-A Titan re-press imitation term through the V2i distill path, acting only on the dodge-or-not press after a dash landing.
+**V2k-e rev 8 re-press (on `indococo-ppo-V2`; `[repress] enabled = true` in `train_v2ke8_ts4.toml` (Gene approved build + launch), code default off; Emmett's conditions + the team's Titan-timing refinement + Emmett's code review, 2026-12-15).**
+A Titan re-press imitation term through the V2i distill path, acting only on the dodge-or-not press after a dash landing. **This run teaches timing only**:
+`train_v2ke8_ts4.toml` has no `[distill]` block, so the online planner line (the only direction source) stays off; the titan_timing line runs.
 Files: `src/repress.rs` (new, train feature), `assets/repress/titan_landing_labels.csv` (Chiefs' `titan_landing_teacher_labels.csv` trimmed to the
 state / gap / direction columns, 6,622 links), fork patch `v2/patches/indococo-ppo-v2ke8-repress.patch` (on top of the V2i patch; `setup_third_party.sh`
 applies it, marker `.v2ke8_repress_patched`; the crate needs it to build), `src/distill.rs` (`STREAM_LINK`), `src/bin/train.rs` (`[repress]` install,
-landing labels tagged, V2i weight 0 = labels only), `src/env.rs` (fade clock).
+landing labels tagged, V2i weight 0 = labels only), `src/env.rs` (own-landing tracker).
 ```
 start (train_cfg, before the V2i teachers): repress::install(cfg, checkpoint_steps)
   -> parse_titan(assets csv): skip the non-contiguous link and gaps > window_s (0.6 s); ticks = round(gap x 30 fps) x 4
@@ -511,13 +524,21 @@ start (train_cfg, before the V2i teachers): repress::install(cfg, checkpoint_ste
      kickoffs 112, demos 11, other flips / wavedashes 87); landing state only, label = the no-dodge set (a plain jump is no-dodge)
   -> mix: TitanMix over the rows that survive the obs-width filter; neg_scale 0 = computed so
      sum(neg w) / sum(all w) = negative landings / (positive links + negative landings), printed at load (REPRESS Titan mix ...)
-     all modes: 6,612 links (11,483 rows, weight 10,980) : 975 negatives -> scale 1.6606, negative weight share 12.85%
-     (raw row share 7.83%); 2100+ uu/s landings: 2,944 links : 627 negatives -> 18.12% (landing share 17.56%)
+     all modes: 6,288 links (11,159 rows, weight 10,656) : 975 negatives -> scale 1.6947, negative weight share 13.42%
+     (raw row share 8.04%); 2100+ uu/s landings: 2,786 links : 627 negatives -> 18.95%
+     (review item 4: pre-dodge rows only when the press came <= window_ticks (32) after the landing: 4,871 pre rows, was 5,195)
      Titan line factor: titan_weight (1.0) with negatives, titan_weight_pos_only (0.5) if none load
-  -> replay_obs: the state into a scratch BotEnv (kickoff mix, capture off), fresh obs builder, the Titan car's row; rows
-     whose width is not obs_size() are dropped (printed)                              -> 11,483 rows (all modes)
+  -> replay_obs: the state into a scratch BotEnv (kickoff mix, capture off), neutral controls, ONE settle tick (review item 7:
+     a state set leaves RocketGPU with 0 wheel contacts, so every row read airborne; after the tick the contacts come from the
+     pose: 1v1 landing rows all 2-4 wheels down, ~55% on >= 3 = obs on_ground, the rest touch down tilted on 2), fresh obs
+     builder, the Titan car's row (previous-action block 0: replays have no inputs); rows whose width is not obs_size()
+     are dropped (printed)                                                             -> 11,159 + 975 rows (all modes)
   -> rlgymppo::set_distill::install(hub)
-collect: SharedInfo::pre_physics -> repress::tick(cars)  (fade clock in agent steps, starting at the checkpoint's steps)
+collect: SharedInfo::pre_physics -> OwnLandings::observe: per learning car (not the frozen opponent's team), a dash landing
+  (>= 3 wheels after <= 90 ticks of air with a dodge) opens a window; a dodge press (link_candidate) within window_ticks agrees,
+  leaving the ground / passing window_ticks without one does not -> Repress/own_landings, own_landing_agree (pressed <= 32
+  ticks), own_landing_press_heavy (<= 20 ticks), vs Repress/titan_landing_press_share (Titan: links / (links + negatives) =
+  0.866). The fade clock is NOT counted here (review item 1: it counted every car incl. frozen opponents).
 online labels: V2i stream A teacher (chain_label on a Kind::Link snapshot = an armed landing, i.e. grounded at the landing
   step; Kind::Entry labels are not used) -> push_label(STREAM_LINK) -> (IPC: label frame stream 2) -> trainer Hub::push_label
   -> V2i ring half A as before + repress::push_planner -> planner ring (ring_cap rows)
@@ -530,9 +551,12 @@ learner, every PPO mini-batch (fork patch, after the V2i term):
      ce = sum_r rw_r x -log(sum_{a in S_r} pi(a | o_r) + 1e-8) / sum_r rw_r        (set_distill::set_ce)
      w  = capped_weight(weight x fade x line factor, cap_frac / active lines, ce, mean |clipped surrogate|)
      loss += w x ce
-  fade = 1 for hold_steps after fade_from (0 = the start checkpoint's steps), then linear to 0 over fade_steps; 0 = no lines,
-  no extra forward.
-metrics (metrics.jsonl): Repress/fade, titan_timing_rows, titan_timing_neg_rows, titan_timing_factor, titan_timing_neg_scale,
+  fade = 1 for hold_steps after fade_from, then linear to 0 over fade_steps, on the learner's global step
+  (rlgymppo::cumulative_steps(), floored at the resume step); 0 = no lines, no extra forward. fade_from must be the absolute
+  step of the save the run starts from (review item 2: 0 restarted the hold on every resume; install refuses 0 or a value
+  after the resume step): v2ke8 = 78,131,600,000 (v2ke7_ts4 checkpoint 1797351110, the newest rev 7 gate PASS, 11:40 AM ET
+  2026-12-15) -> full to 78,331.6M, zero at 79,131.6M.
+metrics (metrics.jsonl): Repress/fade, own_landings, own_landing_agree, own_landing_press_heavy, titan_landing_press_share, titan_timing_rows, titan_timing_neg_rows, titan_timing_factor, titan_timing_neg_scale,
   titan_timing_neg_weight_share(_2100), planner_buf, planner_labels, planner_press_share, aux_share and per line
   Repress/{titan_timing,planner,titan_dir}_{ce,weight_eff,agree,batches,cap_hit_rate} (agree = the policy's top action is in
   the line's target set); separate from Distill/* and DemoDrill/*.

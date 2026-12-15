@@ -63,6 +63,9 @@ pub struct SharedInfo {
     /// V2i: teacher-snapshot capture state (src/distill.rs; idle unless [distill] is on).
     #[cfg(feature = "train")]
     distill: crate::distill::CaptureState,
+    /// V2k-e rev 8: our own dash landings (src/repress.rs Repress/own_landing_*).
+    #[cfg(feature = "train")]
+    own_landings: crate::repress::OwnLandings,
 }
 
 impl Default for SharedInfo {
@@ -93,6 +96,8 @@ impl From<u64> for SharedInfo {
             demo_drill: None,
             #[cfg(feature = "train")]
             distill: crate::distill::CaptureState::default(),
+            #[cfg(feature = "train")]
+            own_landings: crate::repress::OwnLandings::default(),
         }
     }
 }
@@ -613,10 +618,9 @@ impl rlgymppo::CriticExtraProvider for SharedInfo {
     fn pre_physics(&mut self, arena: &mut Arena, state: &GameState) -> bool {
         // V2i: offer teacher snapshots (no-op unless [distill] is on; never blocks the collect loop)
         crate::distill::capture(arena, state, self.setter, self.drill.is_some(), &mut self.distill, &mut self.rng);
-        // V2k-e rev 8: the re-press fade clock (agent steps; no-op unless [repress] is on)
-        if !self.distill.off {
-            crate::repress::tick(arena.num_cars());
-        }
+        // V2k-e rev 8: our own dash landings for Repress/own_landing_* (no-op unless [repress] is on; the fade clock is the
+        // learner's global step, not counted here)
+        self.own_landings.observe(arena, state);
         // V2k-e rev 8: a demo drill scripts the frozen opponent's car (controls only, never a state change)
         let demo = self.demo_drill.as_mut().is_some_and(|d| d.pre_physics(arena, state));
         self.drill.as_mut().is_some_and(|d| d.pre_physics(arena, state)) || demo

@@ -1,4 +1,4 @@
-# V2k-e rev 8 (TS4; STAGED, not launched; Gene 2026-12-15 "demo defense and demo offense with chain dashing", team spec: Emmett = pay,
+# V2k-e rev 8 (TS4; Gene approved build + launch, team code review before the start; Gene 2026-12-15 "demo defense and demo offense with chain dashing", team spec: Emmett = pay,
 # Chiefs = Galactus demo seeds, Kenneth = code) = v2ke_ts4.toml (rev 7 as live, share cap 0.05) with:
 #  - v2ke_drill_env_frac 0.10 -> 0.125: the drill slice grows by the two demo drills (train_v2ke8_ts4.toml), so the Titan link drill
 #    keeps ~0.10 of games against a frozen opponent (slice weights link 1 : defense 0.125 : offense 0.125) and the whole 0.125 in

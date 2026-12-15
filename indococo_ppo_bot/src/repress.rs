@@ -16,7 +16,9 @@
 //! * **Titan direction line** (offline, [LINE_TITAN_DIR], knob titan_dir_weight, default 0 = off): singleton CE on the
 //!   nearest action of Titan's intended dodge direction (torque class, else impulse class); noisy (61.5% agreement).
 //! Weight per line = capped_weight(weight x fade x line factor, cap_frac / active lines, CE, |clipped surrogate|), fade = 1
-//! for hold_steps after fade_from, then linear to 0 over fade_steps (cumulative agent steps). Metrics: Repress/*.
+//! for hold_steps after fade_from (the absolute global step of the save the run starts from; required > 0 at install), then
+//! linear to 0 over fade_steps, on the learner's global step (`rlgymppo::cumulative_steps`; Emmett: not a collect-side count,
+//! which added every car incl. frozen opponents). Metrics: Repress/*, incl. Repress/own_landing_* ([OwnLandings]).
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
@@ -364,7 +366,8 @@ pub fn parse_titan_as(text: &str, cfg: &RepressCfg, default_press: bool) -> Resu
         if land_w > 0.0 {
             out.push(TitanLabel { state: phase("land")?, press: ticks <= cfg.window_ticks, w: land_w, dir_act, pre: false, link: n });
         }
-        if cfg.pre_rows && f[pre_eq].trim() == "0" && f[pre_floor].trim() == "1" {
+        // Emmett item 4: a pre-dodge row says "press now", so only when the press came inside the label window
+        if cfg.pre_rows && ticks <= cfg.window_ticks && f[pre_eq].trim() == "0" && f[pre_floor].trim() == "1" {
             out.push(TitanLabel { state: phase("pre")?, press: true, w: 1.0, dir_act, pre: true, link: n });
         }
     }
@@ -381,15 +384,19 @@ fn absent_car() -> CarState {
 }
 
 /// Our obs row of the labelled car in a rebuilt state (fresh obs builder; previous controls default).
-// shortcut: the replay has no controller inputs, so the obs' previous-action block is zero and the wheel-contact flags
-// read the CarState default (on the ground) even when Titan sat rocked on two wheels; upgrade by tick-settling the car if
-// the timing line's agreement on our own landings stays far below the Titan rows'.
+/// Wheel contacts come from the pose (Emmett item 7): a state set leaves RocketGPU with no wheel contacts (every rebuilt car read
+/// as airborne, 0 wheels), so the state is settled with one physics tick at neutral controls and the obs is built from that
+/// tick's state (the raycasts' contacts; 1/120 s of motion).
+// shortcut: the replay has no controller inputs, so the obs' previous-action block is zero; upgrade only if
+// Repress/own_landing_agree stays far below Titan's landing press share.
 pub fn replay_obs(env: &mut crate::env::BotEnv, st: &ReplayState) -> Vec<f32> {
     use rlgymppo_utils::rlgym::Obs as _;
     for (i, c) in st.cars.iter().enumerate() {
         env.arena.set_car_state_full(i, *c);
+        env.arena.set_car_controls(i, CarControls::DEFAULT);
     }
     env.arena.set_ball_state(st.ball);
+    env.arena.step_tick();
     let s = env.current_state();
     env.observations.reset(&s, &mut env.shared_info);
     env.observations.build_obs(&s, &mut env.shared_info).swap_remove(st.car)
@@ -426,6 +433,8 @@ pub struct Hub {
     /// Negative row scale used and the negative weight share (overall, 2100+ uu/s landings).
     pub neg_scale: f32,
     pub neg_share: [f64; 2],
+    /// Titan's landing press share (links / (links + kept negative landings)): the reference for Repress/own_landing_agree.
+    pub titan_press_share: f64,
     /// Per line: (sum CE, sum eff weight, sum agreement, batches, cap hits, sum w x CE, sum magnitude).
     learn: Mutex<[[f64; 7]; 3]>,
 }
@@ -438,10 +447,36 @@ pub fn hub() -> Option<&'static Hub> {
 }
 
 /// Installs the hub (once per process): builds the Titan rows' obs. `start_steps` = cumulative steps of the checkpoint
-/// this process resumes (the fade origin when cfg.fade_from is 0).
+/// this process resumes. Emmett item 2: fade_from must be the absolute global step the run started from (0 would restart the
+/// hold on every resume).
 pub fn install(cfg: RepressCfg, start_steps: u64) -> Result<&'static Hub, String> {
+    check_fade_from(&cfg, start_steps)?;
     let hub = Hub::build(cfg, start_steps)?;
+    println!(
+        "REPRESS fade: from {} (resume at {start_steps}), full to {}, zero at {}; fade now {:.3}",
+        hub.from,
+        hub.from + hub.cfg.hold_steps,
+        hub.from + hub.cfg.hold_steps + hub.cfg.fade_steps,
+        hub.fade_now()
+    );
     Ok(HUB.get_or_init(|| hub))
+}
+
+/// fade_from must be set (absolute) and not after the step this process resumes from.
+pub fn check_fade_from(cfg: &RepressCfg, start_steps: u64) -> Result<(), String> {
+    if cfg.fade_from == 0 {
+        return Err("fade_from = 0: set it to the absolute global step of the save the run starts from (0 restarts the hold on every resume)".into());
+    }
+    if start_steps > 0 && cfg.fade_from > start_steps {
+        return Err(format!("fade_from {} is after the resume step {start_steps}", cfg.fade_from));
+    }
+    Ok(())
+}
+
+/// The fade clock: the learner's global step (published after load and every update), never below the resume step.
+#[must_use]
+pub fn learner_clock(global: u64, floor: u64) -> u64 {
+    global.max(floor)
 }
 
 impl Hub {
@@ -488,6 +523,7 @@ impl Hub {
             m.pos_links, m.pos_w, m.neg_rows, m.neg_w, m.target_share(), f.pos_links, f.neg_rows
         );
     }
+    // fade_from 0 = the start checkpoint's steps (tests / tools; install() requires an absolute fade_from)
     let from = if cfg.fade_from > 0 { cfg.fade_from } else { start_steps };
     // the planner line uses one ring half (Ring splits its capacity between two streams)
     let ring = Ring::new(cfg.ring_cap.saturating_mul(2));
@@ -503,15 +539,74 @@ impl Hub {
         active: AtomicUsize::new(1),
         neg_scale,
         neg_share: [mix_log.2, mix_log.4],
+        titan_press_share: 1.0 - mix_log.0.target_share(),
         learn: Mutex::new([[0.0; 7]; 3]),
     })
     }
 }
 
-/// Collect side: `n` agent steps happened (the fade clock). No-op without a hub.
-pub fn tick(n: usize) {
-    if let Some(h) = HUB.get() {
-        h.steps.fetch_add(n as u64, Relaxed);
+/// Our own dash landings (collect side, learning cars only; Emmett item 7): resolved landings, and of them the ones where the
+/// policy pressed a dodge within heavy_ticks / window_ticks. Swapped to 0 by each report.
+static OWN: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+/// A dash = an airborne phase with a dodge, at most this long (ticks) before the landing.
+pub const DASH_AIR_TICKS: u32 = 90;
+
+/// Per-car landing tracker for one env.
+#[derive(Clone, Debug, Default)]
+pub struct OwnLandings {
+    air: Vec<u32>,
+    flipped: Vec<bool>,
+    open: Vec<Option<u32>>,
+}
+
+impl OwnLandings {
+    /// One decision step of car `i` (state after physics, the controls just chosen): returns a landing resolved this step,
+    /// Some(Some(t)) = pressed a dodge t ticks after the landing, Some(None) = left the ground / ran past `window` without.
+    pub fn step_car(&mut self, i: usize, learner: bool, on_ground: bool, dodging: bool, pressed: bool, ticks: u32, window: u32) -> Option<Option<u32>> {
+        if self.air.len() <= i {
+            self.air.resize(i + 1, 0);
+            self.flipped.resize(i + 1, false);
+            self.open.resize(i + 1, None);
+        }
+        if on_ground && learner && self.air[i] > 0 && self.flipped[i] && self.air[i] * ticks <= DASH_AIR_TICKS {
+            self.open[i] = Some(0);
+        }
+        if on_ground {
+            self.air[i] = 0;
+            self.flipped[i] = false;
+        } else {
+            self.air[i] += 1;
+            self.flipped[i] |= dodging;
+        }
+        let t = self.open[i]?;
+        let out = if on_ground && pressed {
+            Some(Some(t))
+        } else if !on_ground || t + ticks > window {
+            Some(None)
+        } else {
+            self.open[i] = Some(t + ticks);
+            return None;
+        };
+        self.open[i] = None;
+        out
+    }
+
+    /// Every car of one env step (no-op without a hub).
+    pub fn observe(&mut self, arena: &rlgymppo_utils::rocketsim::Arena, state: &rlgymppo_utils::rlgym::GameState) {
+        let Some(h) = HUB.get() else { return };
+        let opp = crate::setters::with_current_opponent(|o| o.map(|(_, t)| t.min(1)));
+        let ticks = u32::from(crate::consts::TICK_SKIP);
+        for (i, (info, c)) in state.cars.iter().enumerate() {
+            let learner = opp.is_none_or(|t| info.team as usize != t);
+            let ctl = arena.get_car_controls(i);
+            let pressed = rlgymppo::dash_macro::link_candidate(&ctl);
+            let on_ground = crate::obs::flags(c).on_ground;
+            if let Some(r) = self.step_car(i, learner, on_ground, c.is_flipping || c.has_flipped, pressed, ticks, h.cfg.window_ticks as u32) {
+                OWN[0].fetch_add(1, Relaxed);
+                OWN[1].fetch_add(u64::from(r.is_some_and(|t| t as f32 <= h.cfg.heavy_ticks)), Relaxed);
+                OWN[2].fetch_add(u64::from(r.is_some()), Relaxed);
+            }
+        }
     }
 }
 
@@ -532,9 +627,10 @@ impl Hub {
         }
     }
 
+    /// Fade at the learner's global step (`steps` = the resume step, the floor before the first publish; tests set it).
     #[must_use]
     pub fn fade_now(&self) -> f32 {
-        fade(&self.cfg, self.from, self.steps.load(Relaxed))
+        fade(&self.cfg, self.from, learner_clock(rlgymppo::cumulative_steps(), self.steps.load(Relaxed)))
     }
 
     #[must_use]
@@ -644,7 +740,18 @@ impl Hub {
             ("Repress/planner_buf".to_string(), buf as f64),
             ("Repress/planner_labels".to_string(), pushed as f64),
             ("Repress/planner_press_share".to_string(), self.pushed_press.load(Relaxed) as f64 / pushed.max(1) as f64),
+            ("Repress/titan_landing_press_share".to_string(), self.titan_press_share),
         ];
+        let own: [u64; 3] = std::array::from_fn(|k| OWN[k].swap(0, Relaxed));
+        if own[0] > 0 {
+            let n = own[0] as f64;
+            out.extend([
+                ("Repress/own_landings".to_string(), n),
+                // agreement with the Titan timing target: pressed a dodge inside the label window after our own dash landing
+                ("Repress/own_landing_agree".to_string(), own[2] as f64 / n),
+                ("Repress/own_landing_press_heavy".to_string(), own[1] as f64 / n),
+            ]);
+        }
         let (mut wce, mut mag) = (0.0, 0.0);
         for (k, s) in l.iter().enumerate() {
             if s[3] == 0.0 {
@@ -742,7 +849,9 @@ mod tests {
         assert!(land.iter().all(|r| r.press), "late rows are skipped at late_weight 0");
         // Chiefs' frame counts: <= 20 ticks 5,285, 20-32 1,004 (the asset keeps gap seconds to 1 ms, so +-a few rows)
         assert!(heavy.abs_diff(5285) <= 5 && tail.abs_diff(1004) <= 5, "{heavy} / {tail}");
-        assert!((5150..=5200).contains(&pre), "{pre}");
+        // Emmett item 4: pre rows only when the press came <= window_ticks (32) after the landing (was 5,195: 324 were past it)
+        assert_eq!(pre, 4871);
+        assert_eq!(land.len(), heavy + tail);
         assert!(rows.iter().all(|r| r.state.car == 0 && r.state.cars.len() == 2 * r.state.per_team), "Titan is blue car 0");
         let dir = rows.iter().filter(|r| r.dir_act.is_some()).count();
         assert!(dir as f32 > 0.99 * rows.len() as f32, "{dir} of {} rows have a direction", rows.len());
@@ -818,7 +927,6 @@ mod tests {
         assert_eq!(h.line_weight(LINE_TITAN, 0.01, 1.0), 0.025, "0.05 x 0.5 when the cap is loose");
         assert_eq!(h.line_weight(LINE_PLANNER, 0.01, 1.0), 0.05, "planner at the full base");
         assert!((h.line_weight(LINE_TITAN, 1.0, 0.5) - 0.0125).abs() < 1e-6, "cap 0.05 / 2 lines x 0.5 / CE 1");
-        tick(0);
         h.steps.store(1500, Relaxed);
         assert!((h.line_weight(LINE_PLANNER, 0.01, 1.0) - 0.025).abs() < 1e-6);
         h.steps.store(2000, Relaxed);
@@ -895,6 +1003,7 @@ mod tests {
         let o: Outer = toml::from_str(include_str!("../experiments/train_v2ke8_ts4.toml")).expect("parse");
         let r = o.t.repress;
         assert!(r.enabled && r.titan && r.titan_neg && r.neg_scale == 0.0 && r.neg_keep.len() == 3);
+        assert_eq!(r.fade_from, 78_131_600_000, "absolute origin: v2ke7_ts4 1797351110, the newest rev 7 gate PASS");
         assert!((r.weight, r.cap_frac, r.hold_steps, r.fade_steps) == (0.05, 0.05, 200_000_000, 800_000_000));
         assert!(!RepressCfg::default().enabled, "code default stays off");
     }
@@ -912,9 +1021,11 @@ mod tests {
         let pos = parse_titan(TITAN_CSV, &cfg()).expect("positives");
         let rows: Vec<&TitanLabel> = pos.iter().chain(&neg).collect();
         let m = TitanMix::of(rows.iter().copied());
-        assert_eq!((m.pos_links, m.neg_rows), (6612, 975), "links with a kept row (10 of 6,622 lose both rows: pre_contiguous 0 / gap past the window) / negatives");
+        // links with a row: the 6,288 that pressed <= 32 ticks after landing (a later press is no longer a pre-dodge "press now")
+        assert_eq!((m.pos_links, m.neg_rows), (6288, 975));
         let s = m.scale();
-        assert!((m.share(s) - m.target_share()).abs() < 1e-6 && (m.target_share() - 975.0 / 7587.0).abs() < 1e-9);
+        assert!((m.share(s) - m.target_share()).abs() < 1e-6 && (m.target_share() - 975.0 / 7263.0).abs() < 1e-9);
+        assert!((m.share(s) - 0.1342).abs() < 5e-5, "Emmett: about 13.42%, got {}", m.share(s));
         let fast = |l: &&TitanLabel| l.state.cars[l.state.car].phys.vel.truncate().length() >= 2100.0;
         let f = TitanMix::of(rows.iter().copied().filter(fast));
         eprintln!(
@@ -923,6 +1034,89 @@ mod tests {
             f.pos_links, f.neg_rows, rows.iter().copied().filter(fast).count(), f.share(s)
         );
         assert!(s > 1.0, "positives carry ~1.6 weight per link, so negatives scale up: {s}");
+    }
+
+    /// Emmett items 1 + 2: the fade runs on the learner's global step (never a collect-side count; no tick() left), from an
+    /// absolute fade_from; install refuses fade_from 0 or one after the resume step.
+    #[test]
+    fn fade_clock_is_the_learner_global_step() {
+        assert_eq!(learner_clock(0, 78_131_600_000), 78_131_600_000, "before the first publish: the resume step");
+        assert_eq!(learner_clock(78_200_000_000, 78_131_600_000), 78_200_000_000);
+        let c = RepressCfg { fade_from: 78_131_600_000, hold_steps: 200_000_000, fade_steps: 800_000_000, ..cfg() };
+        assert!(check_fade_from(&c, 78_131_600_000).is_ok() && check_fade_from(&c, 78_500_000_000).is_ok(), "a later resume keeps the origin");
+        assert!(check_fade_from(&RepressCfg { fade_from: 0, ..c.clone() }, 78_131_600_000).is_err(), "0 would restart the hold");
+        assert!(check_fade_from(&c, 78_000_000_000).is_err(), "origin after the resume step");
+        // a resume 300M in: still the same schedule (0.875 = 100M into the 800M fade), not a fresh hold
+        assert_eq!(fade(&c, c.fade_from, 78_431_600_000), 0.875);
+        assert_eq!(fade(&c, c.fade_from, 78_331_600_000), 1.0);
+        assert_eq!(fade(&c, c.fade_from, 79_131_600_000), 0.0);
+    }
+
+    /// Emmett item 7: rebuilt Titan landing states get their wheel contacts from the pose (one settle tick): a plain state set
+    /// reads 0 wheels (every row looked airborne); after the settle every landing row touches the floor (2-4 wheels, by its tilt).
+    #[test]
+    fn titan_rows_get_wheel_contacts_from_the_pose() {
+        rlgymppo_utils::rocketsim::init(concat!(env!("CARGO_MANIFEST_DIR"), "/../collision_meshes"), true).expect("collision meshes");
+        let rows = parse_titan(TITAN_CSV, &cfg()).expect("Titan csv");
+        let land: Vec<_> = rows.iter().filter(|r| !r.pre && r.state.per_team == 1).take(400).collect();
+        let mut env = scratch_env(1);
+        let (mut raw, mut settled, mut two) = (0, 0, 0);
+        for l in &land {
+            for (i, c) in l.state.cars.iter().enumerate() {
+                env.arena.set_car_state_full(i, *c);
+            }
+            raw += usize::from(crate::obs::flags(&env.current_state().cars[l.state.car].1).on_ground);
+            let _ = replay_obs(&mut env, &l.state);
+            let st = env.current_state();
+            let c = &st.cars[l.state.car].1;
+            settled += usize::from(crate::obs::flags(c).on_ground);
+            two += usize::from(c.wheels_with_contact().iter().filter(|w| w.is_some()).count() >= 2);
+        }
+        eprintln!("WHEELS 1v1 landing rows {}: on_ground after a state set {raw}, after the settle tick {settled} (>= 3 wheels), >= 2 wheels {two}", land.len());
+        assert_eq!(raw, 0, "a state set leaves no wheel contacts");
+        // Titan touches down tilted (replay z 26-29, up.z ~0.96, the roll-tilt touchdown): about half the landing frames are on
+        // 2 wheels (obs on_ground = >= 3 wheels: false), the rest on 3-4; every one touches the floor
+        assert_eq!(two, land.len(), "every landing row has >= 2 wheels down after the settle");
+        assert!(settled as f32 > 0.4 * land.len() as f32, "{settled} / {}", land.len());
+    }
+
+    /// Emmett item 7: own-landing agreement. A learner's dash landing opens a window; a dodge press inside it agrees, none by
+    /// window_ticks (or leaving the ground first) does not; plain-jump landings, long air phases and frozen-opponent cars are
+    /// not counted.
+    #[test]
+    fn own_landings_track_press_timing() {
+        let mut o = OwnLandings::default();
+        // (on_ground, dodging, pressed) per 4-tick step
+        let run = |o: &mut OwnLandings, learner: bool, steps: &[(bool, bool, bool)]| -> Vec<Option<u32>> {
+            steps.iter().filter_map(|&(g, d, p)| o.step_car(0, learner, g, d, p, 4, 32)).collect()
+        };
+        let dash = [(true, false, false), (false, true, false), (false, true, false), (true, false, false)];
+        // dash landing, press 2 steps (8 ticks) later
+        let mut s = dash.to_vec();
+        s.extend([(true, false, false), (true, false, true)]);
+        assert_eq!(run(&mut o, true, &s), vec![Some(8)]);
+        // dash landing, no press for 40 ticks
+        let mut s = dash.to_vec();
+        s.extend([(true, false, false); 10]);
+        assert_eq!(run(&mut o, true, &s), vec![None]);
+        // dash landing, then a plain jump off the ground: resolved as no press
+        let mut s = dash.to_vec();
+        s.extend([(true, false, false), (false, false, false)]);
+        assert_eq!(run(&mut o, true, &s), vec![None]);
+        // press on the landing step itself
+        let mut s = dash.to_vec();
+        s.pop();
+        s.push((true, false, true));
+        assert_eq!(run(&mut o, true, &s), vec![Some(0)]);
+        // not counted: no dodge in the air, 30 steps (120 ticks) of air, a frozen opponent's car
+        assert!(run(&mut o, true, &[(true, false, false), (false, false, false), (true, false, true)]).is_empty());
+        let mut long = vec![(true, false, false)];
+        long.extend([(false, true, false); 30]);
+        long.push((true, false, true));
+        assert!(run(&mut o, true, &long).is_empty());
+        let mut s = dash.to_vec();
+        s.push((true, false, true));
+        assert!(run(&mut o, false, &s).is_empty());
     }
 
     /// The fork's set CE (rlgymppo::set_distill::set_ce): -log of the set's mass, weighted over rows; top-1-in-set agreement.

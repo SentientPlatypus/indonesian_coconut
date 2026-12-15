@@ -46,14 +46,66 @@ const FIELD_X: f32 = 3800.0;
 const FIELD_Y: f32 = 4800.0;
 /// Last offense tier (T5 = Titan's low-boost standstill demos, the end target).
 pub const MAX_TIER: usize = 5;
-/// Titan's 3 low-boost standstill -> chain -> demo runs (replay-analysis/demo_drills/titan_demo_offense_qualified.csv: < 8 boost
-/// used, 5-14 links, standstill -> supersonic 1.7-2.8 s): the attacker's path_len_since_standstill (uu; the victim was moving, so
-/// dist_to_victim_at_standstill_end (361 / 426 / 6206) is not where a parked target sits) for G1-91def663 @16.98 s (2.6 s to the
-/// demo, 5 links), G2-f03b77cb @39.89 s (4.63 s, 14 links), G4-5276fce7 @82.61 s (4.37 s, 6 links).
-pub const T5_SEED_DIST: [f32; 3] = [2050.0, 7754.0, 6145.0];
-/// T5 uniform draws: U[max(1800, min seed), T5_UNIFORM_HI] (the target is parked, so the distance is the path Titan drove).
+/// One T5 seed: Titan's low-boost standstill -> chain -> demo run (replay-analysis/demo_drills/titan_demo_offense_qualified.csv;
+/// < 8 boost used, 5-14 links). `dist` = straight line from the standstill to the demo spot (uu), `bearing` = that spot off
+/// Titan's nose at the standstill (rad, None = any bearing; mirrored left / right at random), `time_s` = standstill -> demo (s).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct T5Seed {
+    pub dist: f32,
+    pub bearing: Option<f32>,
+    pub time_s: f32,
+}
+
+impl T5Seed {
+    /// Straight-line speed Titan made good (dist / time), the jittered draws' timeout scale.
+    #[must_use]
+    pub fn v_eff(&self) -> f32 {
+        self.dist / self.time_s.max(1e-3)
+    }
+}
+
+/// Chiefs' T5 seed geometry (assets/demo_drill/t5_seed_geometry.csv = replay-analysis/demo_drills/t5_seed_geometry.csv): G1-91def663
+/// @16.98 s, G2-f03b77cb @39.89 s, G4-5276fce7 @82.61 s. dist = straight_dist_ss_to_victim_at_hit (Titan's standstill spot -> the
+/// victim at the hit: 1097.5 / 6991.7 / 4983.6 uu), bearing = bearing_rel_titan_heading_deg (+160.5 / -87.9 / -154.6 deg off Titan's
+/// heading at the standstill end), time_s = titan_elapsed_s (2.601 / 4.634 / 4.366 s). Not path length, not Titan's own hit spot.
+const T5_SEEDS_CSV: &str = include_str!("../assets/demo_drill/t5_seed_geometry.csv");
+
+/// Parses Chiefs' seed geometry csv (header-matched columns).
+pub fn parse_t5_seeds(text: &str) -> Result<Vec<T5Seed>, String> {
+    let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+    let head = csv_split(lines.next().ok_or("empty T5 seed csv")?);
+    let col = |n: &str| head.iter().position(|h| h.trim() == n).ok_or(format!("T5 seed csv: no column {n}"));
+    let (d, b, t) = (col("straight_dist_ss_to_victim_at_hit")?, col("bearing_rel_titan_heading_deg")?, col("titan_elapsed_s")?);
+    lines
+        .map(|l| {
+            let f = csv_split(l);
+            let num = |i: usize| f.get(i).and_then(|x| x.trim().parse::<f32>().ok()).ok_or(format!("T5 seed csv row: {l}"));
+            Ok(T5Seed { dist: num(d)?, bearing: Some(num(b)?.to_radians()), time_s: num(t)? })
+        })
+        .collect()
+}
+
+/// The T5 seeds (parsed once; a bad bundled csv is a build bug, so it panics).
+#[must_use]
+pub fn t5_seeds() -> &'static [T5Seed] {
+    static S: OnceLock<Vec<T5Seed>> = OnceLock::new();
+    S.get_or_init(|| {
+        let s = parse_t5_seeds(T5_SEEDS_CSV).expect("assets/demo_drill/t5_seed_geometry.csv");
+        assert!(!s.is_empty() && s.iter().all(|x| x.dist > 0.0 && x.time_s > 0.0), "T5 seeds: {s:?}");
+        s
+    })
+}
+/// T5 uniform draws: U[max(T5_UNIFORM_LO_MIN, min seed), max seed] (parked target).
 pub const T5_UNIFORM_LO_MIN: f32 = 1800.0;
-pub const T5_UNIFORM_HI: f32 = 6206.0;
+
+/// One offense start: our car, the target, the distance and this draw's timeout.
+#[derive(Clone, Copy, Debug)]
+pub struct OffenseStart {
+    pub our: CarState,
+    pub target: CarState,
+    pub d: f32,
+    pub timeout: f32,
+}
 
 /// Is `label` one of the two demo drills?
 #[must_use]
@@ -185,14 +237,18 @@ pub struct DemoOffenseDrill {
     pub target_speed: [f32; 2],
     pub turn_every_s: [f32; 2],
     pub evade_dist: f32,
-    /// T5 (the end target, after T4; Emmett / Chiefs): our car at a true standstill (0 uu/s), boost `t5_boost`, timeout `t5_timeout` s;
-    /// target distance: `t5_seed_share` of draws one of [T5_SEED_DIST] x U[1 - `t5_jitter`, 1 + `t5_jitter`], the rest U over the seeds'
-    /// [max(1800, min seed), 6206]; any bearing; the target is parked (the seeds are Titan's path lengths to a moving victim, i.e. the
-    /// distance a parked target would sit at). `t5_target_moves` = true makes it behave as at T4 (drives, turns, evades).
+    /// T5 (the end target, after T4; Emmett / Chiefs): our car at a true standstill (0 uu/s), boost `t5_boost`, parked target
+    /// (`t5_target_moves` = true: as T4). `t5_seed_share` of draws take a [t5_seeds] seed: `t5_exact_share` of those at its exact
+    /// distance and bearing, timeout min(timeout_cap, `t5_time_mult` x Titan's time); the rest at dist x U[1 -+ `t5_jitter`], timeout
+    /// min(timeout_cap, max(`t5_timeout`, t5_time_mult x d / v_eff)), v_eff = the seed's dist / time. Non-seed draws: d ~
+    /// U[max(1800, min seed dist), max seed dist], any bearing, v_eff of the seed nearest in distance, same jittered timeout.
     pub t5_boost: [f32; 2],
+    /// Floor of the jittered / uniform T5 timeout (s).
     pub t5_timeout: f32,
     pub t5_seed_share: f32,
+    pub t5_exact_share: f32,
     pub t5_jitter: f32,
+    pub t5_time_mult: f32,
     pub t5_target_moves: bool,
 }
 
@@ -208,7 +264,8 @@ impl Default for DemoOffenseDrill {
             t0_bearing_deg: 45.0,
             t0_boost: [0.0, 50.0],
             t0_timeout_cap: 6.0,
-            t0_timeout_base: 2.0,
+            // Emmett item 6: T1's min(6, 3 + d / 1500) (our scripted probe needs >= 5.8 s / ~8k uu to be demo-capable from rest)
+            t0_timeout_base: 3.0,
             dist: [2000.0, 3000.0],
             boost: [0.0, 33.0],
             speed: [1000.0, 1500.0],
@@ -221,22 +278,32 @@ impl Default for DemoOffenseDrill {
             t5_boost: [0.0, 10.0],
             t5_timeout: 3.5,
             t5_seed_share: 0.5,
+            t5_exact_share: 0.5,
             t5_jitter: 0.2,
+            t5_time_mult: 1.2,
             t5_target_moves: false,
         }
     }
 }
 
 impl DemoOffenseDrill {
-    /// Episode timeout at tier `tier` for a target `d` uu away.
+    /// Episode timeout at tiers 0-4 for a target `d` uu away (T5's comes with its draw: [Self::t5_timeout_for]).
     #[must_use]
     pub fn timeout(&self, tier: usize, d: f32) -> f32 {
         if tier == 0 {
             self.t0_timeout_cap.min(self.t0_timeout_base + d / self.timeout_per_uu)
-        } else if tier >= 5 {
-            self.t5_timeout
         } else {
             self.timeout_cap.min(self.timeout_base + d / self.timeout_per_uu)
+        }
+    }
+
+    /// T5 timeout: at seed `s`'s exact distance min(cap, mult x Titan's time); otherwise min(cap, max(floor, mult x d / v_eff)).
+    #[must_use]
+    pub fn t5_timeout_for(&self, s: &T5Seed, d: f32, exact: bool) -> f32 {
+        if exact {
+            self.timeout_cap.min(self.t5_time_mult * s.time_s)
+        } else {
+            self.timeout_cap.min(self.t5_timeout.max(self.t5_time_mult * d / s.v_eff()))
         }
     }
 }
@@ -355,6 +422,19 @@ pub enum End {
     Timeout,
     /// The rollout's opponent changed mid-episode: scripting stopped.
     OppChanged,
+    /// Our car or the target was demoed by a third car (2v2 / 3v3, a parked car back early): no pay, not a tier result.
+    OtherDemo,
+    /// Defense: our car demoed the chaser (no pay).
+    CounterDemo,
+}
+
+/// Was the car at index `by` the demo's attacker? The nearest car (other than the victim) to the victim's last position.
+#[must_use]
+pub fn demoed_by(gs: &GameState, victim: usize, victim_prev: Vec3A, by: usize) -> bool {
+    (0..gs.cars.len())
+        .filter(|&i| i != victim)
+        .min_by(|&a, &b| gs.cars[a].1.phys.pos.distance(victim_prev).total_cmp(&gs.cars[b].1.phys.pos.distance(victim_prev)))
+        == Some(by)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -398,6 +478,8 @@ pub struct DemoEp {
     jump_now: bool,
     prev_demoed: Vec<bool>,
     pub prev_target: Vec3A,
+    /// Our car's position last step (who demoed it: the nearest other car).
+    pub prev_us: Vec3A,
     rng: SmallRng,
     offense: Option<DemoOffenseDrill>,
 }
@@ -478,6 +560,7 @@ impl DemoEp {
             jump_now: false,
             prev_demoed: Vec::new(),
             prev_target: Vec3A::ZERO,
+            prev_us: Vec3A::ZERO,
             rng: SmallRng::seed_from_u64(seed),
             offense: None,
         }
@@ -496,10 +579,10 @@ impl DemoEp {
         e
     }
 
-    /// An offense episode at `tier` with the target `d` uu away.
+    /// An offense episode at `tier` ending after `timeout_s` (the start's timeout).
     #[must_use]
-    pub fn offense(cfg: &DemoOffenseDrill, tier: usize, d: f32, learner: usize, scripted: usize, start_tick: u64, seed: u64) -> Self {
-        let mut e = Self::base(Mode::Offense { tier }, learner, scripted, start_tick, cfg.timeout(tier, d), seed);
+    pub fn offense(cfg: &DemoOffenseDrill, tier: usize, timeout_s: f32, learner: usize, scripted: usize, start_tick: u64, seed: u64) -> Self {
+        let mut e = Self::base(Mode::Offense { tier }, learner, scripted, start_tick, timeout_s, seed);
         e.pays = (cfg.demo_pay, cfg.speed_pay);
         e.target_speed = if tier >= 2 { range(&mut e.rng, cfg.target_speed) } else { 0.0 };
         e.next_turn_s = range(&mut e.rng, cfg.turn_every_s);
@@ -613,9 +696,17 @@ impl DemoEp {
             let el = self.elapsed(gs.tick_count);
             match self.mode {
                 Mode::Defense => {
-                    if new_l {
+                    if new_l && demoed_by(gs, self.learner, self.prev_us, self.scripted) {
                         self.bonus[self.learner] += self.pays.0;
                         self.end = Some(End::Demoed);
+                        self.end_s = el;
+                    } else if new_s && demoed_by(gs, self.scripted, self.prev_target, self.learner) {
+                        // our car demoed the chaser: the threat is over, no pay
+                        self.end = Some(End::CounterDemo);
+                        self.end_s = el;
+                    } else if new_l || new_s {
+                        // a third car demoed our car or the chaser: not the drill's result
+                        self.end = Some(End::OtherDemo);
                         self.end_s = el;
                     } else {
                         let (us, ch) = (&gs.cars[self.learner].1, &gs.cars[self.scripted].1);
@@ -632,22 +723,19 @@ impl DemoEp {
                     }
                 }
                 Mode::Offense { .. } => {
-                    if new_s {
+                    if new_s && demoed_by(gs, self.scripted, self.prev_target, self.learner) {
+                        // only our learner's demo of the target counts (pay + tier success)
                         self.end = Some(End::Demo);
                         self.end_s = el;
-                        // the demo is ours if our seeded car was the closest car to the target before the hit
-                        let hit = self.prev_target;
-                        let ours = (0..gs.cars.len())
-                            .filter(|&i| i != self.scripted)
-                            .min_by(|&a, &b| gs.cars[a].1.phys.pos.distance(hit).total_cmp(&gs.cars[b].1.phys.pos.distance(hit)))
-                            == Some(self.learner);
-                        if ours {
-                            self.bonus[self.learner] += self.pays.0 + self.pays.1 * f64::from((1.0 - el / self.timeout_s).max(0.0));
-                        }
+                        self.bonus[self.learner] += self.pays.0 + self.pays.1 * f64::from((1.0 - el / self.timeout_s).max(0.0));
+                    } else if new_s || new_l {
+                        self.end = Some(End::OtherDemo);
+                        self.end_s = el;
                     }
-                    self.prev_target = gs.cars[self.scripted].1.phys.pos;
                 }
             }
+            self.prev_target = gs.cars[self.scripted].1.phys.pos;
+            self.prev_us = gs.cars[self.learner].1.phys.pos;
             if self.end.is_none() && el >= self.timeout_s {
                 self.end = Some(End::Timeout);
                 self.end_s = el;
@@ -666,7 +754,11 @@ impl DemoEp {
     #[must_use]
     pub fn metrics(&self) -> Vec<(String, f64)> {
         let b = |x: bool| if x { 1.0 } else { 0.0 };
-        let mut m = vec![("DemoDrill/opponent changed share".to_string(), b(self.end == Some(End::OppChanged)))];
+        let mut m = vec![
+            ("DemoDrill/opponent changed share".to_string(), b(self.end == Some(End::OppChanged))),
+            ("DemoDrill/third-car demo share".to_string(), b(self.end == Some(End::OtherDemo))),
+            ("DemoDrill/counter-demo share".to_string(), b(self.end == Some(End::CounterDemo))),
+        ];
         match self.mode {
             Mode::Defense => {
                 m.push(("DemoDrill/defense demoed rate".into(), b(self.end == Some(End::Demoed))));
@@ -696,7 +788,7 @@ impl DemoEp {
     #[must_use]
     pub fn offense_outcome(&self) -> Option<(usize, bool, &DemoOffenseDrill)> {
         match (self.mode, &self.offense) {
-            (Mode::Offense { tier }, Some(cfg)) if self.end != Some(End::OppChanged) => Some((tier, self.end == Some(End::Demo), cfg)),
+            (Mode::Offense { tier }, Some(cfg)) if !matches!(self.end, Some(End::OppChanged | End::OtherDemo)) => Some((tier, self.end == Some(End::Demo), cfg)),
             _ => None,
         }
     }
@@ -806,6 +898,20 @@ fn put(arena: &mut Arena, i: usize, c: CarState) {
     arena.set_car_state_full(i, c);
     if grounded {
         arena.refresh_car_contacts(i);
+    }
+}
+
+/// Emmett item 5: in 2v2 / 3v3 every car but our learner and the scripted car sits the drill out: demoed (out of play, no
+/// collisions) with a respawn timer past the episode's timeout, under its own goal's corner. A learning teammate's actions in
+/// that time do nothing (its demo-drill pay is x0 like every term but chain_dash).
+pub fn park_others(arena: &mut Arena, learner: usize, scripted: usize, timeout_s: f32) {
+    for i in (0..arena.num_cars()).filter(|&i| i != learner && i != scripted) {
+        let mut c = CarState::DEFAULT;
+        let side = if i % 2 == 0 { -1.0 } else { 1.0 };
+        c.phys.pos = Vec3A::new(if i % 4 < 2 { -3500.0 } else { 3500.0 }, side * 4600.0, CAR_Z);
+        c.is_demoed = true;
+        c.demo_respawn_timer = timeout_s + 1.0;
+        arena.set_car_state_full(i, c);
     }
 }
 
@@ -920,38 +1026,61 @@ impl DemoDefenseDrill {
         };
         put(arena, learner, our);
         put(arena, opp, ch);
+        park_others(arena, learner, opp, self.timeout_s);
         arena.set_ball_state(ball);
         let mut ep = DemoEp::defense(self, learner, opp, arena.tick_count(), rng.random_range(0..u64::MAX));
+        ep.prev_us = our.phys.pos;
+        ep.prev_target = ch.phys.pos;
         ep.seeded = seeded;
         shared_info.start_demo_drill(ep);
     }
 }
 
 impl DemoOffenseDrill {
-    /// (our car, target, distance) for `tier`.
+    /// T5 draw: (distance, fixed bearing (None = any), timeout).
     #[must_use]
-    pub fn start(&self, rng: &mut SmallRng, tier: usize) -> (CarState, CarState, f32) {
-        let pi = std::f32::consts::PI;
-        let (dr, bearing, boost) = match tier {
-            0 => (self.t0_dist, self.t0_bearing_deg.to_radians(), self.t0_boost),
-            5.. => {
-                let lo = T5_SEED_DIST.iter().fold(f32::MAX, |l, &d| l.min(d)).max(T5_UNIFORM_LO_MIN);
-                let hi = T5_UNIFORM_HI;
-                let d = if rng.random_range(0.0f32..1.0) < self.t5_seed_share {
-                    T5_SEED_DIST[rng.random_range(0..T5_SEED_DIST.len())] * (1.0 + rng.random_range(-1.0f32..1.0) * self.t5_jitter)
-                } else {
-                    rng.random_range(lo..hi)
-                };
-                ([d, d], pi, self.t5_boost)
+    pub fn t5_draw(&self, rng: &mut SmallRng) -> (f32, Option<f32>, f32) {
+        let seeds = t5_seeds();
+        if rng.random_range(0.0f32..1.0) < self.t5_seed_share {
+            let s = seeds[rng.random_range(0..seeds.len())];
+            if rng.random_range(0.0f32..1.0) < self.t5_exact_share {
+                return (s.dist, s.bearing, self.t5_timeout_for(&s, s.dist, true));
             }
-            _ => (self.dist, pi, self.boost),
+            let d = s.dist * (1.0 + rng.random_range(-1.0f32..1.0) * self.t5_jitter);
+            return (d, s.bearing, self.t5_timeout_for(&s, d, false));
+        }
+        let lo = seeds.iter().fold(f32::MAX, |l, s| l.min(s.dist)).max(T5_UNIFORM_LO_MIN);
+        let hi = seeds.iter().fold(lo, |h, s| h.max(s.dist));
+        let d = if hi > lo { rng.random_range(lo..hi) } else { lo };
+        let near = seeds.iter().min_by(|a, b| (a.dist - d).abs().total_cmp(&(b.dist - d).abs())).copied().unwrap_or(seeds[0]);
+        (d, None, self.t5_timeout_for(&near, d, false))
+    }
+
+    /// Our car, the target, the distance and the timeout for `tier`.
+    #[must_use]
+    pub fn start(&self, rng: &mut SmallRng, tier: usize) -> OffenseStart {
+        let pi = std::f32::consts::PI;
+        // (distance range, bearing spread, fixed bearing, boost, T5 timeout)
+        let (dr, bearing, fixed, boost, t5) = match tier {
+            0 => (self.t0_dist, self.t0_bearing_deg.to_radians(), None, self.t0_boost, None),
+            5.. => {
+                let (d, b, t) = self.t5_draw(rng);
+                ([d, d], pi, b, self.t5_boost, Some(t))
+            }
+            _ => (self.dist, pi, None, self.boost, None),
         };
         let mut best = (Vec3A::ZERO, 0.0, Vec3A::ZERO, 0.0);
         for _ in 0..64 {
             let us = Vec3A::new(rng.random_range(-3000.0f32..3000.0), rng.random_range(-4000.0f32..4000.0), CAR_Z);
             let face = rng.random_range(-pi..pi);
             let d = range(rng, dr);
-            let tp = us + unit_yaw(face + rng.random_range(-1.0f32..1.0) * bearing) * d;
+            // a seed's bearing, mirrored left / right at random
+            let off = match fixed {
+                Some(b) if rng.random_range(0..2) == 0 => b,
+                Some(b) => -b,
+                None => rng.random_range(-1.0f32..1.0) * bearing,
+            };
+            let tp = us + unit_yaw(face + off) * d;
             best = (us, face, tp, d);
             if in_field(tp) {
                 break;
@@ -970,7 +1099,8 @@ impl DemoOffenseDrill {
         let parked = tier < 2 || (tier >= 5 && !self.t5_target_moves);
         let speed = if parked { 0.0 } else { range(rng, self.target_speed) };
         let target = grounded_car(clamp_field(tp), unit_yaw(rng.random_range(-pi..pi)), speed, 0.0);
-        (our, target, d)
+        let timeout = t5.unwrap_or_else(|| self.timeout(tier, d));
+        OffenseStart { our, target, d, timeout }
     }
 }
 
@@ -991,13 +1121,15 @@ impl DemoOffenseDrill {
         let learner = 1 - opp;
         let tier = offense_tier();
         let mut rng = SmallRng::seed_from_u64(shared_info.rng().random_range(0..u64::MAX));
-        let (our, target, d) = self.start(&mut rng, tier);
+        let OffenseStart { our, target, timeout, .. } = self.start(&mut rng, tier);
         let ball = far_ball(our.phys.pos, target.phys.pos);
         put(arena, learner, our);
         put(arena, opp, target);
+        park_others(arena, learner, opp, timeout);
         arena.set_ball_state(ball);
-        let mut ep = DemoEp::offense(self, tier, d, learner, opp, arena.tick_count(), rng.random_range(0..u64::MAX));
+        let mut ep = DemoEp::offense(self, tier, timeout, learner, opp, arena.tick_count(), rng.random_range(0..u64::MAX));
         ep.prev_target = target.phys.pos;
+        ep.prev_us = our.phys.pos;
         shared_info.start_demo_drill(ep);
     }
 }
@@ -1119,7 +1251,7 @@ mod tests {
         for tier in 0..=MAX_TIER {
             let mut inside = 0;
             for _ in 0..1000 {
-                let (our, t, d) = cfg.start(&mut rng, tier);
+                let OffenseStart { our, target: t, d, timeout } = cfg.start(&mut rng, tier);
                 assert!(our.is_on_ground());
                 let gap = (t.phys.pos - our.phys.pos).truncate().length();
                 if tier == 0 {
@@ -1128,24 +1260,25 @@ mod tests {
                         let b = heading_err(our.phys.rot_mat.x_axis, t.phys.pos - our.phys.pos);
                         assert!(b.abs() <= 45.0f32.to_radians() + 1e-3, "bearing {b}");
                     }
-                    assert!((cfg.timeout(0, d) - (2.0 + d / 1500.0).min(6.0)).abs() < 1e-5);
+                    // item 6: T0 uses T1's min(6, 3 + d / 1500)
+                    assert!((timeout - (3.0 + d / 1500.0).min(6.0)).abs() < 1e-5);
                 } else if tier == 5 {
-                    let near_seed = T5_SEED_DIST.iter().any(|&s| (d / s - 1.0).abs() <= 0.2 + 1e-4);
-                    assert!(near_seed || (2050.0..=6206.0).contains(&d), "T5 distance {d}");
-                    assert!(d >= 2050.0 * 0.8 - 1e-2, "T5 never closer than the shortest seed - 20%: {d}");
-                    assert!(our.phys.vel.length() == 0.0 && our.boost <= 10.0 && cfg.timeout(5, d) == 3.5);
+                    let near_seed = t5_seeds().iter().any(|s| (d / s.dist - 1.0).abs() <= 0.2 + 1e-4);
+                    assert!(near_seed || (1800.0..=6991.7).contains(&d), "T5 distance {d}");
+                    assert!(our.phys.vel.length() == 0.0 && our.boost <= 10.0);
+                    assert!((3.1..=6.0 + 1e-5).contains(&timeout), "T5 timeout {timeout}");
                 } else {
                     assert!((2000.0..=3000.0).contains(&d) && our.boost <= 33.0);
                     let v = our.phys.vel.length();
                     assert!((1000.0 - 1e-2..=1500.0 + 1e-2).contains(&v) && our.phys.vel.dot(our.phys.rot_mat.x_axis) > 0.99 * v, "forward {v}");
-                    assert!((cfg.timeout(tier, d) - (3.0 + d / 1500.0).min(6.0)).abs() < 1e-5);
+                    assert!((timeout - (3.0 + d / 1500.0).min(6.0)).abs() < 1e-5);
                 }
                 inside += usize::from((gap - d).abs() < 1.0);
                 let ts = t.phys.vel.length();
                 if tier < 2 || tier == 5 { assert_eq!(ts, 0.0) } else { assert!((600.0 - 1e-2..=1400.0 + 1e-2).contains(&ts)) }
                 assert!(in_field(t.phys.pos));
             }
-            // T5's longest seed (7754 x 1.2 = 9.3k uu) does not always fit after 64 placement tries: clamped (closer) ~2-3%
+            // T5's longest seed (6992 x 1.2 = 8.4k uu) does not always fit after 64 placement tries: clamped (closer) ~2-3%
             assert!(inside > if tier == 5 { 950 } else { 990 }, "tier {tier}: {inside}/1000 targets unclamped");
         }
     }
@@ -1235,8 +1368,8 @@ mod tests {
         assert_eq!(q.end, Some(End::Timeout), "3.5 s");
         // offense
         let cfg = DemoOffenseDrill::default();
-        let mut o = DemoEp::offense(&cfg, 0, 1500.0, 0, 1, 0, 2);
-        assert!((o.timeout_s - 3.0).abs() < 1e-6);
+        let mut o = DemoEp::offense(&cfg, 0, cfg.timeout(0, 1500.0), 0, 1, 0, 2);
+        assert!((o.timeout_s - 4.0).abs() < 1e-6, "T0: min(6, 3 + 1500 / 1500)");
         let mut t = base.clone();
         t.cars[0].1.phys.pos = Vec3A::new(0.0, 0.0, 17.0);
         t.cars[1].1.phys.pos = Vec3A::new(100.0, 0.0, 17.0);
@@ -1247,13 +1380,137 @@ mod tests {
         t.tick_count = 184;
         t.cars[1].1.is_demoed = true;
         o.update(&t);
-        let want = 150.0 + 100.0 * f64::from(1.0 - (184.0f32 / 120.0) / 3.0);
+        let want = 150.0 + 100.0 * f64::from(1.0 - (184.0f32 / 120.0) / 4.0);
         assert!((o.bonus[0] - want).abs() < 1e-3, "{} vs {want}", o.bonus[0]);
         assert_eq!(o.end, Some(End::Demo));
         t.tick_count = 188;
         o.update(&t);
         assert_eq!(o.bonus[0], 0.0);
         assert_eq!(o.offense_outcome().map(|x| (x.0, x.1)), Some((0, true)));
+    }
+
+    /// Steering: T5 timeouts. A draw at a seed's exact distance: min(6, 1.2 x Titan's time) (G1 / G2 / G4: 3.12 / 5.56 / 5.24 s);
+    /// a jittered draw: min(6, max(3.5, 1.2 x d / v_eff)), v_eff = straight dist / time; uniform draws use the nearest seed's v_eff.
+    #[test]
+    fn t5_timeouts_exact_and_jittered() {
+        let cfg = DemoOffenseDrill::default();
+        let want = [3.1212f32, 5.5608, 5.2392];
+        for (s, w) in t5_seeds().iter().zip(want) {
+            assert!((cfg.t5_timeout_for(s, s.dist, true) - w).abs() < 1e-3, "exact {s:?}");
+        }
+        let g1 = t5_seeds()[0];
+        // G1 v_eff = 1097.5 / 2.601 = 422 uu/s: 1.2 x 1100 / 422 = 3.13 -> floor 3.5; 1.2 x 1239 / 422 = 3.52
+        assert!((cfg.t5_timeout_for(&g1, 1100.0, false) - 3.5).abs() < 1e-5);
+        assert!((cfg.t5_timeout_for(&g1, 1239.0, false) - 1.2 * 1239.0 / g1.v_eff()).abs() < 1e-4);
+        // exact G1 is under the 3.5 floor (the floor is for jittered draws only)
+        assert!(cfg.t5_timeout_for(&g1, g1.dist, true) < 3.5);
+        let g2 = t5_seeds()[1];
+        assert!((cfg.t5_timeout_for(&g2, g2.dist * 1.2, false) - 6.0).abs() < 1e-5, "capped at 6");
+        // draws: exact ones hit a seed distance with its exact timeout, others follow the jittered rule
+        let mut rng = SmallRng::seed_from_u64(9);
+        let (mut exact, mut other) = (0, 0);
+        for _ in 0..4000 {
+            let (d, _, t) = cfg.t5_draw(&mut rng);
+            if let Some(s) = t5_seeds().iter().find(|s| s.dist == d) {
+                exact += 1;
+                assert!((t - cfg.t5_timeout_for(s, d, true)).abs() < 1e-6);
+            } else {
+                other += 1;
+                let near = t5_seeds().iter().map(|s| (s, cfg.t5_timeout_for(s, d, false))).any(|(_, w)| (t - w).abs() < 1e-5);
+                assert!(near && (3.5..=6.0).contains(&t), "jittered / uniform {d} -> {t}");
+            }
+        }
+        // seed share 0.5 x exact share 0.5 = 25% exact draws
+        assert!((800..1200).contains(&exact) && other > 2500, "{exact} / {other}");
+    }
+
+    /// Chiefs' seed geometry: the three T5 seeds as in t5_seed_geometry.csv (straight line to the victim at the hit, bearing off
+    /// Titan's standstill heading, elapsed time; straight-line speeds 422 / 1509 / 1142 uu/s), and an exact draw puts the target at
+    /// that distance and +- that bearing off our nose.
+    #[test]
+    fn t5_seeds_match_chiefs_csv() {
+        let s = t5_seeds();
+        let want = [(1097.5f32, 160.5f32, 2.601f32, 422.0f32), (6991.7, -87.9, 4.634, 1508.6), (4983.6, -154.6, 4.366, 1141.5)];
+        assert_eq!(s.len(), 3);
+        for (x, (d, b, t, v)) in s.iter().zip(want) {
+            assert!((x.dist - d).abs() < 0.05 && (x.bearing.unwrap().to_degrees() - b).abs() < 1e-3 && (x.time_s - t).abs() < 1e-4, "{x:?}");
+            assert!((x.v_eff() - v).abs() < 1.0, "straight-line speed {} vs {v}", x.v_eff());
+        }
+        let cfg = DemoOffenseDrill { t5_seed_share: 1.0, t5_exact_share: 1.0, ..DemoOffenseDrill::default() };
+        let mut rng = SmallRng::seed_from_u64(11);
+        let mut checked = 0;
+        for _ in 0..300 {
+            let st = cfg.start(&mut rng, 5);
+            let gap = (st.target.phys.pos - st.our.phys.pos).truncate().length();
+            if (gap - st.d).abs() > 1.0 {
+                continue; // clamped into the field
+            }
+            let seed = s.iter().find(|x| x.dist == st.d).expect("exact draw = a seed distance");
+            let b = heading_err(st.our.phys.rot_mat.x_axis, st.target.phys.pos - st.our.phys.pos).abs();
+            assert!((b - seed.bearing.unwrap().abs()).abs() < 1e-3, "bearing {} vs {:?}", b.to_degrees(), seed);
+            assert!((st.timeout - cfg.t5_timeout_for(seed, st.d, true)).abs() < 1e-6);
+            checked += 1;
+        }
+        assert!(checked > 200, "{checked}");
+    }
+
+    /// Emmett item 5: in 2v2 the two extra cars sit the drill out (demoed past the timeout), and only the scripted car's demo of our
+    /// car (defense) / our car's demo of the target (offense) counts; a third car's demo ends it unpaid and is not a tier result.
+    #[test]
+    fn third_cars_parked_and_their_demos_do_not_count() {
+        init(concat!(env!("CARGO_MANIFEST_DIR"), "/../collision_meshes"), true).expect("collision meshes");
+        let mut a = Arena::new(GameMode::Soccar);
+        for t in [Team::Blue, Team::Orange, Team::Blue, Team::Orange] {
+            a.add_car(t, CarBodyConfig::OCTANE);
+        }
+        a.reset_to_random_kickoff(Some(1));
+        park_others(&mut a, 0, 1, 3.5);
+        for _ in 0..(4 * 120) {
+            a.step_tick();
+        }
+        let s = gs(&a);
+        assert!((2..4).all(|i| s.cars[i].1.is_demoed), "still out after 4 s (> 3.5 s timeout)");
+        assert!(!s.cars[0].1.is_demoed && !s.cars[1].1.is_demoed);
+        // defense: car 3 (not the chaser, car 1) is the nearest to our car when it is demoed -> OtherDemo, no -120
+        let mut base = gs(&a);
+        for (i, x) in [(0, 0.0f32), (1, 3000.0), (2, -3000.0), (3, 150.0)] {
+            base.cars[i].1.phys.pos = Vec3A::new(x, 0.0, 17.0);
+            base.cars[i].1.is_demoed = false;
+            base.cars[i].1.demo_respawn_timer = 0.0;
+        }
+        let mut ep = DemoEp::defense(&DemoDefenseDrill::default(), 0, 1, 0, 1);
+        let mut s = base.clone();
+        s.tick_count = 4;
+        ep.update(&s);
+        s.tick_count = 8;
+        s.cars[0].1.is_demoed = true;
+        ep.update(&s);
+        assert_eq!((ep.bonus[0], ep.end), (0.0, Some(End::OtherDemo)));
+        // ... and the chaser at 150 uu demoing it -> -120
+        let mut ep = DemoEp::defense(&DemoDefenseDrill::default(), 0, 1, 0, 1);
+        let mut s = base.clone();
+        s.cars[1].1.phys.pos = Vec3A::new(-150.0, 0.0, 17.0);
+        s.cars[3].1.phys.pos = Vec3A::new(2000.0, 0.0, 17.0);
+        s.tick_count = 4;
+        ep.update(&s);
+        s.tick_count = 8;
+        s.cars[0].1.is_demoed = true;
+        ep.update(&s);
+        assert_eq!((ep.bonus[0], ep.end), (-120.0, Some(End::Demoed)));
+        // offense: the target (car 1) demoed by our teammate (car 2) next to it -> OtherDemo, no pay, no tier result
+        let cfg = DemoOffenseDrill::default();
+        let mut o = DemoEp::offense(&cfg, 0, 4.0, 0, 1, 0, 2);
+        let mut t = base.clone();
+        t.cars[0].1.phys.pos = Vec3A::new(-2000.0, 0.0, 17.0);
+        t.cars[1].1.phys.pos = Vec3A::new(500.0, 0.0, 17.0);
+        t.cars[2].1.phys.pos = Vec3A::new(400.0, 0.0, 17.0);
+        t.tick_count = 4;
+        o.update(&t);
+        t.tick_count = 8;
+        t.cars[1].1.is_demoed = true;
+        o.update(&t);
+        assert_eq!((o.bonus[0], o.end), (0.0, Some(End::OtherDemo)));
+        assert!(o.offense_outcome().is_none(), "not counted for the tier");
     }
 
     /// Self-play fallback: without a frozen opponent the setters start no drill (a plain kickoff); with one, the scripted car is the
@@ -1440,6 +1697,19 @@ mod probe {
     }
 
     /// Emmett's T1+ starts: driving 1000-1500 uu/s on 0-33 boost. Run: `cargo test --lib demo_drill::probe -- --ignored --nocapture`.
+    /// Emmett's item 6: T0's real starts (standstill, boost 0 / 25 / 50): time and distance to demo-capable, vs T0's 1000-2000 uu
+    /// targets and min(6, 2 + d / 1500) = 2.67-3.33 s timeouts.
+    #[test]
+    #[ignore = "probe: prints numbers"]
+    fn t0_standstill_starts() {
+        for boost in [0.0f32, 25.0, 50.0] {
+            for (name, flips) in [("throttle+boost", false), ("flips", true)] {
+                let (ss, demo, d) = run_from(0.0, boost, flips, 0.0);
+                eprintln!("PROBE T0 boost {boost:>4}: {name:<15} supersonic {ss:?} s, demo-capable {demo:?} s, at {d:.0} uu");
+            }
+        }
+    }
+
     #[test]
     #[ignore = "probe: prints time-to-supersonic numbers"]
     fn time_to_supersonic_from_speed() {

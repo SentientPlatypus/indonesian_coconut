@@ -1,12 +1,15 @@
-# V2k-e rev 8 (TS4; STAGED, not launched: needs Gene's yes) = train_v2ke_ts4.toml (rev 7 as live) with:
+# V2k-e rev 8 (TS4; Gene approved build + launch; team code review before the start) = train_v2ke_ts4.toml (rev 7 as live) with:
 #  - rewards v2ke8_ts4.toml (drill slice 0.10 -> 0.125, equal demo pay +120 / -120, demo drills pay chain_dash + their drill pay only).
 #  - two demo drills inside the drill slice only (src/demo_drill.rs; normal games never draw them, self-play rollouts never draw them):
 #    demo_defense_drill (scripted chaser on the frozen opponent's car vs our car; half Chiefs' Galactus demo seeds with his variance,
-#    half synthetic; 3.5 s; -120 when demoed, +30 once for surviving a real threat window) and demo_offense_drill (our car from rest vs a
-#    scripted target, tiers T0-T5 (T5 = the end target: standstill, boost 0-10, 3.5 s, Titan low-boost seeds) promoted at >= 50% / demoted < 20% over the last 1000 episodes; +150 + 100 (1 - t / T) on the demo).
+#    half synthetic; 3.5 s; -120 when demoed by the chaser, +30 once for surviving a real threat window) and demo_offense_drill (our car vs
+#    a scripted target: T0 standstill near targets, T1-T4 rolling 1000-1500 uu/s starts, T5 = the end target: standstill, boost 0-10,
+#    Titan's 3 low-boost demo seeds; promoted at >= 50% / demoted < 20% over the last 1000 episodes; +150 + 100 (1 - t / T) on the demo).
+#    In 2v2 / 3v3 the other cars sit the drill out (demoed past the timeout); only the chaser's / our car's demos count.
 #    In a slice game the link drill weighs 1 and each demo drill its weight here (0.125): vs a frozen opponent link 0.8 / defense 0.1 /
 #    offense 0.1 of the slice's episodes (link ~0.10 of all games, as rev 7); in self-play the slice is link-drill only.
-#  - every demo-drill end (demo, timeout, opponent change) is a truncation (bootstraps V(next)); goals stay terminal.
+#  - every demo-drill end (demo, timeout, opponent change, third-car demo) is a truncation (bootstraps V(next)); goals stay terminal.
+#  - [repress] Titan re-press timing term on (see its block).
 # V2k-e (TS4, from the V2k-c checkpoint V2k-d started from, v2kc_ts4/checkpoints/1797221072 (76,763.9M) incl. optimizer states; Emmett's
 # restart spec 2026-12-14; STAGED, Gene has not approved the restart) = train_v2kd_ts4.toml with:
 #  - rewards v2ke_ts4.toml (dodge-only link base 2.5 (v2kc_dodge_link_mult), ramp 1 + 0.25 (k-1) capped 2x, links paid only on dv_xy >= 200,
@@ -278,7 +281,7 @@ t0_dist = [1000.0, 2000.0]
 t0_bearing_deg = 45.0
 t0_boost = [0.0, 50.0]  # Emmett's review: T0 = standstill, boost U[0, 50] (was 0-33)
 t0_timeout_cap = 6.0
-t0_timeout_base = 2.0
+t0_timeout_base = 3.0  # Emmett item 6: T1's min(6, 3 + d / 1500); our scripted probe from rest needs >= 5.8 s / ~8k uu to be demo-capable at boost 0-50
 dist = [2000.0, 3000.0]
 boost = [0.0, 33.0]     # Emmett's review: T1+ boost U[0, 33] (was 0-10)
 speed = [1000.0, 1500.0]  # Emmett's review: T1+ our car starts driving forward at 1000-1500 uu/s (was standstill)
@@ -289,10 +292,14 @@ target_speed = [600.0, 1400.0]
 turn_every_s = [0.5, 1.2]
 evade_dist = 500.0
 t5_boost = [0.0, 10.0]  # T5 (final tier): true standstill, boost U[0, 10]
-t5_timeout = 3.5        # Titan hit supersonic in 1.7-2.8 s on < 8 boost with 5-14 links; our ~6 s probe is scripted chaining, not physics
-t5_seed_share = 0.5     # half the T5 starts = Titan's path length from the standstill in his 3 low-boost demos (2050 / 7754 / 6145 uu) x (1 +- 0.2), half U[2050, 6206]
-t5_jitter = 0.2
-t5_target_moves = false  # T5 target parked (the seeds are path lengths, i.e. where a parked target would sit)
+# T5 seeds: assets/demo_drill/t5_seed_geometry.csv (Chiefs): straight line from Titan's standstill spot to the victim at the hit
+# 1097.5 / 6991.7 / 4983.6 uu, bearing off Titan's standstill heading +160.5 / -87.9 / -154.6 deg (mirrored at random), 2.60 / 4.63 / 4.37 s.
+t5_seed_share = 0.5     # half the T5 starts take a seed ...
+t5_exact_share = 0.5    # ... half of those at its exact distance + bearing: timeout min(6, 1.2 x Titan's time) = 3.12 / 5.56 / 5.24 s
+t5_jitter = 0.2         # ... the rest at dist x (1 +- 0.2): timeout min(6, max(3.5, 1.2 d / v)), v = 422 / 1509 / 1142 uu/s straight-line speed
+t5_time_mult = 1.2
+t5_timeout = 3.5        # floor of the jittered / uniform timeouts; non-seed draws U[1800, 6992] uu, any bearing, nearest seed's v
+t5_target_moves = false # T5 target parked at the seed spot (the simpler option)
 
 # V2g Galactus defence drills (frozen-opponent rollouts only). musty: Chiefs' -1.0 / -1.5 s seeds (V2e#5 excluded),
 # spots 30 / 40 / 30 actual / ready / failure (defaults). double_tap: true double taps half the draws, reads off our
@@ -376,11 +383,14 @@ checkpoint = "__RUN__/opponents/TM13"
 weight = 0.30
 
 # V2k-e rev 8 Titan re-press imitation term (src/repress.rs, README "rev 8 re-press"; Emmett's conditions, team 2026-12-15).
-# OFF here (enabled = false): switching it on is a separate go. A target-set CE next to PPO that acts only on the
+# ON here (enabled = true; Gene approved the build, code default off). The planner line stays OFF this run (no [distill] block),
+# so the term teaches press TIMING only (titan_timing line). A target-set CE next to PPO that acts only on the
 # dodge-or-not press after a dash landing:
 #  - titan_timing line: 6,622 Titan links (assets/repress/titan_landing_labels.csv) -> landing state (+ the pre-dodge floor
 #    frame) rebuilt in a CPU arena at start, our obs of the Titan car, label "press now" = the dodge SET (no direction).
-#    Row weight 1 for a next dodge <= 20 ticks after landing (79.8% of links), 0.5 to 32 ticks (15.2%), later (5.0%) skipped.
+#    Row weight 1 for a next dodge <= 20 ticks after landing (79.8% of links), 0.5 to 32 ticks (15.2%), later (5.0%) skipped
+#    (pre-dodge rows too: 4,871 kept). Plus 975 Titan "don't press" landings (negatives), scaled to their landing share (13.42%).
+#    Each rebuilt state gets one settle tick so its wheel contacts come from the pose.
 #  - planner line: V2i stream A chain_search labels on our own armed landings (needs [distill] on, see below); a press
 #    label is the exact action (timing + direction), a no-press label is the no-dodge set.
 #  - titan_dir line: titan_dir_weight x a singleton CE on Titan's torque-class direction (noisy: 61.5% agreement); 0 = off.
@@ -403,7 +413,7 @@ weight = 0.30
 enabled = true  # Gene approved the build (Emmett review 2026-12-15); code default stays off
 weight = 0.05
 cap_frac = 0.05
-fade_from = 0
+fade_from = 78131600000  # absolute: v2ke7_ts4 checkpoint 1797351110 (78,131.6M), the newest rev 7 gate PASS (2026-12-15 11:40 AM ET), the save rev 8 starts from; hold to 78,331.6M, zero at 79,131.6M
 hold_steps = 200000000
 fade_steps = 800000000
 titan = true
@@ -418,7 +428,7 @@ titan_dir_weight = 0.0
 titan_neg = true    # bundled Chiefs negatives (assets/repress/titan_landing_negatives.csv)
 neg_keep = ["jump_aerial", "drove_ge_0.6s", "dodge_after_0.6s"]  # 567 + 363 + 45 = 975; drops resets / kickoffs, demos, flips / wavedashes
 neg_weight = 1.0
-neg_scale = 0.0     # 0 = computed at load: negative weight share = 975 / (6,612 links + 975) = 12.85% (scale ~1.66 on all-mode rows)
+neg_scale = 0.0     # 0 = computed at load: negative weight share = 975 / (6,288 links + 975) = 13.42% (scale ~1.69 on all-mode rows)
 titan_weight = 1.0  # line factor with negatives loaded
 titan_weight_pos_only = 0.5  # line factor if no negatives load (planner line carries it)
 planner_batch = 256
