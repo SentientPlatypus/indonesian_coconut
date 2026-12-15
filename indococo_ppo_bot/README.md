@@ -453,8 +453,12 @@ Files: `src/demo_drill.rs` (new), `experiments/v2ke8_ts4.toml` (rewards: `extend
   target stationary 1000-2000 uu within +-45 deg of our nose, boost U[0, 50], timeout min(6, 2 + d / 1500). T1-T4: our car starts driving forward at
   U[1000, 1500] uu/s, boost U[0, 33]; T1 target stationary 2000-3000 uu any bearing; T2 drives straight 600-1400 uu/s; T3 + random steer every
   0.5-1.2 s; T4 + a jump when we are within 500 uu. **T5 (final tier, the end target)**: our car at a true standstill, boost U[0, 10], timeout 3.5 s,
-  stationary target any bearing; distance: `t5_seed_share` (0.5) of starts = one of Titan's 3 low-boost standstill demos
-  (`titan_demo_offense_qualified.csv`: 361 / 426 / 6206 uu, `T5_SEED_DIST`) x (1 +- `t5_jitter` 0.2), the rest U[361, 6206]. Titan reached supersonic
+  parked target any bearing (`t5_target_moves` false; true = T4 behavior); distance: `t5_seed_share` (0.5) of starts = the attacker's
+  `path_len_since_standstill` in Titan's 3 low-boost standstill demos (`titan_demo_offense_qualified.csv` G1-91def663 @16.98 s 2050 uu,
+  G2-f03b77cb @39.89 s 7754 uu, G4-5276fce7 @82.61 s 6145 uu; `T5_SEED_DIST`) x (1 +- `t5_jitter` 0.2), the rest U[max(1800, 2050), 6206].
+  (`dist_to_victim_at_standstill_end` 361 / 426 / 6206 was the first seed set; the victims were moving at 1577-2299 uu/s, so it is not
+  where a parked target sits.) ~2-3% of starts (long G2 seeds, up to 9.3k uu) do not fit in the field and are clamped closer. Titan took
+  2.6 / 4.63 / 4.37 s from the standstill to the demo, longer than the 3.5 s timeout for the G2 / G4 seeds. Titan reached supersonic
   in 1.7-2.8 s on < 8 boost with 5-14 links, so the probe's ~6 s from rest below is our scripted forward-flip chaining, not physics; it is not a ceiling
   and T5 keeps 3.5 s. T1-T4 timeout min(6, 3 + d / 1500) (spec min(4, 1.5 + d / 1500) "unless the probe says otherwise", see the probe
   below). Moving targets steer back to the center near a wall. Ball far and static. Pay +150 + 100 (1 - t / T) once to our car if it was the closest car to the target

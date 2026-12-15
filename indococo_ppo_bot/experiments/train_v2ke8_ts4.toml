@@ -290,8 +290,9 @@ turn_every_s = [0.5, 1.2]
 evade_dist = 500.0
 t5_boost = [0.0, 10.0]  # T5 (final tier): true standstill, boost U[0, 10]
 t5_timeout = 3.5        # Titan hit supersonic in 1.7-2.8 s on < 8 boost with 5-14 links; our ~6 s probe is scripted chaining, not physics
-t5_seed_share = 0.5     # half the T5 starts = Titan's 3 low-boost standstill demos (361 / 426 / 6206 uu) x (1 +- 0.2), half U[361, 6206]
+t5_seed_share = 0.5     # half the T5 starts = Titan's path length from the standstill in his 3 low-boost demos (2050 / 7754 / 6145 uu) x (1 +- 0.2), half U[2050, 6206]
 t5_jitter = 0.2
+t5_target_moves = false  # T5 target parked (the seeds are path lengths, i.e. where a parked target would sit)
 
 # V2g Galactus defence drills (frozen-opponent rollouts only). musty: Chiefs' -1.0 / -1.5 s seeds (V2e#5 excluded),
 # spots 30 / 40 / 30 actual / ready / failure (defaults). double_tap: true double taps half the draws, reads off our
