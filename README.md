@@ -43,8 +43,8 @@ ST25's side-view height profile vs Galactus and Ripple v1.1, with time spent in 
 | Path | What it is |
 |---|---|
 | [`indococo_ppo_bot/`](indococo_ppo_bot/README.md) | The Rust bot: rewards (one module each, with parity tests against Python), obs/actions, the trainer (`train`, `import`, `export`, `record`) and the RLBot client. **Start here.** |
-| `rlbot_indococo_ppo_ts4_v2ke16/` | RLBot v5 test pack for the latest TS4 (30 Hz) policy: V2k-e rev 16 checkpoint `1797778841` (86,439.8M, `weights/v2ke16_ts4_86440M.bpk`; 1v1-only, hold 0.50, ramp 0.5/6.0, share cap 0.14, 30 Hz playback kickoff drill). Bot name "Indonesian Coconut (V2k-e r16 TS4 86.4B)". |
-| [`checkpoints_to_test/`](checkpoints_to_test/README.md) | Candidate policies as `<name>.bpk` (`adb_832M.bpk`, `430M.bpk`) with results. To test one, copy the `.bpk` into `rlbot_indococo_ppo/weights/` and restart the bot (no flags; the newest file in that folder is the one that runs). |
+| `rlbot_indococo_ppo_ts4_v2ke16/` | RLBot v5 test pack for the latest TS4 (30 Hz) policy: final V2k-e rev 16 checkpoint `1797781826` (86,536.4M, `weights/v2ke16_ts4_86536M.bpk`; 1v1-only, hold 0.50, ramp 0.5/6.0, share cap 0.14, 30 Hz playback kickoff drill). Bot name "Indonesian Coconut (V2k-e r16 TS4 86.5B)". |
+| [`checkpoints_to_test/`](checkpoints_to_test/README.md) | Candidate policies as `<name>.bpk` (`adb_832M.bpk`, `430M.bpk`) with results. To test one, copy the `.bpk` into `rlbot_indococo_ppo_ts4_v2ke16/weights/` and restart the bot (no flags; the newest file in that folder is the one that runs). |
 | [`docs/experiments/`](docs/experiments/REPORT.md) | Research report of every training experiment (R0–R3), with figures, data extracts and `make_figures.py`. |
 | [`SPS.md`](SPS.md), [`tools/bench_sps/`](tools/bench_sps/README.md) | One-command trainer speed bench (steps/s) for any Linux/WSL2 machine: builds `indococo-train`, runs the TM14 team config in self-play, appends a row to `results.csv` so machines compare. |
 | `collision_meshes/` | RocketSim soccar meshes. The trainer loads them from the repo root; the RLBot binary embeds them. |

@@ -1,16 +1,16 @@
 #:schema https://rlbot.org/schemas/agent.json
 [settings]
-name = "Indonesian Coconut (V2k-e r16 TS4 86.4B)"
+name = "Indonesian Coconut (V2k-e r16 TS4 86.5B)"
 loadout_file = "loadout.toml"
 root_dir = ""
-# 30 Hz test pack for V2k-e rev 16 (v2ke16_ts4 checkpoint 1797778841, 86439.8M; 1v1-only, hold 0.50, ramp 0.5/6.0, share cap 0.14, 30 Hz playback KO). Built with --features ts4 (TICK_SKIP = 4). Do not paste a TS8 (V2d..V2i) or TS6 .bpk here.
+# 30 Hz test pack for V2k-e rev 16 (v2ke16_ts4 checkpoint 1797781826, 86536.4M; 1v1-only, hold 0.50, ramp 0.5/6.0, share cap 0.14, 30 Hz playback KO). Built with --features ts4 (TICK_SKIP = 4). Do not paste a TS8 (V2d..V2i) or TS6 .bpk here.
 run_command = "indococo-rlbot-ts4.exe"
 run_command_linux = "./indococo-rlbot-ts4"
 agent_id = "indonesian_coconut/indococo_ppo_v2ke16_ts4"
 
 [details]
 description = """
-TS4 test build: the indococo-ppo policy (weights: V2k-e rev 16 checkpoint 1797778841, 86439.8M) at 30 Hz decisions (tick_skip 4), 270-wide obs,
+TS4 test build: the indococo-ppo policy (weights: V2k-e rev 16 checkpoint 1797781826, 86536.4M) at 30 Hz decisions (tick_skip 4), 270-wide obs,
 dash macro + wheel obs. The newest .bpk in weights/ is loaded. See README.md.
 """
 source_link = "https://github.com/SentientPlatypus/indonesian_coconut/tree/indococo-ppo-V2"
