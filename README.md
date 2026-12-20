@@ -43,12 +43,7 @@ ST25's side-view height profile vs Galactus and Ripple v1.1, with time spent in 
 | Path | What it is |
 |---|---|
 | [`indococo_ppo_bot/`](indococo_ppo_bot/README.md) | The Rust bot: rewards (one module each, with parity tests against Python), obs/actions, the trainer (`train`, `import`, `export`, `record`) and the RLBot client. **Start here.** |
-| `rlbot_indococo_ppo/` | RLBot v5 package: `bot.toml`, Linux and Windows binaries, `weights/` (paste a `.bpk` here; bundled default is `weights/v2b/actor.bpk`). |
-| `rlbot_indococo_ppo_ts4/` | RLBot v5 test pack for the TS4 (30 Hz) policies, currently the final V2k-e rev 7 checkpoint `1797354608` (78,181.7M, `weights/v2ke7_ts4_78182M.bpk`): own `bot.toml`, `indococo-rlbot-ts4(.exe)` built with `--features ts4`, and `weights/`. The TS8 pack above cannot play a TS4 policy. |
-| `rlbot_indococo_ppo_ts4_v2kb/` | Same TS4 binaries with the V2k-b weights (`v2kb_seed/1797194517`, 76,313.0M, `weights/v2kb_ts4_76313M.bpk`), the fixed opponent of the V2k-e gate h2h, for hand-testing the gate numbers. Bot name "Indonesian Coconut (V2k-b TS4 76.3B, gate opponent)". |
-| `rlbot_indococo_ppo_ts4_v2ke8/` | Same TS4 binaries with V2k-e rev 8 checkpoint `1797388577` (78,732.8M, `weights/v2ke8_ts4_78733M.bpk`) for hand-testing rev 8 against rev 7 and V2k-b. Bot name "Indonesian Coconut (V2k-e r8 TS4 78.7B final)". |
-| `rlbot_indococo_ppo_ts4_v2ke11/` | Same TS4 binaries with the newest V2k-e rev 11 checkpoint `1797430371` (78,382.1M, `weights/v2ke11_ts4_78382M.bpk`; 1v1-only training, re-press off, demo drills off). Bot name "Indonesian Coconut (V2k-e r11 TS4 78.4B)". |
-| `rlbot_indococo_ppo_ts4_v2ke15/` | Same TS4 binaries with the newest V2k-e rev 15 checkpoint `1797696943` (83,838.2M, `weights/v2ke15_ts4_83838M.bpk`; 1v1-only, hold 0.25, ramp 0.5/6.0, share cap 0.08, no live Galactus). Bot name "Indonesian Coconut (V2k-e r15 TS4 83.8B)". |
+| `rlbot_indococo_ppo_ts4_v2ke16/` | RLBot v5 test pack for the latest TS4 (30 Hz) policy: V2k-e rev 16 checkpoint `1797778841` (86,439.8M, `weights/v2ke16_ts4_86440M.bpk`; 1v1-only, hold 0.50, ramp 0.5/6.0, share cap 0.14, 30 Hz playback kickoff drill). Bot name "Indonesian Coconut (V2k-e r16 TS4 86.4B)". |
 | [`checkpoints_to_test/`](checkpoints_to_test/README.md) | Candidate policies as `<name>.bpk` (`adb_832M.bpk`, `430M.bpk`) with results. To test one, copy the `.bpk` into `rlbot_indococo_ppo/weights/` and restart the bot (no flags; the newest file in that folder is the one that runs). |
 | [`docs/experiments/`](docs/experiments/REPORT.md) | Research report of every training experiment (R0–R3), with figures, data extracts and `make_figures.py`. |
 | [`SPS.md`](SPS.md), [`tools/bench_sps/`](tools/bench_sps/README.md) | One-command trainer speed bench (steps/s) for any Linux/WSL2 machine: builds `indococo-train`, runs the TM14 team config in self-play, appends a row to `results.csv` so machines compare. |
@@ -73,7 +68,7 @@ Training, warm start, critic warm-up, evals and deploy are covered in
 
 ## External tools
 
-- **RLBot v5 server and GUI**, to run `rlbot_indococo_ppo/` in matches:
+- **RLBot v5 server and GUI**, to run `rlbot_indococo_ppo_ts4_v2ke16/` in matches:
   <https://rlbot.org> (download page) or
   <https://github.com/RLBot/core/releases> and
   <https://github.com/RLBot/gui/releases>.
