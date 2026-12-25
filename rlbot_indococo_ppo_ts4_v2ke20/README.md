@@ -3,7 +3,7 @@
 RLBot v5 test pack for **V2k-e rev 20** (run `v2ke20_ts4`, final checkpoint `1798054373`, **93736.4M** steps, saved 2026-12-23 2:32 PM ET).
 30 Hz decisions (`tick_skip 4`), 270-wide obs, dash macro + wheel obs, one model for 1v1 / 2v2 / 3v3.
 
-Rev 20 = resumed from rev 19's final save `1797983353` (91,936.4M) with rev 19's settings unchanged: `v2ke_hold_link_mult = 0.75`, `v2ke_share_cap = 0.14`, 1v1-only training (`mode_mix = { "1" = 1.0 }`), `v2kd_link_ramp_step = 0.5`, `v2kd_link_ramp_cap = 6.0`, live-Galactus CPU port off, and the 50/50 30 Hz playback kickoff drill (full-speed GalactusV2 paths + 1.25x time-stretched copies).
+Rev 20 = resumed from rev 19's final save `1797983353` (91,936.4M) with `v2ke_share_cap = 0.18` (up from `0.14`), other rev 19 settings unchanged: `v2ke_hold_link_mult = 0.75`, 1v1-only training (`mode_mix = { "1" = 1.0 }`), `v2kd_link_ramp_step = 0.5`, `v2kd_link_ramp_cap = 6.0`, live-Galactus CPU port off, and the 50/50 30 Hz playback kickoff drill (full-speed GalactusV2 paths + 1.25x time-stretched copies).
 
 | File | Purpose |
 |---|---|
