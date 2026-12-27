@@ -3,7 +3,7 @@
 //! for `rocketgpu_cuda` (same shim code on a CPU RocketGPU build; the CUDA build swaps only the step kernel).
 //! Root cause found with it: RocketGPU's demo branch returned before setting the hitter's bump cooldown, so the
 //! trainer (which credits a demo via the hitter's `bump_cooldown_victim`) saw demos_against but never demos.
-//! Run: `cargo test --release --features torch,ripple --lib sim_parity -- --nocapture` (KWI47_NOEVENTS=1 for the
+//! Run: `cargo test --release --features torch --lib sim_parity -- --nocapture` (KWI47_NOEVENTS=1 for the
 //! trainer's event-derive path), or on any built binary `indococo-train sim-parity` (the same check via
 //! [`supersonic_demo_check`]; on a CUDA build the batch path runs the CUDA step kernel, so it is the few-second GPU
 //! smoke without a separate test build).

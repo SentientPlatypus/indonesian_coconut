@@ -8,7 +8,7 @@
 //!  * replay counter (`/workspace/replay_v2d/an3.py`): 30 Hz frames, no wheel contact, a dodge-active interval
 //!    <= 0.25 s is a wavedash, link = next end within 0.5 s. Modeled from the sampled `has_flipped` flag (A) and from
 //!    the exact event times rounded up to the next frame (B).
-//! Run: `CHAIN_TRUTH=1 cargo test --release --features torch,ripple --lib chain_truth -- --nocapture`.
+//! Run: `CHAIN_TRUTH=1 cargo test --release --features torch --lib chain_truth -- --nocapture`.
 use crate::chain_feasibility::{run_with, Script};
 use crate::rewards::chain_dash::{ChainDashParams, ChainDashTracker};
 use crate::state::StateView;

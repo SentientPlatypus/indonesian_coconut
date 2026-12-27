@@ -23,25 +23,9 @@ required-features = ["rlbot"]
 name = "kwi48-parity"
 path = "tools/kwi48_parity.rs"
 
-[[bin]]
-name = "ripple-parity"
-path = "tools/ripple_parity_rust.rs"
-required-features = ["ripple"]
 
-[[bin]]
-name = "ripple-replay"
-path = "tools/ripple_replay.rs"
-required-features = ["ripple", "ripple-replay"]
 
-[[bin]]
-name = "ripple-idle-test"
-path = "tools/ripple_idle_test.rs"
-required-features = ["ripple"]
 
-[[bin]]
-name = "ripple-bench"
-path = "tools/ripple_bench.rs"
-required-features = ["ripple"]
 
 [dependencies]
 # KWI-45: RocketSim 0.3.3 renamed (generated from vendor/rocketsim by v2/setup_third_party.sh) for the per-game
@@ -61,9 +45,6 @@ serde_json = { version = "1", optional = true }
 # Use the same tch version as burn-tch (0.22.0) to avoid links conflicts
 tch = { version = "0.22.0", optional = true, default-features = false }
 torch-sys = { version = "0.22.0", optional = true }
-# Ripple ONNX inference  
-ort = { version = "2.0.0-rc.15", optional = true, default-features = false, features = ["std", "download-binaries", "half", "tls-native-vendored"] }
-ndarray = { version = "0.16", optional = true }
 rayon = { version = "1.12", optional = true }
 
 # deploy
@@ -84,8 +65,6 @@ train = ["dep:rlgymppo", "dep:burn", "dep:burn-store", "dep:serde_json", "dep:ra
 cuda = ["train", "rlgymppo/cuda"]
 fusion = ["train", "rlgymppo/fusion"]
 torch = ["train", "rlgymppo/torch", "burn/tch", "dep:tch", "dep:torch-sys"]
-ripple = ["train", "dep:ort", "dep:ndarray"]
-ripple-replay = []  # Enables RNG override for deterministic replay (not for training)
 rlbot = ["dep:burn-store", "dep:rlgymppo-model", "dep:rlgymppo-rlbot", "dep:rlbot-rocketsim", "dep:rustc-hash", "dep:burn", "burn/flex", "dep:rayon"]
 
 [build-dependencies]

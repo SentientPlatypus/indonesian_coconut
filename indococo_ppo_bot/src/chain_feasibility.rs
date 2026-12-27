@@ -1,7 +1,7 @@
 //! V2c step 3: can a scripted controller chain wavedashes at tick skip 8 (6 and 4 for comparison) with the V2 dash
 //! macro and only the 90-entry action table? Grid-searches a jump / tilt / dodge cycle per tick skip on the training
 //! sim (RocketGPU compat arena) and reports the trainer's own `ChainDashTracker` counts and the boostless speed.
-//! Run: `CHAIN_FEAS=1 cargo test --release --features torch,ripple --lib chain_feas -- --nocapture`.
+//! Run: `CHAIN_FEAS=1 cargo test --release --features torch --lib chain_feas -- --nocapture`.
 use crate::action::LookupNoMask;
 use crate::rewards::chain_dash::{ChainDashParams, ChainDashTracker};
 use crate::state::StateView;

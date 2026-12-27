@@ -25,12 +25,8 @@ pub mod demo_drill;
 pub mod chain_seed;
 #[cfg(feature = "torch")]
 mod league_stream;
-#[cfg(feature = "train")]
-pub mod megabyte;
 #[cfg(feature = "torch")]
 pub mod nectofam;
-#[cfg(feature = "train")]
-pub mod ripple;
 pub mod math;
 pub mod kwi48;
 pub mod obs;
@@ -98,5 +94,3 @@ pub fn tf32_cudnn() -> i32 {
 
 /// Hidden layers of the policy and critic (`1v1.pt` DiscreteFF).
 pub const LAYERS: [usize; 4] = [2048, 2048, 1024, 1024];
-mod ripple_tests;
-mod ripple_multitest;

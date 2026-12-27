@@ -178,7 +178,7 @@ fn no_active_big_pad() {
 }
 
 /// Cost bench (not part of the suite): `cargo test --release --features
-/// torch,ripple --test pred_obs -- --ignored pred_cost_bench --nocapture`.
+/// torch --test pred_obs -- --ignored pred_cost_bench --nocapture`.
 /// Env step time with the prediction on, the share spent in the cached
 /// prediction, and the cost of one full 480-tick rollout (a rebuild).
 #[test]

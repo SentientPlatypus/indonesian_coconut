@@ -11,11 +11,6 @@
 //! indococo-train snapshots <setters.toml> <ckpt> <steps> <threads> <out.f32>  # FR7 replay states
 //! indococo-train normal-obs <ckpt> <setters.toml> <steps> <threads> <out.f32>
 //! indococo-train galactus-h2h <ckpt> <galactus_dir> <games> [threads] [dump.jsonl]  # Rust Galactus parity
-//! indococo-train megabyte-obs <megabyte_dir> <states.jsonl>    # Dump Megabyte obs for validation
-//! indococo-train megabyte-h2h <ckpt> <megabyte_dir> <games> [threads]  # Rust Megabyte h2h
-//! indococo-train megabyte-logits <megabyte_dir> <obs.jsonl>    # Rust Megabyte logits for parity check
-//! indococo-train ripple-h2h <ckpt> <ripple_dir> <games> [threads]  # Rust Ripple h2h (CPU)
-//! indococo-train ripple-dump <ripple_dir> <steps> <out.jsonl>  # Dump Ripple tensors for Python parity
 //! indococo-train nexto-h2h <ckpt> <nexto_dir> <games> [threads] [dump.jsonl]  # Nexto (TorchScript), team size from INDOCOCO_TEAM_SIZE
 //! indococo-train necto-h2h <ckpt> <necto_dir> <games> [threads] [dump.jsonl]  # Necto (TorchScript), same
 //! indococo-train learn-replay <train.toml> <ckpt_dir> <memory_dump> <out_dir> [seed]
@@ -55,9 +50,6 @@ use serde::{Deserialize, Serialize};
 
 #[path = "../bc_cli.rs"]
 mod bc_cli;
-#[cfg(feature = "ripple")]
-#[path = "../v2_dagger.rs"]
-mod v2_dagger;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -109,7 +101,7 @@ struct TrainConfig {
     /// sequential loop.
     #[serde(default = "default_async_collect")]
     async_collect: bool,
-    /// Where Galactus and Megabyte run. `default` is the historical
+    /// Where league opponent forwards run. `default` is the historical
     /// placement (both on CUDA, the calling thread's stream). `cuda` is
     /// that placement plus a side stream and TF32 off for their forward.
     /// `cpu` forces both onto the CPU.
@@ -199,7 +191,7 @@ impl Default for TeamTrainConfig {
     }
 }
 
-/// Device for the Galactus and Megabyte forwards.
+/// Device for league opponent forwards.
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 enum LeagueBotsDevice {
@@ -297,52 +289,13 @@ fn default_nf_replicas() -> usize {
     1
 }
 
-/// `RIPPLE_WEIGHT` overrides a toml `kind = "ripple"` entry. A positive value
-/// with no entry adds one at `RIPPLE_DIR` (or the v1.1 default). Zero removes it.
-fn ripple_external_specs(cfg: &OpponentsConfig) -> Vec<ExternalOpponentConfig> {
-    let env_weight = indococo_bot::ripple::ripple_weight_override();
-    let mut found = false;
-    let mut specs = Vec::with_capacity(cfg.external.len());
-    for o in &cfg.external {
-        if o.kind != "ripple" {
-            specs.push(o.clone());
-            continue;
-        }
-        found = true;
-        if let Some(weight) = indococo_bot::ripple::merged_ripple_weight(Some(o.weight), env_weight)
-        {
-            let mut spec = o.clone();
-            spec.weight = weight;
-            specs.push(spec);
-        }
-    }
-    if !found {
-        if let Some(weight) = indococo_bot::ripple::merged_ripple_weight(None, env_weight) {
-            let path = std::env::var("RIPPLE_DIR")
-                .unwrap_or_else(|_| "/home/ubuntu/eval_bots/ripple/bots/v1.1".to_string());
-            specs.push(ExternalOpponentConfig {
-                name: "ripple".into(),
-                kind: "ripple".into(),
-                path: PathBuf::from(path),
-                weight,
-                stochastic: 0.0,
-                kickoff_script: false,
-                replicas: 1,
-                chunk_rows: 0,
-            });
-        }
-    }
-    specs
-}
-
-/// Loads the external opponents. `league` selects the Galactus and
-/// Megabyte device. Ripple keeps its own `RIPPLE_DEVICE` selection.
+/// Loads the external opponents. `league` selects the device for league forwards.
 fn load_external_opponents(
     cfg: &OpponentsConfig,
     dev: &Device,
     league: LeagueBotsDevice,
 ) -> Vec<ExternalOpponent> {
-    ripple_external_specs(cfg)
+    cfg.external
         .iter()
         .map(|o| {
             let policy: std::sync::Arc<dyn rlgymppo::ExternalPolicy> = match o.kind.as_str() {
@@ -353,20 +306,6 @@ fn load_external_opponents(
                     policy.side_stream = league == LeagueBotsDevice::Cuda;
                     std::sync::Arc::new(policy)
                 }
-                "megabyte" => {
-                    let tch_dev = match league {
-                        LeagueBotsDevice::Cpu => tch::Device::Cpu,
-                        LeagueBotsDevice::Default | LeagueBotsDevice::Cuda => tch::Device::Cuda(0),
-                    };
-                    let mut policy = indococo_bot::megabyte::MegabytePolicy::load(&o.path, tch_dev)
-                        .unwrap_or_else(|e| panic!("opponent {}: {e}", o.name));
-                    policy.side_stream = league == LeagueBotsDevice::Cuda;
-                    std::sync::Arc::new(policy)
-                }
-                "ripple" => std::sync::Arc::new(
-                    indococo_bot::ripple::RipplePolicy::load(&o.path)
-                        .unwrap_or_else(|e| panic!("opponent {}: {e}", o.name)),
-                ),
                 // TM4: Nexto / Necto (TorchScript on LibTorch, path = bot dir).
                 k @ ("nexto" | "necto") => {
                     let kind = indococo_bot::nectofam::Kind::parse(k).expect("kind");
@@ -2218,8 +2157,6 @@ fn main() {
         "distill-teacher" => distill_teacher(Path::new(arg(1))),
         "curr" => bc_cli::curr(&args[1..]),
         "normal-obs" => bc_cli::normal_obs(&args[1..]),
-        #[cfg(feature = "ripple")]
-        "v2-dagger" => v2_dagger::dagger(&args[1..]),
         "import" => import(Path::new(arg(1)), Path::new(arg(2))),
         "widen" => widen(Path::new(arg(1)), Path::new(arg(2))),
         "widen-team" => widen_team(Path::new(arg(1)), Path::new(arg(2))),
@@ -2308,26 +2245,6 @@ fn main() {
                 std::process::exit(1);
             }
         },
-        "megabyte-obs" => megabyte_obs(Path::new(arg(1)), Path::new(arg(2))),
-        "megabyte-h2h" => megabyte_h2h(
-            Path::new(arg(1)),
-            Path::new(arg(2)),
-            arg(3).parse().expect("games"),
-            args.get(4).map_or(8, |t| t.parse().expect("threads")),
-        ),
-        "megabyte-logits" => megabyte_logits(Path::new(arg(1)), Path::new(arg(2))),
-        "ripple-h2h" => ripple_h2h(
-            Path::new(arg(1)),
-            Path::new(arg(2)),
-            arg(3).parse().expect("games"),
-            args.get(4).map_or(8, |t| t.parse().expect("threads")),
-            args.get(5).map(|s| s == "--idle-opponent").unwrap_or(false),
-        ),
-        "ripple-dump" => ripple_dump(
-            Path::new(arg(1)),
-            arg(2).parse().expect("steps"),
-            Path::new(arg(3)),
-        ),
         k @ ("nexto-h2h" | "necto-h2h") => nf_h2h(
             indococo_bot::nectofam::Kind::parse(k.trim_end_matches("-h2h")).expect("kind"),
             Path::new(arg(1)),
@@ -4046,7 +3963,7 @@ fn v3(v: rlgymppo::rlgym::rocketsim::Vec3A) -> [f32; 3] {
 /// greedy learner against a deterministic bot only ever plays one game per
 /// kickoff spawn (10 distinct 1v1 games), so a 400-game score is really a
 /// score over those few lines. On by default for `nexto-h2h`/`necto-h2h`;
-/// `H2H_JITTER=1` turns it on for `galactus-h2h`/`megabyte-h2h` (off there by
+/// `H2H_JITTER=1` turns it on for `galactus-h2h` (off there by
 /// default so old numbers stay comparable), `H2H_JITTER=0` turns it off.
 fn h2h_jitter(default: bool) -> bool {
     std::env::var("H2H_JITTER").map(|v| v != "0").unwrap_or(default)
@@ -4598,230 +4515,6 @@ fn traj_line(w: &mut TrajW, gid: usize, a_team: u8, v: &StateView, done: bool) {
         "b": [r(b.pos.x), r(b.pos.y), r(b.pos.z), r(b.vel.x), r(b.vel.y), r(b.vel.z)],
         "c": cars, "d": done, "s": s});
     writeln!(f, "{line}").expect("traj write");
-}
-
-/// `megabyte-obs`: dump Megabyte obs for various states.
-/// Generates states and runs them for some time to deplete pads, creating non-kickoff obs.
-fn megabyte_obs(mdir: &Path, _states_path: &Path) {
-    use indococo_bot::megabyte as mx;
-    use rlgymppo::ExternalPolicy;
-    
-    init_from_default(true).expect("load collision meshes");
-    let dev = tch::Device::Cuda(0);
-    let mb = mx::MegabytePolicy::load(mdir, dev).expect("megabyte weights");
-    
-    // Generate varied states: kickoffs and mid-game states with some pads consumed
-    let mix = vec![WeightedSetter { opp_weights: Default::default(), mode_weights: Default::default(), weight: 1.0, kind: indococo_bot::setters::SetterKind::Kickoff }];
-    let mut env = create_env(&RewardConfig::default(), &mix);
-    
-    eprintln!("Generating observations from simulated states (including depleted pads)...");
-    let mut count = 0;
-    for seed in 0..20 {
-        let (mut state, _, _) = env.reset();
-        
-        // Advance the state by random steps to create varied pad states
-        for _ in 0..(seed % 8) * 20 {
-            let acts = vec![0; state.cars.len()];
-            env.pre_step(&state, &acts);
-            env.step_physics(8);
-            state = env.post_step().state;
-        }
-        
-        for car_idx in 0..state.cars.len() {
-            let mut obs = vec![0.0f32; mx::OBS_SIZE];
-            let mut mask = vec![false; mx::N_ACTIONS];
-            mb.build(&state, car_idx, &mut obs, &mut mask);
-            let actions = mb.infer(&obs, &mask, 1);
-            
-            let out = serde_json::json!({
-                "state_idx": count,
-                "car": car_idx,
-                "obs": obs,
-                "mask": mask,
-                "action": actions[0],
-            });
-            println!("{out}");
-            count += 1;
-        }
-    }
-    eprintln!("✓ Generated {} observations", count);
-}
-
-/// `megabyte-logits`: read obs vectors from JSON and output logits + argmax.
-/// Each line should be {"obs": [233 floats]}. Outputs {"logits": [90 floats], "action": int}.
-fn megabyte_logits(mdir: &Path, obs_file: &Path) {
-    use indococo_bot::megabyte as mx;
-    use std::io::{BufRead, BufReader};
-    
-    init_from_default(true).expect("load collision meshes");
-    let dev = tch::Device::Cuda(0);
-    let mb = mx::MegabytePolicy::load(mdir, dev).expect("megabyte weights");
-    
-    let f = std::fs::File::open(obs_file).expect("open obs file");
-    let reader = BufReader::new(f);
-    
-    for line in reader.lines() {
-        let line = line.expect("read line");
-        if line.trim().is_empty() {
-            continue;
-        }
-        
-        let json: serde_json::Value = serde_json::from_str(&line).expect("parse JSON");
-        let obs_arr = json["obs"].as_array().expect("obs array");
-        let obs: Vec<f32> = obs_arr.iter()
-            .map(|v| v.as_f64().expect("obs float") as f32)
-            .collect();
-        
-        if obs.len() != mx::OBS_SIZE {
-            eprintln!("Warning: expected {} obs, got {}", mx::OBS_SIZE, obs.len());
-            continue;
-        }
-        
-        let mask = vec![false; mx::N_ACTIONS];
-        let logits = mb.logits(&obs, 1);
-        
-        // Find argmax
-        let mut max_idx = 0;
-        let mut max_val = logits[0];
-        for (i, &v) in logits.iter().enumerate() {
-            if v > max_val {
-                max_val = v;
-                max_idx = i;
-            }
-        }
-        
-        let out = serde_json::json!({
-            "logits": logits,
-            "action": max_idx,
-        });
-        println!("{out}");
-    }
-}
-
-fn megabyte_h2h(ckpt: &Path, mdir: &Path, games: usize, threads: usize) {
-    // Ensure obs extension enabled for 106-wide actor (as galactus-h2h does)
-    unsafe { std::env::set_var("INDOCOCO_OBS_EXT", "1"); }
-    
-    init_from_default(true).expect("load collision meshes");
-    let mix = vec![WeightedSetter { opp_weights: Default::default(), mode_weights: Default::default(), weight: 1.0, kind: indococo_bot::setters::SetterKind::Kickoff }];
-    let per = games.div_ceil(threads);
-    let t0 = std::time::Instant::now();
-    let res: Vec<[u64; 4]> = std::thread::scope(|s| {
-        let hs: Vec<_> = (0..threads).map(|t| {
-            let mix = &mix;
-            s.spawn(move || megabyte_worker(mix, ckpt, mdir, per))
-        }).collect();
-        hs.into_iter().map(|h| h.join().expect("worker")).collect()
-    });
-    let mut tot = [0u64; 4];
-    for r in &res { for i in 0..4 { tot[i] += r[i]; } }
-    let [w, l, d, steps] = tot;
-    let out = serde_json::json!({
-        "a": ckpt, "b": "megabyte(rust)", "games": w + l + d, "wins": w, "losses": l, "draws": d,
-        "win_rate_decisive": if w + l > 0 { w as f64 / (w + l) as f64 } else { 0.5 },
-        "steps": steps, "seconds": t0.elapsed().as_secs_f64(),
-    });
-    println!("{out}");
-}
-
-fn megabyte_worker(mix: &[WeightedSetter], ckpt: &Path, mdir: &Path, games: usize) -> [u64; 4] {
-    use indococo_bot::megabyte as mx;
-    use rlgymppo::ExternalPolicy;
-    const ENVS: usize = 8;
-    let dev = Device::flex();
-    let na = load_actor(ckpt, &dev);
-    let mb = mx::MegabytePolicy::load(mdir, tch::Device::Cuda(0)).expect("megabyte weights");
-    let mut out = [0u64; 4];
-    let mut started = 0usize;
-    struct G { env: BotEnv, state: GameState, obs: Vec<Vec<f32>>, a_team: u8, live: bool }
-    let mut jrng = h2h_jitter(false).then(|| SmallRng::seed_from_u64(rand::rng().next_u64()));
-    let mut new_game = |k: usize, started: &mut usize| -> G {
-        let mut env = create_env(&RewardConfig::default(), mix);
-        let (state, obs) = jittered_reset(&mut env, jrng.as_mut());
-        let live = *started < games;
-        *started += 1;
-        G { env, state, obs, a_team: (k % 2) as u8, live }
-    };
-    let mut g: Vec<G> = (0..ENVS).map(|k| new_game(k, &mut started)).collect();
-    let mut mb_obs: Vec<f32> = Vec::new();
-    let mut mb_mask: Vec<bool> = Vec::new();
-    loop {
-        let live = g.iter().filter(|e| e.live).count();
-        if live == 0 { break; }
-        // Candidate actions (greedy), one per candidate car (all team sizes).
-        let mut oa = Vec::new();
-        for e in g.iter().filter(|e| e.live) {
-            for (i, (info, _)) in e.state.cars.iter().enumerate() {
-                if info.team as u8 == e.a_team {
-                    oa.push(&e.obs[i]);
-                }
-            }
-        }
-        let aa = argmax_actions(&na, &oa, &dev);
-        let mut ia = 0;
-        // TM1: Megabyte drives EVERY car of the other team (was: only the first).
-        let mut rows = 0usize;
-        mb_obs.clear();
-        mb_mask.clear();
-        for k in 0..ENVS {
-            if !g[k].live { continue; }
-            for (i, (info, _)) in g[k].state.cars.iter().enumerate() {
-                if info.team as u8 != g[k].a_team {
-                    let (off, moff) = (mb_obs.len(), mb_mask.len());
-                    mb_obs.resize(off + mx::OBS_SIZE, 0.0);
-                    mb_mask.resize(moff + mx::N_ACTIONS, false);
-                    mb.build(&g[k].state, i, &mut mb_obs[off..off + mx::OBS_SIZE], &mut mb_mask[moff..moff + mx::N_ACTIONS]);
-                    rows += 1;
-                }
-            }
-        }
-        let mb_acts = mb.infer(&mb_obs, &mb_mask, rows);
-        let mut im = 0;
-        // Step environments with action delay protocol
-        for k in 0..ENVS {
-            if !g[k].live { continue; }
-            let e = &mut g[k];
-            // Build acts array in game order
-            let mut acts = Vec::new();
-            let mut ext = Vec::new();  // (car_idx, held_controls, new_controls)
-            for (i, (info, car)) in e.state.cars.iter().enumerate() {
-                if info.team as u8 == e.a_team {
-                    acts.push(aa[ia]);
-                    ia += 1;
-                } else {
-                    acts.push(0);  // placeholder
-                    ext.push((i, car.controls, mx::controls_of(mb_acts[im])));
-                    im += 1;
-                }
-            }
-            // Apply candidate actions
-            e.env.pre_step(&e.state, &acts);
-            // Hold Megabyte's previous controls for ACTION_DELAY ticks
-            for &(i, held, _) in &ext {
-                e.env.arena.set_car_controls(i, held);
-            }
-            e.env.step_physics(mx::ACTION_DELAY);
-            // Apply Megabyte's new controls for remaining ticks
-            for &(i, _, new) in &ext {
-                e.env.arena.set_car_controls(i, new);
-            }
-            e.env.step_physics(mx::TICK_SKIP - mx::ACTION_DELAY);
-            let res = e.env.post_step();
-            out[3] += 1;
-            if res.is_terminal || res.truncated {
-                let view = g[k].env.get_shared_info().view(&res.state);
-                match view.scoring_team() {
-                    Some(t) if t == g[k].a_team => out[0] += 1,
-                    Some(_) => out[1] += 1,
-                    None => out[2] += 1,
-                }
-                g[k] = new_game(k, &mut started);
-            } else {
-                (g[k].state, g[k].obs) = (res.state, res.obs);
-            }
-        }
-    }
-    out
 }
 
 /// `bench-infer <ckpt> <rows> <iters>`: per-decision inference cost of the
@@ -6597,297 +6290,6 @@ fn h2h_worker(mix: &[WeightedSetter], a: &Path, b: &Path, games: usize, seed: u6
     }
     (out, tk, dsplit)
 }
-
-/// `ripple-h2h`: the candidate checkpoint (greedy, CPU) against the Rust Ripple port,
-/// first goal wins, kickoff starts, both sides. Ripple uses tick_skip=4 internally.
-#[cfg(feature = "ripple")]
-fn ripple_h2h(ckpt: &Path, rdir: &Path, games: usize, threads: usize, idle_opponent: bool) {
-    use indococo_bot::ripple as rx;
-    init_from_default(true).expect("load collision meshes");
-    println!("Starting ripple_h2h: games={}, threads={}, idle={}", games, threads, idle_opponent);
-    let mix = vec![WeightedSetter { opp_weights: Default::default(), mode_weights: Default::default(), weight: 1.0, kind: indococo_bot::setters::SetterKind::Kickoff }];
-    let per = games.div_ceil(threads);
-    let t0 = std::time::Instant::now();
-    let res: Vec<[u64; 4]> = std::thread::scope(|s| {
-        let hs: Vec<_> = (0..threads).map(|t| {
-            let mix = &mix;
-            s.spawn(move || ripple_worker(mix, ckpt, rdir, per, idle_opponent))
-        }).collect();
-        hs.into_iter().map(|h| h.join().expect("worker")).collect()
-    });
-    let mut tot = [0u64; 4];
-    for r in &res { for i in 0..4 { tot[i] += r[i]; } }
-    let [w, l, d, steps] = tot;
-    let out = serde_json::json!({
-        "a": ckpt, "b": "ripple(rust)", "games": w + l + d, "wins": w, "losses": l, "draws": d,
-        "win_rate_decisive": if w + l > 0 { w as f64 / (w + l) as f64 } else { 0.5 },
-        "steps": steps, "seconds": t0.elapsed().as_secs_f64(),
-        "steps_per_second": steps as f64 / t0.elapsed().as_secs_f64(),
-    });
-    println!("{out}");
-}
-
-#[cfg(not(feature = "ripple"))]
-fn ripple_h2h(_ckpt: &Path, _rdir: &Path, _games: usize, _threads: usize, _idle_opponent: bool) {
-    panic!("ripple-h2h requires --features ripple");
-}
-
-#[cfg(feature = "ripple")]
-fn ripple_worker(mix: &[WeightedSetter], ckpt: &Path, rdir: &Path, games: usize, idle_opponent: bool) -> [u64; 4] {
-    use indococo_bot::ripple as rx;
-    use rlgymppo::ExternalPolicy;
-    use std::io::{self, Write};
-    const ENVS: usize = 8;
-    let dev = Device::flex();
-    let na = load_actor(ckpt, &dev);
-    let ripple = rx::RipplePolicy::load(rdir).expect("ripple weights");
-    let mut out = [0u64; 4];
-    let mut started = 0usize;
-    println!("Worker starting: games={}, idle={}", games, idle_opponent);
-    io::stdout().flush().unwrap();
-    struct G { env: BotEnv, state: GameState, obs: Vec<Vec<f32>>, a_team: u8, live: bool }
-    let mut new_game = |k: usize, started: &mut usize| -> G {
-        let mut env = create_env(&RewardConfig::default(), mix);
-        let (state, obs, _) = env.reset();
-        let live = *started < games;
-        *started += 1;
-        println!("  New game k={}, started={}, live={}", k, *started, live);
-        io::stdout().flush().unwrap();
-        G { env, state, obs, a_team: (k % 2) as u8, live }
-    };
-    let mut gs: Vec<G> = (0..ENVS).map(|k| new_game(k, &mut started)).collect();
-    let mut robs = vec![0.0f32; ripple.obs_width()];
-    let mut rmask = vec![false; rx::N_ACTIONS];
-    println!("  Starting game loop, live games: {}", gs.iter().filter(|g| g.live).count());
-    io::stdout().flush().unwrap();
-    let mut step_count = 0;
-    while gs.iter().any(|g| g.live) {
-        step_count += 1;
-        if step_count % 100 == 1 {
-            println!("  Step {}, live: {}", step_count, gs.iter().filter(|g| g.live).count());
-            io::stdout().flush().unwrap();
-        }
-        let aa = if idle_opponent {
-            Vec::new() // Not needed for idle opponent
-        } else {
-            let mut oa = Vec::new();
-            for g in gs.iter().filter(|g| g.live) {
-                for (i, (info, _)) in g.state.cars.iter().enumerate() {
-                    if info.team as u8 == g.a_team {
-                        oa.push(&g.obs[i]);
-                    }
-                }
-            }
-            argmax_actions(&na, &oa, &dev)
-        };
-        let mut ia = 0;
-        for k in 0..ENVS {
-            if !gs[k].live { continue; }
-            if step_count == 1 && k == 0 {
-                println!("    Env 0 processing...");
-                io::stdout().flush().unwrap();
-            }
-            let g = &mut gs[k];
-            let mut acts = Vec::new();
-            let mut ripple_car = None;
-            for (i, (info, _)) in g.state.cars.iter().enumerate() {
-                if info.team as u8 == g.a_team {
-                    acts.push(if idle_opponent { 0 } else { aa[ia] });
-                    if !idle_opponent { ia += 1; }
-                } else {
-                    acts.push(0); // Will be overridden by Ripple
-                    ripple_car = Some(i);
-                }
-            }
-            
-            if step_count == 1 && k == 0 {
-                println!("    Pre-step...");
-                io::stdout().flush().unwrap();
-            }
-            // Apply candidate actions
-            g.env.pre_step(&g.state, &acts);
-            
-            if step_count == 1 && k == 0 {
-                println!("    Ripple decision...");
-                io::stdout().flush().unwrap();
-            }
-            
-            // Ripple makes 2 decisions per 8-tick step
-            // Build once to get both decisions (Ripple tracks action history internally)
-            if let Some(i) = ripple_car {
-                if step_count == 1 && k == 0 {
-                    println!("      Ripple.build...");
-                    io::stdout().flush().unwrap();
-                }
-                // Decision 1
-                ripple.build(&g.state, i, &mut robs, &mut rmask);
-                if step_count == 1 && k == 0 {
-                    println!("      Ripple.infer...");
-                    io::stdout().flush().unwrap();
-                }
-                let actions = ripple.infer(&robs, &rmask, 1);
-                let action1 = actions[0];
-                let controls1 = rx::controls_of(action1);
-                g.env.arena.set_car_controls(i, controls1);
-                if started <= 2 { 
-                    println!("  Step: Ripple car={} action1={} throttle={:.2} steer={:.2} x={:.0} y={:.0}", 
-                        i, action1, controls1.throttle, controls1.steer, 
-                        g.state.cars[i].1.phys.pos.x, g.state.cars[i].1.phys.pos.y); 
-                    io::stdout().flush().unwrap();
-                }
-            }
-            g.env.step_physics(4);
-
-            // Decision 2 sees the arena after those 4 ticks. Assigning into
-            // g.state keeps its address, so Ripple's queue stays on the same
-            // key. pre_step already applied the candidate for the whole
-            // 8-tick interval; this does not build the candidate's obs.
-            g.state = g.env.current_state();
-
-            if let Some(i) = ripple_car {
-                ripple.build(&g.state, i, &mut robs, &mut rmask);
-                let actions = ripple.infer(&robs, &rmask, 1);
-                let action2 = actions[0];
-                let controls2 = rx::controls_of(action2);
-                g.env.arena.set_car_controls(i, controls2);
-                if k == 0 { eprintln!("Ripple car={} action2={} throttle={}", i, action2, controls2.throttle); }
-            }
-            g.env.step_physics(4);
-            
-            let res = g.env.post_step();
-            out[3] += 1;
-            
-            // Log per-second trajectory
-            if out[3] % 120 == 0 {
-                let ripple_team = 1 - g.a_team;
-                let ripple_car_idx = g.state.cars.iter().position(|(info, _)| info.team as u8 != g.a_team).unwrap();
-                let ripple_car = &g.state.cars[ripple_car_idx].1;
-                let ball = &g.state.ball;
-                println!("  [T={}s] Ripple team={} x={:.0} y={:.0} vx={:.0} vy={:.0} | Ball y={:.0}",
-                    out[3] / 120, ripple_team,
-                    ripple_car.phys.pos.x, ripple_car.phys.pos.y,
-                    ripple_car.phys.vel.x, ripple_car.phys.vel.y,
-                    ball.phys.pos.y);
-                io::stdout().flush().unwrap();
-            }
-            
-            if res.is_terminal || res.truncated {
-                let view = g.env.get_shared_info().view(&res.state);
-                let scoring_team = view.scoring_team();
-                let ripple_team = 1 - g.a_team; // Ripple is on opposite team
-                let ball_y = res.state.ball.phys.pos.y;
-                println!("[Game {}] Ripple team={}, Candidate team={}, Scorer={:?}, Ball Y={:.0}", 
-                    started, ripple_team, g.a_team, scoring_team, ball_y);
-                io::stdout().flush().unwrap();
-                match scoring_team {
-                    Some(t) if t == g.a_team => out[0] += 1,
-                    Some(_) => out[1] += 1,
-                    None => out[2] += 1,
-                }
-                *g = new_game(k, &mut started);
-            } else {
-                (g.state, g.obs) = (res.state, res.obs);
-            }
-        }
-    }
-    out
-}
-
-/// `ripple-dump`: writes full game state plus Ripple's chosen action as JSONL.
-/// Python parity tool rebuilds obs from state and compares tensors + action.
-#[cfg(feature = "ripple")]
-fn ripple_dump(rdir: &Path, steps: usize, out: &Path) {
-    use indococo_bot::ripple as rx;
-    use rlgymppo::ExternalPolicy;
-    init_from_default(true).expect("load collision meshes");
-    let mix = indococo_bot::setters::default_mix();
-    let ripple = rx::RipplePolicy::load(rdir).expect("ripple weights");
-    let mut env = create_env(&RewardConfig::default(), &mix);
-    let (mut state, mut obs, _) = env.reset();
-    let mut f = std::io::BufWriter::new(std::fs::File::create(out).expect("open dump"));
-    let mut robs = vec![0.0f32; ripple.obs_width()];
-    let mut rmask = vec![false; rx::N_ACTIONS];
-    use std::io::Write;
-    for step in 0..steps {
-        ripple.build(&state, 0, &mut robs, &mut rmask);
-        let actions = ripple.infer(&robs, &rmask, 1);
-        let action = actions[0];
-        
-        // Extract Rust tensors
-        let mut offset = 0;
-        let rust_main: Vec<f32> = robs[offset..offset+32].to_vec(); offset += 32;
-        let rust_others: Vec<f32> = robs[offset..offset+5*21].to_vec(); offset += 5*21;
-        let rust_ball: Vec<f32> = robs[offset..offset+6*9].to_vec(); offset += 6*9;
-        let rust_actions: Vec<f32> = robs[offset..offset+6*8].to_vec(); offset += 6*8;
-        let rust_boosts: Vec<f32> = robs[offset..offset+34*5].to_vec();
-        
-        // Serialize full game state
-        let cars: Vec<_> = state.cars.iter().map(|(ci, c)| serde_json::json!({
-            "team": ci.team as u8,
-            "pos": [c.phys.pos.x, c.phys.pos.y, c.phys.pos.z],
-            "vel": [c.phys.vel.x, c.phys.vel.y, c.phys.vel.z],
-            "ang_vel": [c.phys.ang_vel.x, c.phys.ang_vel.y, c.phys.ang_vel.z],
-            "rot_mat": [
-                [c.phys.rot_mat.x_axis.x, c.phys.rot_mat.x_axis.y, c.phys.rot_mat.x_axis.z],
-                [c.phys.rot_mat.y_axis.x, c.phys.rot_mat.y_axis.y, c.phys.rot_mat.y_axis.z],
-                [c.phys.rot_mat.z_axis.x, c.phys.rot_mat.z_axis.y, c.phys.rot_mat.z_axis.z],
-            ],
-            "boost": c.boost,
-            "on_ground": c.is_on_ground(),
-            "has_flipped": c.has_flipped,
-            "has_double_jumped": c.has_double_jumped,
-            "has_jumped": c.has_jumped,
-            "air_time_since_jump": c.air_time_since_jump,
-            "is_demoed": c.is_demoed,
-            "controls": [c.controls.throttle, c.controls.steer, c.controls.pitch, c.controls.yaw,
-                c.controls.roll, f32::from(c.controls.jump), f32::from(c.controls.boost), f32::from(c.controls.handbrake)],
-        })).collect();
-        
-        let pads: Vec<_> = state.boost_pads.iter().map(|(_, ps)| serde_json::json!({
-            "is_active": ps.is_active(),
-            "cooldown": ps.cooldown,
-        })).collect();
-        
-        let line = serde_json::json!({
-            "step": step,
-            "tick": state.tick_count,
-            "ball": {
-                "pos": [state.ball.phys.pos.x, state.ball.phys.pos.y, state.ball.phys.pos.z],
-                "vel": [state.ball.phys.vel.x, state.ball.phys.vel.y, state.ball.phys.vel.z],
-                "ang_vel": [state.ball.phys.ang_vel.x, state.ball.phys.ang_vel.y, state.ball.phys.ang_vel.z],
-            },
-            "cars": cars,
-            "pads": pads,
-            "rust_main": rust_main,
-            "rust_others": rust_others,
-            "rust_ball": rust_ball,
-            "rust_actions": rust_actions,
-            "rust_boosts": rust_boosts,
-            "rust_action": action,
-        });
-        writeln!(f, "{}", serde_json::to_string(&line).unwrap()).expect("write");
-        
-        // Apply Ripple's controls directly and step
-        let controls = rx::controls_of(action);
-        let num_cars = state.cars.len();
-        let acts = vec![0; num_cars]; // Placeholder actions for all cars
-        env.pre_step(&state, &acts);
-        for _ in 0..2 {
-            env.arena.set_car_controls(0, controls);
-            env.step_physics(4);
-        }
-        let res = env.post_step();
-        state = res.state;
-        obs = res.obs;
-    }
-    println!("Wrote {steps} steps to {}", out.display());
-}
-
-#[cfg(not(feature = "ripple"))]
-fn ripple_dump(_rdir: &Path, _steps: usize, _out: &Path) {
-    panic!("ripple-dump requires --features ripple");
-}
-
 
 // ---------------------------------------------------------------------------
 // TM8 AUDIT (scratch only): `reward-audit <reward.toml> <setters.toml> <ckpt>

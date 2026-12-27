@@ -1,31 +1,30 @@
-//! Side CUDA streams for Galactus and Megabyte.
+//! Side CUDA streams for async collection and league opponent forwards.
 //!
 //! The PPO update runs on the thread that calls `Learner::learn` and uses
 //! that thread's current stream (the default stream, unless something else
 //! moved it). Collection pools run on other threads. Each of those threads
 //! gets its own stream so its policy kernels are not queued behind the
-//! update. Galactus and Megabyte then take a second stream for their own
+//! update. League opponents then take a second stream for their own
 //! forward, so that forward can overlap the policy kernels already queued
 //! on the collector stream.
 //!
 //! TF32 is process-wide. The guard turns it off only while the league
 //! forward is launched, then puts the previous value back. A kernel the
-//! update launches in that window sees TF32 off. That is the same window
-//! Ripple already opens around its own forward.
+//! update launches in that window sees TF32 off.
 
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::Mutex;
 
 unsafe extern "C" {
-    fn ripple_allow_tf32_cublas() -> i32;
-    fn ripple_set_allow_tf32_cublas(enabled: i32);
-    fn ripple_allow_tf32_cudnn() -> i32;
-    fn ripple_set_allow_tf32_cudnn(enabled: i32);
-    fn ripple_stream_create(device: i32) -> *mut c_void;
-    fn ripple_stream_create_priority(device: i32, high: i32) -> *mut c_void;
-    fn ripple_stream_set(stream: *mut c_void);
-    fn ripple_stream_restore_default(device: i32);
+    fn torch_cuda_allow_tf32_cublas() -> i32;
+    fn torch_cuda_set_allow_tf32_cublas(enabled: i32);
+    fn torch_cuda_allow_tf32_cudnn() -> i32;
+    fn torch_cuda_set_allow_tf32_cudnn(enabled: i32);
+    fn torch_cuda_stream_create(device: i32) -> *mut c_void;
+    fn torch_cuda_stream_create_priority(device: i32, high: i32) -> *mut c_void;
+    fn torch_cuda_stream_set(stream: *mut c_void);
+    fn torch_cuda_stream_restore_default(device: i32);
 }
 
 /// When true, collector / league side streams come from the high-priority pool.
@@ -35,11 +34,11 @@ static COLLECT_STREAM_HIGH: std::sync::atomic::AtomicBool =
 /// LibTorch's current process-wide TF32 flags. Printed at trainer start
 /// so a silent disable is visible.
 pub fn tf32_cublas() -> i32 {
-    unsafe { ripple_allow_tf32_cublas() }
+    unsafe { torch_cuda_allow_tf32_cublas() }
 }
 
 pub fn tf32_cudnn() -> i32 {
-    unsafe { ripple_allow_tf32_cudnn() }
+    unsafe { torch_cuda_allow_tf32_cudnn() }
 }
 
 struct Tf32State {
@@ -60,11 +59,11 @@ impl Tf32Guard {
     fn enter() -> Self {
         let mut state = TF32.lock().unwrap();
         if state.depth == 0 {
-            state.saved_cublas = unsafe { ripple_allow_tf32_cublas() };
-            state.saved_cudnn = unsafe { ripple_allow_tf32_cudnn() };
+            state.saved_cublas = unsafe { torch_cuda_allow_tf32_cublas() };
+            state.saved_cudnn = unsafe { torch_cuda_allow_tf32_cudnn() };
             unsafe {
-                ripple_set_allow_tf32_cublas(0);
-                ripple_set_allow_tf32_cudnn(0);
+                torch_cuda_set_allow_tf32_cublas(0);
+                torch_cuda_set_allow_tf32_cudnn(0);
             }
         }
         state.depth += 1;
@@ -78,8 +77,8 @@ impl Drop for Tf32Guard {
         state.depth -= 1;
         if state.depth == 0 {
             unsafe {
-                ripple_set_allow_tf32_cublas(state.saved_cublas);
-                ripple_set_allow_tf32_cudnn(state.saved_cudnn);
+                torch_cuda_set_allow_tf32_cublas(state.saved_cublas);
+                torch_cuda_set_allow_tf32_cudnn(state.saved_cudnn);
             }
         }
     }
@@ -88,9 +87,9 @@ impl Drop for Tf32Guard {
 fn create_stream() -> *mut c_void {
     unsafe {
         if COLLECT_STREAM_HIGH.load(std::sync::atomic::Ordering::Relaxed) {
-            ripple_stream_create_priority(0, 1)
+            torch_cuda_stream_create_priority(0, 1)
         } else {
-            ripple_stream_create(0)
+            torch_cuda_stream_create(0)
         }
     }
 }
@@ -110,7 +109,7 @@ fn stream_of(slot: &RefCell<Option<(bool, *mut c_void)>>) -> *mut c_void {
 
 fn set_stream(ptr: *mut c_void) {
     if !ptr.is_null() {
-        unsafe { ripple_stream_set(ptr) };
+        unsafe { torch_cuda_stream_set(ptr) };
     }
 }
 
@@ -145,7 +144,7 @@ pub fn with_league_forward<R>(f: impl FnOnce() -> R) -> R {
     let _tf32 = Tf32Guard::enter();
     STREAM.with(|slot| set_stream(stream_of(slot)));
     let out = f();
-    unsafe { ripple_stream_restore_default(0) };
+    unsafe { torch_cuda_stream_restore_default(0) };
     rlgymppo::reapply_collect_stream();
     out
 }

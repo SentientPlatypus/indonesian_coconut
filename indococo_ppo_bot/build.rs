@@ -12,8 +12,8 @@ fn main() {
             .unwrap_or_else(|| "unknown".to_string())
     });
     println!("cargo:rustc-env=INDOCOCO_BUILD_GIT={stamp}");
-    println!("cargo:rerun-if-changed=src/ripple_tf32.cpp");
-    println!("cargo:rerun-if-env-changed=RIPPLE_CUDA_INCLUDE");
+    println!("cargo:rerun-if-changed=src/cuda_stream_tf32.cpp");
+    println!("cargo:rerun-if-env-changed=CUDA_INCLUDE");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
     if std::env::var("CARGO_FEATURE_TORCH").is_err() {
@@ -30,30 +30,30 @@ fn main() {
     let mut build = cc::Build::new();
     build
         .cpp(true)
-        .file("src/ripple_tf32.cpp")
+        .file("src/cuda_stream_tf32.cpp")
         .include(root.join("include"))
         .include(root.join("include/torch/csrc/api/include"))
         .flag("-std=c++17")
         .flag(format!("-D_GLIBCXX_USE_CXX11_ABI={abi}"))
         .flag("-DGLOG_USE_GLOG_EXPORT");
     if cuda {
-        build.flag("-DRIPPLE_LIBTORCH_CUDA");
+        build.flag("-DINDOCOCO_LIBTORCH_CUDA");
         if let Some(include) = cuda_include() {
             build.include(&include);
             println!("cargo:rerun-if-changed={}", include.display());
         }
     }
-    build.compile("ripple_tf32");
+    build.compile("cuda_stream_tf32");
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
     if cuda {
         println!("cargo:rustc-link-lib=dylib=c10_cuda");
     }
 }
 
-/// CUDA runtime headers for `ripple_tf32.cpp`. `RIPPLE_CUDA_INCLUDE` is the
+/// CUDA runtime headers for `cuda_stream_tf32.cpp`. `CUDA_INCLUDE` is the
 /// include directory. `CUDA_HOME` and `CUDA_PATH` are toolkit roots.
 fn cuda_include() -> Option<std::path::PathBuf> {
-    if let Some(dir) = std::env::var_os("RIPPLE_CUDA_INCLUDE") {
+    if let Some(dir) = std::env::var_os("CUDA_INCLUDE") {
         return Some(std::path::PathBuf::from(dir));
     }
     for var in ["CUDA_HOME", "CUDA_PATH"] {

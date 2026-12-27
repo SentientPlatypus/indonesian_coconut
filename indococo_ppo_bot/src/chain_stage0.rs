@@ -26,7 +26,7 @@
 //! counted strict links: that, plus a seed spawned on the floor whose landing never registered, gave 0.000.)
 //! Gate G0 (Emmett / Chiefs): links per armed landing >= 0.7, median link start-to-start <= 24 ticks, >= 4
 //! consecutive links from a 1400 uu/s seed; reported for both link definitions.
-//! Run: `STAGE0=1 cargo test --release --features train,ripple --lib chain_stage0 -- --nocapture --test-threads 1`
+//! Run: `STAGE0=1 cargo test --release --features train --lib chain_stage0 -- --nocapture --test-threads 1`
 //! (`STAGE0_TRIGGER=1` arms the V2f link trigger for comparison; the quick unit tests below always run).
 use rlgymppo::dash_macro;
 use rlgymppo::rlgym::rocketsim::{init, Arena, CarBodyConfig, CarControls, CarState, GameMode, Team, Vec3A};
@@ -598,7 +598,7 @@ mod tests {
 }
 
 /// Same TickOracle on the CPU RocketSim crate (`rocketsim_cpu`, v3 port; `--features kwi45_cpu_pred`), to tell a
-/// RocketGPU artifact from RocketSim physics: `STAGE0_CPU=1 cargo test --release --features train,ripple,kwi45_cpu_pred
+/// RocketGPU artifact from RocketSim physics: `STAGE0_CPU=1 cargo test --release --features train,kwi45_cpu_pred
 /// --lib chain_stage0::cpu -- --nocapture`.
 #[cfg(all(test, feature = "kwi45_cpu_pred"))]
 mod cpu {
@@ -675,7 +675,7 @@ mod cpu {
 /// up, then jump + pitch forward (the dodge press, `release + 1` ticks after the jump press), lands, and hops again 2
 /// ticks after the floor landing (inside the 0.3 s link window). The tracker runs once per 8-tick decision on the
 /// RocketGPU per-tick trace, exactly as training does. Needs the trace on: `INDOCOCO_V2E_CHAIN=1 cargo test --release
-/// --features train,ripple --lib chain_stage0::hop_physics -- --nocapture` (skipped otherwise: the env is read once
+/// --features train --lib chain_stage0::hop_physics -- --nocapture` (skipped otherwise: the env is read once
 /// per process and would change other tests).
 #[cfg(test)]
 mod hop_physics {
