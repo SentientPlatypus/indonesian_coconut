@@ -1,0 +1,126 @@
+--- a/rlgymppo-rlbot/src/agent.rs
++++ b/rlgymppo-rlbot/src/agent.rs
+@@ -97,6 +97,75 @@
+     }
+ }
+ 
++/// Obs column of the own car `air_time_since_jump` (1v1 and team-ext layouts share the head).
++const AIR_TIME_SINCE_JUMP_COL: usize = 51;
++/// Trainer obs clamps `air_time_since_jump` to this (also RocketSim `DOUBLEJUMP_MAX_DELAY`).
++const AIR_TIME_SINCE_JUMP_CAP: f32 = 1.25;
++
++/// Running `air_time_since_jump` of one car, matching RocketSim: 0 while on the ground, while the initial jump is
++/// active, or while the car has not jumped; otherwise +1/120 s per physics tick, also after a dodge or double jump.
++/// While the packet still carries the dodge window (`dodge_timeout >= 0`) the enricher reconstructs the value, so the
++/// counter follows it. After a dodge the timeout is -1 and the enricher falls back to 1.25, so the counter keeps
++/// running on its own.
++#[derive(Clone, Copy, Debug, Default)]
++struct AirTimeCounter {
++    value: f32,
++    known: bool,
++    frame: Option<u32>,
++}
++
++impl AirTimeCounter {
++    fn update(
++        &mut self,
++        frame: u32,
++        on_ground: bool,
++        jumping: bool,
++        has_jumped: bool,
++        dodge_timeout: f32,
++        reconstructed: f32,
++    ) -> f32 {
++        let dt = match self.frame {
++            Some(prev) if frame >= prev => (frame - prev) as f32 / 120.0,
++            _ => 1.0 / 120.0,
++        };
++        self.frame = Some(frame);
++        if on_ground || jumping || !has_jumped {
++            self.value = 0.0;
++            self.known = true;
++        } else if dodge_timeout >= 0.0 {
++            self.value = reconstructed;
++            self.known = true;
++        } else if self.known {
++            // shortcut: assumes no landing + new jump inside skipped frames; upgrade if RLBot drops frames.
++            self.value = (self.value + dt).min(AIR_TIME_SINCE_JUMP_CAP);
++        } else {
++            // shortcut: joined mid-air after a dodge, elapsed time unknown; keep the enricher fallback until the next
++            // landing or jump. Upgrade if late joins matter.
++            self.value = reconstructed;
++        }
++        self.value.min(AIR_TIME_SINCE_JUMP_CAP)
++    }
++}
++
++#[cfg(test)]
++mod air_time_counter_tests {
++    use super::AirTimeCounter;
++
++    #[test]
++    fn keeps_counting_after_a_dodge_and_resets_on_landing() {
++        let mut c = AirTimeCounter::default();
++        // jump ends, dodge window open: follow the enricher
++        assert_eq!(c.update(10, false, false, true, 1.0, 0.30), 0.30);
++        // dodge: timeout -1, enricher says 1.25, counter continues
++        let v = c.update(11, false, false, true, -1.0, 1.25);
++        assert!((v - (0.30 + 1.0 / 120.0)).abs() < 1e-6, "{v}", v);
++        let v = c.update(12, false, false, true, -1.0, 1.25);
++        assert!((v - (0.30 + 2.0 / 120.0)).abs() < 1e-6, "{v}", v);
++        // landing resets
++        assert_eq!(c.update(13, true, false, false, -1.0, 0.0), 0.0);
++    }
++}
++
+ /// RLBot agent using configurable RLGym observation and action implementations.
+ pub struct ConfigurablePpoBot<OBS, ACT, SI, CFG: PpoBotConfig = DefaultConfig> {
+     player_index: usize,
+@@ -135,6 +204,8 @@
+     /// [`PpoBotConfig::tick_hook`] and this agent's cached car index in the shadow arena.
+     hook: Option<Box<dyn TickHook>>,
+     hook_car: Option<usize>,
++    /// Running own-car `air_time_since_jump` for obs col 51 (the enricher loses it after a dodge).
++    air_time: AirTimeCounter,
+     _config: std::marker::PhantomData<CFG>,
+ }
+ 
+@@ -191,6 +262,7 @@
+             script: std::collections::VecDeque::new(),
+             hook: CFG::tick_hook(),
+             hook_car: None,
++            air_time: AirTimeCounter::default(),
+             _config: std::marker::PhantomData,
+         }
+     }
+@@ -213,6 +285,16 @@
+         }
+         self.last_frame = Some(frame);
+         self.frame_packets = 1;
++        if let (Some(p), Some(st)) = (packet.players.get(self.player_index), self.enricher.car_state(self.player_index)) {
++            self.air_time.update(
++                frame,
++                st.is_on_ground(),
++                st.is_jumping,
++                st.has_jumped,
++                p.dodge_timeout,
++                st.air_time_since_jump,
++            );
++        }
+         let mut decided = false;
+         let mut released = false;
+         // Restore the dodge after the 1-tick jump release (must run before a new infer on this frame).
+@@ -362,7 +444,12 @@
+             return;
+         }
+         let state = to_rlgym_game_state(self.enricher.arena_state());
+-        let observations = self.observation.build_obs(&state, &mut self.shared_info);
++        let mut observations = self.observation.build_obs(&state, &mut self.shared_info);
++        if let Some(row) = observations.get_mut(self.player_index) {
++            if let Some(v) = row.get_mut(AIR_TIME_SINCE_JUMP_COL) {
++                *v = self.air_time.value.min(AIR_TIME_SINCE_JUMP_CAP);
++            }
++        }
+         let masks = self
+             .action_parser
+             .get_action_masks(&state, &mut self.shared_info);

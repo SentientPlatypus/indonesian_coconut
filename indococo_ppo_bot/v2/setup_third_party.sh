@@ -128,6 +128,13 @@ if [[ ${V2E_PATCH:-1} == 1 && ${V2J_POSE_PATCH:-1} == 1 && ${V2K_ROLL_PATCH:-1} 
   echo "rocketgpu-v2k-roll.patch $(sha256sum "$P/rocketgpu-v2k-roll.patch" | cut -c1-12)" > "$T/RocketGPU/.v2k_roll_patched"
   echo "applied rocketgpu-v2k-roll.patch"
 fi
+# deploy-r7 (fix51): RLBot agent keeps a running own-car air_time_since_jump for obs col 51, which the enricher
+# sets to 1.25 once the packet dodge timeout is -1 after a dodge. RLBot builds only. AIRTIME_PATCH=0 skips it.
+if [[ ${AIRTIME_PATCH:-1} == 1 && ! -e $T/indococo-ppo/.rlbot_airtime_patched ]]; then
+  ( cd "$T/indococo-ppo" && patch -p1 --no-backup-if-mismatch < "$P/indococo-ppo-rlbot-airtime.patch" ) || exit 1
+  echo "indococo-ppo-rlbot-airtime.patch $(sha256sum "$P/indococo-ppo-rlbot-airtime.patch" | cut -c1-12)" > "$T/indococo-ppo/.rlbot_airtime_patched"
+  echo "applied indococo-ppo-rlbot-airtime.patch"
+fi
 if [[ ! -e $T/rocketsim_cpu/Cargo.toml ]]; then
   cp -r "$B/vendor/rocketsim" "$T/rocketsim_cpu"
   python3 - "$T/rocketsim_cpu/Cargo.toml" <<'PY'

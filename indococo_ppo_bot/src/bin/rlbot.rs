@@ -523,7 +523,8 @@ fn choose_model(per_team: usize) -> usize {
 /// r4: V2f windowed link trigger (armed 0.3 s after a dash landing), scripted control-parity gate.
 /// r5: V2f2 "delay, never drop": an armed press waits at most 2 ticks for < 3 wheels, then goes raw.
 /// r6: optional entry + chain search (--chain-search / chain_search.on / bot_chain_search.toml); off = r5 behaviour.
-const DEPLOY_REV: &str = "deploy-r6";
+/// r7: running own-car air_time_since_jump for obs col 51 after a dodge (the enricher fell back to 1.25).
+const DEPLOY_REV: &str = "deploy-r7";
 
 type Inner = ConfigurablePpoBot<V2DefaultObs, Actions, SharedInfo, IndococoConfig>;
 
