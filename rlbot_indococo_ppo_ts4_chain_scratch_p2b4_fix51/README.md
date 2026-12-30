@@ -14,3 +14,5 @@ Trainer 30-row means near `20,744M`: `7.07` match chain length (`Events/Chain le
 Checks (Linux binary, from this folder): `--selftest 1`, `--selftest 2`, `--selftest 3` all end in `OK` with width 270. Parity and the offline chain harness were run on the p2b-3 weights only.
 
 Install: copy this whole folder to Windows, add `bot.toml` in the RLBot GUI, drag **Indonesian Coconut (Chain Scratch p2b-4 TS4 20.8B fix51)** into a slot. The first console line must contain `tick_skip 4` and `actor input 270`.
+
+Control log is on in this pack: the empty `debug_ctrl.on` file makes the bot write `indococo_ctrl_debug.csv` next to the exe (one row per physics frame). Delete `debug_ctrl.on` to turn it off.

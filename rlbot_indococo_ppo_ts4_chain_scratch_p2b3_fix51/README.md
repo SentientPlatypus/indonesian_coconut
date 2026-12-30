@@ -21,3 +21,5 @@ Change: the RLBot agent now keeps a running own-car `air_time_since_jump` and wr
 
 Checks (Linux binary, from this folder): `--selftest 1`, `--selftest 2`, `--selftest 3` all end in `OK` with `actor input 270`, `tick_skip 4`, `deploy-r7`. `--parity 300`: parity OK; car-1 argmax agreement 95.7% (trainer-driven control), 96.1% (agent drives car 1, one packet per frame), 95.4% (two packets per frame), vs 83.8% / 84.1% / 84.2% for the p2b-3 pack.
 Offline deploy-path harness with the two harness corrections (controls kept across `pre_step_neutral`, history packets), no trainer-obs substitution, 15 min: final chain length 9.18 (seed 1) and 9.49 (seed 2), vs 9.29 / 9.55 when col 51 was forced to the trainer value, and 9.25 for the trainer step.
+
+Control log is on in this pack: the empty `debug_ctrl.on` file makes the bot write `indococo_ctrl_debug.csv` next to the exe (one row per physics frame). Delete `debug_ctrl.on` to turn it off.
