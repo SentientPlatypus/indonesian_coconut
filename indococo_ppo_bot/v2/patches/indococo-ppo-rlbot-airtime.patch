@@ -65,9 +65,9 @@
 +        assert_eq!(c.update(10, false, false, true, 1.0, 0.30), 0.30);
 +        // dodge: timeout -1, enricher says 1.25, counter continues
 +        let v = c.update(11, false, false, true, -1.0, 1.25);
-+        assert!((v - (0.30 + 1.0 / 120.0)).abs() < 1e-6, "{v}", v);
++        assert!((v - (0.30 + 1.0 / 120.0)).abs() < 1e-6, "{v}");
 +        let v = c.update(12, false, false, true, -1.0, 1.25);
-+        assert!((v - (0.30 + 2.0 / 120.0)).abs() < 1e-6, "{v}", v);
++        assert!((v - (0.30 + 2.0 / 120.0)).abs() < 1e-6, "{v}");
 +        // landing resets
 +        assert_eq!(c.update(13, true, false, false, -1.0, 0.0), 0.0);
 +    }

@@ -11,8 +11,6 @@ Final 30-row trainer means at `20,207.7M`: `6.649` mean chain length in matches 
 | `indococo-rlbot-ts4.exe` / `indococo-rlbot-ts4` | TS4 binaries, rebuilt from the fix51 source (deploy-r7; build stamp `unknown+dirty`, built from an untracked source copy). Do not pass `--chain-search`. |
 | `weights/chain_scratch_p2b3_ts4_20208M.bpk` | `actor.bpk` of `/opt/dlami/nvme/v2/chain_scratch_p2b3_ts4/checkpoints/1798585380` (cumulative_timesteps 20207700000). md5 `9495e56f1e1addc5b25be298bc4722a3`. |
 
-Checks run before the push (Linux binary, from this folder): `--selftest 1`, `--selftest 2` and `--selftest 3` load this `.bpk`, print `actor input 270`, `obs_wheels true`, `dash_macro true`, `tick_skip 4` and end in `OK`; `--parity 300` shows `0.01%` link-ready mismatch and `110.0/min` floor dashes (`98.2/min` links, `0.0/min` double jumps) on the agent-driven car, with `83.8%` car-1 argmax agreement (< 85% threshold; the trainer-driven control leg of the same run is `85.8%`, and the 5.66B pack measured `76.5%`).
-
 Install: copy this whole folder to Windows, add `bot.toml` in the RLBot GUI, drag **Indonesian Coconut (Chain Scratch p2b-3 TS4 20.2B fix51)**
 into a slot. The first console line must contain `tick_skip 4` and `actor input 270`.
 
