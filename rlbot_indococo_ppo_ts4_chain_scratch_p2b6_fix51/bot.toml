@@ -1,0 +1,19 @@
+#:schema https://rlbot.org/schemas/agent.json
+[settings]
+name = "Indonesian Coconut (Chain Scratch p2b-6 TS4 25.6B fix51)"
+loadout_file = "loadout.toml"
+root_dir = ""
+# 30 Hz test pack for chain-scratch Phase 2b-6 (chain_scratch_p2b6_ts4 final checkpoint 1798725040, 25,623.0M; training-only on 2b-5: post_touch setter, post_touch_stall penalty, logging fixes) with deploy-r7 fix51 binaries. Built with --features ts4 (TICK_SKIP = 4).
+run_command = "indococo-rlbot-ts4.exe"
+run_command_linux = "./indococo-rlbot-ts4"
+agent_id = "indonesian_coconut/indococo_ppo_chain_scratch_p2b6_ts4_fix51"
+
+[details]
+description = """
+TS4 test build: chain-scratch Phase 2b-6 policy (chain_scratch_p2b6_ts4 final checkpoint 1798725040, 25,623.0M), deploy-r7 fix51 at 30 Hz decisions (tick_skip 4), 270-wide obs,
+dash macro + wheel obs. The newest .bpk in weights/ is loaded. See README.md.
+"""
+source_link = "https://github.com/SentientPlatypus/indonesian_coconut/tree/indococo-ppo-V2"
+developer = "SentientPlatypus"
+language = "Rust"
+tags = ["1v1", "teamplay"]
